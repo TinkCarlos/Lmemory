@@ -260,7 +260,13 @@ def last_used(vault: Path) -> dict[str, str]:
 
 # 模板自带的别名表（中文模板那份的指纹；英文的由样例表按英文名字换算，见 sample_table）：库里还是这份，说明里面只有
 # 模板的示例页，会话开始不把它们当成用户定过的事列出来。改了中文模板的别名表，tests/test_session_start.py 会提醒更新这里
-TEMPLATE_ZH_TABLE_SHA256 = "b29d30c975741f8390b55c8ab36a898e0c2c9db918020bf31b008ccf4b0be70c"
+TEMPLATE_ZH_TABLE_SHA256 = "59450a0f5751cc3d087d58550072f6a203d1851af1d2840d120215348f2942ab"
+# 旧版已发布中文模板（v2.1.2 与 v2.1.3）未改动的别名表指纹：老库升级后仍按示例模板识别
+TEMPLATE_ZH_SHAS = frozenset({
+    TEMPLATE_ZH_TABLE_SHA256,
+    "b29d30c975741f8390b55c8ab36a898e0c2c9db918020bf31b008ccf4b0be70c",
+    "1eac0a4a4d66615a2a0e889f1bb0f387900ef0f82c2adaab0eb1b59dd5bb32e7",
+})
 
 
 def _norm_sha(text: str) -> str:
@@ -286,8 +292,8 @@ def sample_table(vault: Path, mp: Path) -> bool:
         return False
     if sample.is_symlink():
         # 代码目录里那份是指向库里别名表的软链（升级时保住用户的表）：它不是样例，拿它比只会把用户自己的表认成模板
-        return mine == TEMPLATE_ZH_TABLE_SHA256
-    known = {_norm_sha(base), TEMPLATE_ZH_TABLE_SHA256}
+        return mine in TEMPLATE_ZH_SHAS
+    known = {_norm_sha(base), *TEMPLATE_ZH_SHAS}
     try:
         known.add(_norm_sha(zones.map_aliases(base, zones._rows(zones.EN_TABLE))))
         known.add(_norm_sha(zones.map_aliases(base, zones.pairs(vault))))

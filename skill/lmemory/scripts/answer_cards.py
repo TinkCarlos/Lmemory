@@ -117,6 +117,8 @@ def ask(vault: Path, rels: list[str]) -> dict:
             text = llm.complete(prompt, vault)
         except RuntimeError as exc:  # NoModel is a RuntimeError: propagate so the run is skipped, not emptied
             if isinstance(exc, llm.NoModel):
+                if last:
+                    print(f"batch failed at {rels[0]}: {last[-200:]}", file=sys.stderr)
                 raise
             last = str(exc)
             continue
@@ -125,7 +127,8 @@ def ask(vault: Path, rels: list[str]) -> dict:
             try:
                 return {k: v for k, v in json.loads(m.group(0)).items() if k in rels and isinstance(v, list)}
             except json.JSONDecodeError:
-                last = "model output was not JSON"
+                pass
+        last = "model output was not JSON"
     print(f"batch failed at {rels[0]}: {last[-200:]}", file=sys.stderr)
     return {}
 
@@ -167,7 +170,8 @@ def verify(vault: Path, by_rel: dict[str, list[dict]], jobs: int = 3) -> dict[st
         with ThreadPoolExecutor(max_workers=jobs) as ex:
             for got in ex.map(one, chunks):
                 out.update(got)
-    except llm.NoModel:
+    except llm.NoModel as exc:
+        print(f"answer cards verification {exc.state}: {exc}", file=sys.stderr)
         return None
     return out
 
@@ -241,7 +245,7 @@ def main() -> int:
         with ThreadPoolExecutor(max_workers=args.jobs) as ex:
             parts = list(ex.map(lambda b: ask(vault, b), batches))
     except llm.NoModel as exc:
-        print(f"answer cards skipped: {exc}", file=sys.stderr)
+        print(f"answer cards {exc.state}: {exc}", file=sys.stderr)
         return 0
     fresh_by_rel: dict[str, list[dict]] = {}
     for part in parts:

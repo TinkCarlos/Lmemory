@@ -1,7 +1,7 @@
 # What a stranger can verify
 
 <!-- lmemory-status:start (source: docs/STATUS.md; run scripts/sync_status.py) -->
-> **Lmemory v2.1.3 (2026-11-21).** Maintained by [Tink](https://github.com/TinkCarlos). See the [release notes](https://github.com/TinkCarlos/Lmemory/releases/tag/v2.1.3) and the [bilingual ranking comparison](https://github.com/TinkCarlos/Lmemory/blob/v2.1.3/docs/BENCHMARK.md#bilingual-ranking-2026-11-21). Historical upstream measurements are labeled in [NUMBERS.md](https://github.com/TinkCarlos/Lmemory/blob/v2.1.3/docs/NUMBERS.md). [Installation](https://github.com/TinkCarlos/Lmemory/blob/v2.1.3/README.md).
+> **Lmemory v2.1.4 (2026-11-29).** Maintained by [Tink](https://github.com/TinkCarlos). See the [release notes](https://github.com/TinkCarlos/Lmemory/releases/tag/v2.1.4) and the [bilingual ranking comparison](https://github.com/TinkCarlos/Lmemory/blob/v2.1.4/docs/BENCHMARK.md#bilingual-ranking-2026-11-21). Historical upstream measurements are labeled in [NUMBERS.md](https://github.com/TinkCarlos/Lmemory/blob/v2.1.4/docs/NUMBERS.md). [Installation](https://github.com/TinkCarlos/Lmemory/blob/v2.1.4/README.md).
 <!-- lmemory-status:end -->
 
 > Historical benchmark and client records on this page come from upstream. The README specifies the Lmemory build and its verification.
@@ -22,6 +22,30 @@ This is **not** five fresh LLM sessions. 这不是五次新会话LLM盲测. The 
 ---
 
 ## Layer 1 — implementation (clone_25)
+
+### Local daily-job regression (2026-11-26)
+
+Baseline `2d8ebcf`, macOS with Python 3.12, and the configured Codex CLI. The original November 25 ledger had 32 entries against the daily limit of 30. The old seal checker accepted the November 24 pending page. The new checker rejects it and accepts an existing completed daily page.
+
+The normal job entry was run with isolated state, a redacted two-turn transcript from the incident window, and a copy of the original ledger. The raw excerpt was saved locally, its distillation was deferred, and the CLI ledger had no new entry. With the first 29 entries from that same ledger, eight concurrent processes got one real `codex --version` invocation and seven deferrals. The ledger stopped at 30. The test did not send model requests.
+
+A complete no-work upkeep run recorded success. A subsequent seal deferral preserved the last valid seal in both status implementations. A local write-path failure made both timer launchers return 1 and left the last successful upkeep timestamp intact.
+
+The review replay also checked that an indented pending status is still recognized, an empty frontmatter-only note stays empty, concurrent CLI prompts use different files, and a relative vault path resolves correctly. A real Codex startup failure with an invalid isolated configuration spent the last slot. The next attempt was deferred and the earlier error still produced `degraded` with exit 1.
+
+Nine concurrent updates to an isolated copy of the real health page preserved the seal, upkeep, and installer fields. The last successful seal date did not regress, and the page body and permissions were preserved.
+
+The API writer's batch and tool write paths now reject both generated status pages. Isolated copies under the default and English mappings confirmed that each page still reads and a valid daily note still writes.
+
+Six focused repository regressions passed. They cover subprocess contention, existing sealed-note compatibility, receipt read-back, dry-run behavior, the Python launcher contract, and import-summary classification. Review the [timer contract](../extras/host-daily-evolution/README.md#run-outcomes) before changing either launcher. A genuine scheduled launch and live model completion are separate acceptance checks.
+
+The local `2.1.3` installation matched the rebuilt wheel byte-for-byte for all 91 package files outside the distribution metadata. The existing LaunchAgent command used the installed code in an isolated replay. Fresh MCP processes using the existing client registrations passed status checks, and Codex also completed a lookup. Model, Agent, and timer configuration files and the live status pages kept their original hashes.
+
+### Live CLI seal replay (2026-11-26)
+
+The 12:30 natural run on November 26 selected Codex but left November 25 pending. The writer's log showed that it was waiting for API provider and flagship information in the vault status receipt. The CLI exited 0 and the scheduler correctly classified the missing seal as a failure.
+
+After the prompt repair, the same scheduler command ran the seal stage against an isolated vault with two redacted November 25 session excerpts, metadata from that day's 32 ledger entries, and the previous pending note. Codex CLI 0.169.0 used the existing ChatGPT login and the same `gpt-6.2-sol` model and `xhigh` reasoning setting. The isolated invocation disabled client hooks and user MCP configuration. One CLI call produced one November 25 note with `status: sealed` and a nonempty body. The command exited 0, the seal checker counted one sealed day, and the installed status command returned the expected date. Fifteen configuration and live data files retained their original hashes. Five focused tests passed. The live replay did not backfill the production vault or run the other nightly steps.
 
 The map against [`template/`](../template/). Two different checks. Do not quote them as one score.
 

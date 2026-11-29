@@ -162,7 +162,7 @@ def read_claude(path: Path) -> dict:
         if d.get("type") == "custom-title" and d.get("customTitle"):
             s["title"] = str(d["customTitle"])
             continue
-        if d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary"):
+        if d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary") is True:
             continue
         if str(d.get("entrypoint") or "").startswith("sdk-"):
             return {**s, "turns": []}  # 无头调用（夜间任务、脚本里的 claude -p）：是自动化，不是你说的话
@@ -936,6 +936,7 @@ def main() -> int:
     verdicts: list[dict] = []
     touched: list[Path] = []          # 这一轮写过或删过的文件，进同一个提交
     written, kept, sent, calls, failed, incremental = [], [], 0, 0, 0, 0
+    blocked = {"deferred": 0, "skipped": 0}
     exp_cards = exp_failed = exp_uses = 0
     import experience
     uses_on = experience.digest_on() and not args.dry_run
@@ -976,6 +977,8 @@ def main() -> int:
                     skipped_distill = ("no model lane (no API key, no logged-in agent CLI): the excerpts were written, "
                                        "nothing was sent; log in to claude / codex / grok or set a key, then run this again")
                     print("distill skipped: " + skipped_distill, file=sys.stderr)
+                elif isinstance(exc, llm.NoModel):
+                    blocked[exc.state] += 1
                 else:
                     failed += 1
                     print(f"distill {target.name}: {str(exc)[:200]}", file=sys.stderr)
@@ -1062,6 +1065,7 @@ def main() -> int:
            "sessions": len({e["id"] for e in entries}), "pages": len(entries),
            "turns": sum(len(e["turns"]) for e in entries), "agents": sorted({e["agent"] for e in entries}),
            "distilled": calls, "distill_incremental": incremental, "distill_failed": failed, "chars": sent, "overlap": overlap,
+           **{f"distill_{state}_count": count for state, count in blocked.items() if count},
            **({"distill_skipped": skipped_distill} if skipped_distill else {}),
            "covered_by_daily_log": covered, "skipped_covered": skipped_covered, "fork_duplicates": forks_dropped,
            "kept_out": sum(1 for v in dropped.values() if v == "kept out"), "removed_kept_out": len(removed),

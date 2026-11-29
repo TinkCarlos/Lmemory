@@ -131,6 +131,13 @@ emit_host_action() {
   printf 'lamp: %s\n' "${lamp:-unset}"
   printf 'self_evolution_key: %s\n' "${key:-missing}"
   printf 'lmemory_writer: %s\n' "${writer:-missing}"
+  seal_status=$(frontmatter_value "$HEALTH" daily_seal_status)
+  case "$seal_status" in
+    failed|deferred)
+      printf 'host_action: Daily seal %s for %s; see the daily job output and the pending note.\n' \
+        "$seal_status" "$(frontmatter_value "$HEALTH" daily_seal_target)"
+      ;;
+  esac
   if [ "${key:-missing}" != "present" ] || [ "${writer:-missing}" != "present" ]; then
     timer_note="No nightly job is installed."
     [ "${lamp:-}" = running ] && timer_note="Timer already on."
@@ -141,15 +148,17 @@ emit_host_action() {
     nightly_at=$(frontmatter_value "$HEALTH" nightly_at)
     printf 'nightly: %s\n' "$nightly"
     printf 'nightly_at: %s\n' "$nightly_at"
+    last_ok=$(frontmatter_value "$HEALTH" nightly_last_ok_at)
+    [ -z "$last_ok" ] || printf 'nightly_last_ok_at: %s\n' "$last_ok"
     stale=$(python3 -c 'import sys,datetime as d
 try: print(int((d.datetime.now()-d.datetime.fromisoformat(sys.argv[1])).days>=3))
 except ValueError: print(0)' "$nightly_at" 2>/dev/null || printf 0)
     [ "${lamp:-}" = running ] || stale=0
-    if [ "$nightly" = skipped ] || [ "$nightly" = failed ] || [ "$stale" = 1 ]; then
-      why=$nightly
-      [ "$nightly" != skipped ] && [ "$nightly" != failed ] && why="has not run for 3+ days"
-      printf '%s\n' "host_action: Nightly upkeep $why; see $(zrel "90 系统文件/自动化/夜间维护.md") for each step's reason. Model steps need the writer's lane (a *_API_KEY, or a logged-in grok / Codex / claude / …)."
-    fi
+    case "$nightly" in
+      skipped|failed|degraded) why=$nightly ;;
+      *) why=""; [ "$stale" = 0 ] || why="has not finished for 3+ days" ;;
+    esac
+    [ -z "$why" ] || printf '%s\n' "host_action: Nightly upkeep $why; see $(zrel "90 系统文件/自动化/夜间维护.md") for each step's reason."
   fi
 }
 
@@ -184,8 +193,18 @@ emit_daily_seal() {
   ' "$HEALTH")
   through=$(printf '%s\n' "$pending" | awk 'NR==2{print}')
   pending=$(printf '%s\n' "$pending" | awk 'NR==1{print}')
+  seal_status=$(frontmatter_value "$HEALTH" daily_seal_status)
+  seal_target=$(frontmatter_value "$HEALTH" daily_seal_target)
+  seal_at=$(frontmatter_value "$HEALTH" daily_seal_at)
+  seal_last_ok=$(frontmatter_value "$HEALTH" daily_seal_last_ok)
+  if [ -n "$seal_last_ok" ]; then
+    sealed=$(printf '%s\n' "$sealed" "$seal_last_ok" | LC_ALL=C sort | awk '/^[0-9]/{last=$0} END {print last}')
+  fi
   printf 'daily_seal_source: %s\n' "$HEALTH"
   printf 'daily_seal: %s\n' "${sealed:-missing}"
+  [ -z "$seal_status" ] || printf 'daily_seal_status: %s\n' "$seal_status"
+  [ -z "$seal_target" ] || printf 'daily_seal_target: %s\n' "$seal_target"
+  [ -z "$seal_at" ] || printf 'daily_seal_at: %s\n' "$seal_at"
   [ -n "$through" ] && printf 'daily_seal_through: %s\n' "$through"
   [ -n "$pending" ] && printf 'daily_seal_pending: %s\n' "$pending"
   return 0  # 上一行为假时函数返回 1，set -e 会让整个 status 在打印 host_action 之前静默退出

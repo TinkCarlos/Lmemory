@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cross-platform twin of run.sh (Windows has no /bin/sh): seal yesterday, then the nightly upkeep.
 
-Same contract: OBSIDIAN_VAULT unset → exit 0; the seal's exit code is the process's exit code;
+Same contract: OBSIDIAN_VAULT unset → exit 0; failure in either stage gives a nonzero exit;
 LMEMORY_NIGHTLY=0 turns the nightly steps off; `--dry-run` calls no model and writes nothing.
 """
 
@@ -37,6 +37,7 @@ def main() -> int:
                                stdout=sys.stderr, check=False)
         if night.returncode != 0:
             print(f"Lmemory: nightly runner failed (rc={night.returncode})", file=sys.stderr)
+            rc = rc or night.returncode
     return rc
 
 

@@ -48,44 +48,51 @@ HEALTH = "90 系统文件/自动化/日更健康.md"
 
 def classify(rc: int, out: str) -> tuple[str, str]:
     """(state, reason) from a step's exit code and output."""
-    low = out.lower()
-    if rc == 0 and '"skills": ' in out:
-        # 技能（skills.py）：起草没有模型通道时安静跳过，只在报告里说；转正、撤回不用模型
+    lines = out.strip().splitlines()
+    if rc != 0:
+        return "failed", (lines or [f"rc={rc}"])[-1][:200]
+    if '"skills": ' in out:
         row = skill_row(out)
         if row.get("skills") == "off":
             return "off", "技能没开（LMEMORY_SKILLS=1 开启）"
         drafting = str(row.get("drafting") or "")
         if drafting == "failed":
             return "partial", "技能起草的模型调用失败：" + str(row.get("why") or "")[:160]
-        return "ok", "起草跳过：没有模型通道" if drafting.startswith("skipped") else ""
-    if rc != 0:
-        return "failed", (out.strip().splitlines() or [f"rc={rc}"])[-1][:200]
+        if drafting in {"deferred", "skipped"}:
+            return drafting, "技能起草：" + str(row.get("why") or "")[:160]
+        return "ok", ""
     if '"learning": "off"' in out and '"events": 0,' in out:
         return "off", "学说法没开（LMEMORY_RECALL_LEARN=1 开启；第 36 套没过线，默认关）"
     if '"import": "off"' in out:
         return "off", "会话导入没开（import_sessions.py --consent 开启）"
-    if '"import": "done"' in out:
-        # 导入的结果按它自己的字段判：里面有 skipped_covered 这样的键，不能拿"skipped"这个词来认
+    for line in lines:
+        if not line.lstrip().startswith(('{"import": "done"', '{"claude_mem": "done"')):
+            continue
         try:
-            row = json.loads([ln for ln in out.splitlines() if ln.lstrip().startswith('{"import"')][-1])
-        except (IndexError, ValueError):
-            row = {}
-        if row.get("distill_failed") and not row.get("distilled"):
-            return "partial", f"提炼全部失败（{row['distill_failed']} 个会话），摘录照常写了"
-        if row:
-            return "ok", ""
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("distill_failed"):
+            return "partial", f"{row['distill_failed']} 项提炼失败，本地导入已完成"
+        if row.get("distill_deferred_count"):
+            return "deferred", f"{row['distill_deferred_count']} 项提炼延期，CLI 日额度已用完"
+        if row.get("distill_skipped_count"):
+            return "skipped", f"{row['distill_skipped_count']} 项提炼跳过，未配置可用模型"
+        return "ok", ""
     if '"backup": "partial"' in out:
         return "partial", "备份只写成了一部分位置：" + out.split('"errors": ', 1)[-1][:160]
     if '"backup": "off"' in out:
         return "off", "备份没开（backup.py init --dir <会同步到别处的文件夹> 开启）"
     if '"claude_mem": "off"' in out or '"claude_mem": "absent"' in out:
         return "off", "claude-mem 导入没开，或本机没有 claude-mem（import_claude_mem.py --consent 开启）"
-    for line in out.splitlines():
-        if "skipped" in line.lower():
-            return "skipped", line.strip()[:200]
-    if '"status": "failed"' in low or "batch failed" in low or "verify failed" in low:
-        bad = [ln for ln in out.splitlines() if "failed" in ln.lower()]
-        return "partial", bad[0].strip()[:200]
+    for state, markers in (
+        ("partial", ('"status": "failed"', "batch failed", "verify failed")),
+        ("deferred", ('"status": "deferred"', " deferred:")),
+        ("skipped", ('"status": "skipped"', " skipped:")),
+    ):
+        for line in lines:
+            if any(marker in line.lower() for marker in markers):
+                return state, line.strip()[:200]
     return "ok", ""
 
 
@@ -111,29 +118,41 @@ def lane(vault: Path) -> str:
 def set_frontmatter(path: Path, fields: dict[str, str]) -> None:
     if not path.is_file():
         return
-    text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
-    if not text.startswith("---\n") or "\n---" not in text[4:]:
-        return
-    end = text.index("\n---", 4)
-    lines = text[4:end].splitlines()
-    for key, val in fields.items():
-        for i, line in enumerate(lines):
-            if line.startswith(key + ":"):
-                lines[i] = f"{key}: {val}"
-                break
-        else:
-            lines.append(f"{key}: {val}")
-    path.write_text("---\n" + "\n".join(lines) + text[end:], encoding="utf-8")
+    path = path.resolve()
+    with llm.file_lock(path.with_name(f".{path.name}.lock")):
+        text = path.read_text(encoding="utf-8")
+        if not text.startswith("---\n") or "\n---" not in text[3:]:
+            return
+        end = text.index("\n---", 3)
+        lines = text[4:end].splitlines()
+        for key, val in fields.items():
+            for i, line in enumerate(lines):
+                if line.startswith(key + ":"):
+                    if key in {"daily_seal_last_ok", "nightly_last_ok_at"}:
+                        val = max(val, line.partition(":")[2].strip())
+                    lines[i] = f"{key}: {val}"
+                    break
+            else:
+                lines.append(f"{key}: {val}")
+        temp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False)
+        pending = Path(temp.name)
+        try:
+            with temp:
+                temp.write("---\n" + "\n".join(lines) + text[end:])
+            pending.chmod(path.stat().st_mode & 0o777)
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 def overall(results: list[dict]) -> str:
     states = {r["state"] for r in results}
-    if "failed" in states:
+    if states & {"failed", "missing"}:
         return "failed"
-    if "skipped" in states:  # 有一步因为没有可用模型而没做：这是宿主要处理的事
-        return "skipped"
-    if states - {"ok", "off"}:
+    if states - {"ok", "off", "skipped", "deferred"}:
         return "degraded"
+    if states & {"skipped", "deferred"}:
+        return "skipped"
     return "ok"
 
 
@@ -312,7 +331,11 @@ def main() -> int:
     steps = llm.plan(vault)
     if steps and steps[0][0] == "cli" and not args.cli:
         os.environ["LMEMORY_WRITER"] = steps[0][1]  # 子进程不必再逐个探测 CLI 登录
-    results = [run_step(s, vault, extra, args.dry_run) for s in args.steps.split(",") if s]
+    health = zones.path(vault, HEALTH)
+    if not args.dry_run:
+        set_frontmatter(health, {"nightly": "running", "nightly_at": datetime.now().isoformat(timespec="seconds")})
+    requested = tuple(s for s in args.steps.split(",") if s)
+    results = [run_step(s, vault, extra, args.dry_run) for s in requested]
     if args.dry_run:
         total = sum(r.get("chars", 0) for r in results)
         print(json.dumps({"lane": lane_name, "est_tokens_total": round(total / 1.6), "steps": results},
@@ -321,11 +344,14 @@ def main() -> int:
     state = overall(results)
     at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     write_report(vault, results, state, lane_name, at)
-    set_frontmatter(zones.path(vault, HEALTH), {"nightly": state, "nightly_at": at})
+    fields = {"nightly": state, "nightly_at": at}
+    if state == "ok" and requested == STEPS:
+        fields["nightly_last_ok_at"] = at
+    set_frontmatter(health, fields)
     if state in notify.NIGHTLY:
         notify.send(notify.NIGHTLY[state], kind=f"nightly-{state}")
     print(json.dumps({"nightly": state, "lane": lane_name, "steps": results}, ensure_ascii=False))
-    return 0
+    return int(state in {"failed", "degraded"})
 
 
 if __name__ == "__main__":

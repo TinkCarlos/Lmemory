@@ -32,13 +32,15 @@ rc=0
 python3 "$RESOLVE" --exec || rc=$?
 
 # Nightly upkeep after the seal. Runs with the job; LMEMORY_NIGHTLY=0 turns it off.
-# nightly.py runs the five steps (each independent; none changes the seal's exit code) and writes each
-# one's outcome to 90 系统文件/自动化/夜间维护.md and the health page, where `status` reads it.
-# Model steps use the writer's lane: *_API_KEY first, then the CLI the writer would pick.
 if [ "${LMEMORY_NIGHTLY:-1}" != 0 ]; then
   SK=$(dirname "$LMEMORY_ROUTER")
   [ -f "$SK/nightly.py" ] || SK="$ROOT/skill/lmemory/scripts"
-  python3 "$SK/nightly.py" --vault "$OBSIDIAN_VAULT" >&2 || printf '%s\n' "Lmemory: nightly runner failed (rc=$?)" >&2
+  night_rc=0
+  python3 "$SK/nightly.py" --vault "$OBSIDIAN_VAULT" >&2 || night_rc=$?
+  if [ "$night_rc" -ne 0 ]; then
+    printf '%s\n' "Lmemory: nightly runner failed (rc=$night_rc)" >&2
+    [ "$rc" -ne 0 ] || rc=$night_rc
+  fi
 fi
 
 exit "$rc"

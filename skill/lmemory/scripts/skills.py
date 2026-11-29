@@ -734,7 +734,7 @@ def draft_step(vault: Path, dry: bool = False, force: bool = False) -> dict:
     try:
         reply = llm.complete(text, vault)
     except llm.NoModel as exc:
-        return {"drafting": "skipped: no model lane", "why": str(exc)[:160], "drafted": [], "calls": 0}
+        return {"drafting": exc.state, "why": str(exc)[:160], "drafted": [], "calls": 0}
     except Exception as exc:  # noqa: BLE001  模型调用失败：记下原因，下一晚再试
         return {"drafting": "failed", "why": str(exc)[:200], "drafted": [], "calls": 1}
     _remember(vault, sig)
@@ -772,6 +772,8 @@ def report_lines(row: dict) -> list[str]:
     state = row.get("drafting", "")
     if state.startswith("skipped"):
         out.append("- 起草：跳过，没有可用的模型通道（没有 API key，也没找到已登录的 agent 命令行）；转正和撤回照常（不用模型）。")
+    elif state == "deferred":
+        out.append("- 起草：CLI 日额度已用完，本次延期；转正和撤回照常（不用模型）。")
     elif state == "failed":
         out.append(f"- 起草：模型调用失败（{row.get('why', '')[:120]}），下一晚再试。")
     elif state == "ran" and not row.get("drafted"):

@@ -146,8 +146,22 @@ def test_a_vault_with_only_the_templates_examples_lists_no_index(hook, tmp_path)
         assert "Q98" not in compile_subconscious.standing_index(vault) and compile_subconscious.standing_index(vault)
 
 
-def test_the_template_table_fingerprint_matches_the_template():
+def test_the_template_table_fingerprint_matches_the_template(tmp_path):
     import compile_subconscious
 
     text = (REPO / "template-zh/90 系统文件/canonical_sources.psv").read_text(encoding="utf-8")
     assert compile_subconscious._norm_sha(text) == compile_subconscious.TEMPLATE_ZH_TABLE_SHA256
+    # 旧版已发布中文模板升级后仍识别为示例表，不误判为用户自定义规则
+    old_zh = tmp_path / "old-zh"
+    shutil.copytree(REPO / "template-zh", old_zh)
+    old_psv = old_zh / "90 系统文件/canonical_sources.psv"
+    old_psv.write_text(text.replace("，复制到正式位置再用", ""), encoding="utf-8")
+    assert compile_subconscious.table_state(old_zh) == "sample"
+    linked = tmp_path / "linked-sample.psv"
+    linked.symlink_to(old_psv)
+    orig = compile_subconscious.sample_path
+    try:
+        compile_subconscious.sample_path = lambda: linked
+        assert compile_subconscious.table_state(old_zh) == "sample"
+    finally:
+        compile_subconscious.sample_path = orig

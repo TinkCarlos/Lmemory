@@ -9,13 +9,13 @@ The job auto-detects the CLI each run. Keys come from the vault page, `~/.dsh-lm
 | File | Role |
 |---|---|
 | `check.sh` | Proves writer files exist and reads `lamp:`. Default `running`. Does not fire the job. |
-| `run.sh` | OS job entry. Calls `resolve.py --exec`, then `nightly.py` (the five nightly steps, outcomes on `夜间维护.md` and the health page). Skips distill if the key and CLI login are both missing. `--dry-run` lists what would be sent and written. |
+| `run.sh` | OS job entry. Calls `resolve.py --exec`, then `nightly.py`. `--dry-run` lists what would be sent and written. |
 | `run.py` | Same as `run.sh` for Windows (no `/bin/sh`). `scripts/install_windows_task.ps1` registers it as a daily task. |
 | `resolve.py` | The one probe engine: collects keys (process env, `~/.dsh-lmemory-keys.env`, vault page — page wins), detects a logged-in CLI, otherwise runs the bundled API writer. Never prints secrets. |
 | `api_writer.py` | Distill with only an `*_API_KEY`. No grok / Codex / claude required. |
 | `wire_keys.py` | Installer front end over `resolve.py`: detect a logged-in CLI (`--detect`), probe keys, keep the live ones in `~/.dsh-lmemory-keys.env`. Never copies `auth.json`, never writes the vault. |
 | `patch_health.py` | Updates health fields (`present` / `missing` / `dead` / `unknown`). Never the secret. |
-| `PROMPT.md` | Writer contract. Passed to the detected CLI. |
+| `PROMPT.md` | Shared seal and distillation contract. Each writer supplies its own runtime context. |
 | `launchd.example.plist` | macOS example. `OBSIDIAN_VAULT`, `LMEMORY_ROUTER`, `HOME`, `PATH` (includes `~/.grok/bin`). No key slot. |
 | `cron.example` | cron example. Same. `install.sh` writes one marked crontab line on Linux without systemd. |
 | `systemd/` | systemd user service + timer that `install.sh` installs on Linux. |
@@ -38,7 +38,17 @@ export OBSIDIAN_VAULT=/path/to/Lmemory/template
 3. Once installed, the timer runs nightly (the one-line install asks before installing it). Cloud chat automations are not this writer.
 4. Write L1 logs and L2 distillation. When the five gates pass, write `provisional` the same day (no ask). Do not auto-promote to `active`.
 5. Do not edit the alias table (`90 系统文件/canonical_sources.psv`). The API writer refuses that path; the host ticks rows in `别名候选.md`.
-6. On failure, leave a to-summarize note.
+6. Fix the target date at the start of the run and verify the seal for that date on disk. A pending note, an empty body, a different day's file, or a successful writer exit alone cannot satisfy the seal. On failure or deferral leave a pending note and preserve any existing one.
 7. Uninstalling a Cursor / Codex / Claude Code / DSH mount does not stop this job. `scripts/uninstall.sh` removes the schedule (launchd / systemd / crontab line); on Windows `install_windows_task.ps1 -Uninstall`.
 
 Paste a live `*_API_KEY` on the vault page, **or** log in a coding CLI. Either lane distills **and** promotes. API lane auto-locks the flagship. Subscription lane is the Claudian channel (spawn the logged-in harness).
+
+### Run outcomes
+
+The health page records `daily_seal_status` (`sealed`, `failed`, or `deferred`), `daily_seal_target`, and `daily_seal_at`. Upkeep reports its current run in `nightly` and `nightly_at` and updates `nightly_last_ok_at` after a complete maintenance run succeeds. `status` exposes both phases without changing the MCP tool arguments. The existing `daily_seal` field still carries the latest known seal date.
+
+The upkeep report distinguishes a CLI budget deferral, a step skipped for lack of a model, and a model or local failure. An incomplete budget or model-availability run reports `nightly: skipped`. A partial failure reports `degraded` and an outright failure reports `failed`. Both failure outcomes make the timer return nonzero. With no model or no CLI budget, a pending seal is reported as deferred. The timer still runs upkeep after a failed seal and preserves the seal exit code when both phases fail.
+
+The scheduler owns the generated daily health and nightly reports. It serializes health updates across its stages and the installer. The API writer can read the reports and rejects replacement of either file, including paths mapped to another vault layout.
+
+**2026-11-26, CLI seal repair.** After the scheduler verifies the CLI login, the writer receives the selected CLI and fixed target date. It uses the CLI invocation's model settings and the vault's dated evidence. The separate API writer handles provider and model selection for direct API requests.

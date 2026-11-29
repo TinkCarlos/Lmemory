@@ -24,7 +24,7 @@ import experience  # noqa: E402
 import run as transfer_bench  # noqa: E402
 from test_import_sessions import _claude_session, _pages, _ts, env  # noqa: E402,F401
 
-CARDS_SHA = "df0cfe6acbc01c48f47b08ecc9983f61aa46269444cb679994037add5d6f191e"
+CARDS_SHA = "bee999a8c7db46225cf4956b3416d9aaa6bab2cd9068b459a5a5c175c3670ed1"
 HELDOUT_SHA = "3a7f625c2c370e08bca7de5a843a286d2d3486a7b516e96ca5142e89a3361f33"
 C02_CASE = "每次打开这个网页都要重新加载一大堆图片，等得很烦"  # development case C02-p2
 
@@ -70,7 +70,7 @@ def test_cards_never_come_back_as_facts(bench_vault, tmp_path):
 
 SET15_DEV = 28
 SET15_HELDOUT_SHA = "88bec1675873250db2db32202fff959db12ac9d06154e961f721d00821e854b5"
-DISTRACTORS_SHA = "8860fc6d3805b465ce0c50be9664211276fb02a2626ca6f209616f0c99125a48"
+DISTRACTORS_SHA = "3235ac1585b7a73972c042abf396425de49b833ec29e77c69c6e3f7424b9866a"
 
 
 def test_set_15_files_are_frozen():
@@ -345,7 +345,7 @@ def test_session_import_records_uses_without_a_model(env, tmp_path):  # noqa: F8
 
 
 SET16_HELDOUT_SHA = "d939c2cacc24c9ece6e7c104dd99bacd30d6bf246c4f1d71a9dee4745b24ba8a"
-CARDS_EN_SHA = "b27d45a3fe439e86e99a8e9225c467eb4f57b89c27c0e693c4c25af0f59f03bc"
+CARDS_EN_SHA = "7200a606191e849722dc98f521b7c17d117e193331d18f9950762e35d0a19ab2"
 SET17_SHA = "7ccda4641f7a2dd651708b68196cf0043c86bd174e405a2580bfea723c4ba2de"
 SET19_SHA = "b137cc968d0bb7cfe0ebf54f63ea4f774d9ea56daf17db64fe58cc9a07c85caf"
 SET20_SHA = "56ad0b0c0b2d2cc87f984a6a0ee856d1c2b935ba962e480b10acc1258aabb780"

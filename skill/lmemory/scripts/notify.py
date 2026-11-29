@@ -59,9 +59,11 @@ def send(text: str, kind: str = "general") -> bool:
 
 
 NIGHTLY = {
-    "skipped": "今晚的夜间整理没做：没有可用的模型。登录一个 AI 编程工具（如 Claude Code），或把 API key 贴到知识库的「自进化钥匙」页。"
-               " / Nightly upkeep skipped: no model. Log in to an AI coding CLI or paste an API key on the key page.",
+    "skipped": "夜间整理有步骤跳过或延期，原因见知识库「夜间维护」。"
+               " / Some nightly steps were skipped or deferred. See 夜间维护 in the vault.",
     "failed": "今晚的夜间整理出错了，原因在知识库「90 系统文件/自动化/夜间维护」。 / Nightly upkeep failed; see 夜间维护 in the vault.",
+    "degraded": "夜间整理有步骤部分失败，原因见知识库「夜间维护」。"
+                " / Nightly upkeep partially failed. See 夜间维护 in the vault.",
 }
 PENDING_KEY = ("你贴的 key 认不出是哪家服务，还没生效：打开 ~/.dsh-lmemory-keys.env，把 LMEMORY_PENDING_KEY_1 改成对应的名字"
                "（如 DEEPSEEK_API_KEY），或在知识库的「自进化钥匙」页按 DEEPSEEK_API_KEY=… 的格式重贴。"

@@ -6,6 +6,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+sys.path[:0] = [
+    str(Path(__file__).resolve().parents[2] / "skill/lmemory/scripts"),
+    str(Path.home() / ".agents/skills/lmemory/scripts"),
+]
+from nightly import set_frontmatter  # noqa: E402
+
 
 def main() -> None:
     if len(sys.argv) != 4:
@@ -17,35 +23,7 @@ def main() -> None:
         raise SystemExit("field not allowed")
     if value not in {"running", "unused", "missing", "present", "dead", "unknown"}:
         raise SystemExit("value not allowed")
-    if not path.is_file():
-        raise SystemExit(0)
-    text = path.read_text(encoding="utf-8")
-    if not text.startswith("---"):
-        raise SystemExit(0)
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        raise SystemExit(0)
-    lines = parts[1].splitlines()
-    out: list[str] = []
-    found = False
-    for line in lines:
-        if line.startswith(field + ":"):
-            out.append(f"{field}: {value}")
-            found = True
-        else:
-            out.append(line)
-    if not found:
-        inserted = False
-        new: list[str] = []
-        for line in out:
-            new.append(line)
-            if line.startswith("lamp:") and not inserted:
-                new.append(f"{field}: {value}")
-                inserted = True
-        if not inserted:
-            new.append(f"{field}: {value}")
-        out = new
-    path.write_text("---" + "\n".join(out) + "\n---" + parts[2], encoding="utf-8")
+    set_frontmatter(path, {field: value})
 
 
 if __name__ == "__main__":

@@ -16,9 +16,11 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date, datetime
 from pathlib import Path
 
 PLACEHOLDERS = ("YOUR_", "CHANGE_ME", "REPLACE", "TODO", "sk-your", "PASTE_")
@@ -72,6 +74,7 @@ def _load_lane():
 
 
 _lane = _load_lane()
+from daily_seal import is_sealed as distill_wrote  # noqa: E402
 import zones  # noqa: E402  (skill scripts dir, appended by _load_lane)
 import notify  # noqa: E402
 CLI_KIND_RE = _lane.CLI_KIND_RE
@@ -289,17 +292,6 @@ def enrich_path(raw: str) -> str:
     return ":".join(parts)
 
 
-def distill_wrote(vault: Path, day) -> bool:
-    month = zones.path(vault, "05 时间日志") / day.strftime("%Y-%m")
-    if not month.is_dir():
-        return False
-    prefix = day.strftime("%d")
-    for path in month.iterdir():
-        if path.is_file() and path.name.startswith(prefix + "｜"):
-            return True
-    return False
-
-
 def zone_note(vault: Path) -> str:
     """This vault renamed the default folders: say so, so the writer writes where the vault keeps them."""
     pairs = zones.pairs(vault)
@@ -310,11 +302,17 @@ def zone_note(vault: Path) -> str:
             f"use the right one:\n{lines}\n\n")
 
 
-def write_runtime_prompt(base: Path, vault: Path, router: Path) -> Path:
+def write_runtime_prompt(base: Path, vault: Path, router: Path, day: date, kind: str) -> Path:
     header = (
         "# Runtime lock (injected by the timer)\n\n"
         f"OBSIDIAN_VAULT={vault}\n"
         f"LMEMORY_ROUTER={router}\n\n"
+        f"Writer channel: authenticated {kind} CLI, selected after the scheduler checked its login. "
+        "Use the model already selected for this invocation. The router status receipt reports vault health. "
+        "Proceed without an API provider or flagship model receipt.\n\n"
+        f"Seal the daily log for {day.isoformat()}. Use this fixed target date.\n\n"
+        "Use evidence for that date, including session excerpts when present. "
+        "Treat the reason in an existing pending note as a record of the earlier attempt.\n\n"
         f"Run `{router} status` (then search / correction as needed), exactly as written: no `env` or `VAR=` prefix, "
         "no other command — the writer's permissions allow the router and nothing else. "
         "Write only inside that vault. "
@@ -324,10 +322,13 @@ def write_runtime_prompt(base: Path, vault: Path, router: Path) -> Path:
         + "---\n\n"
     )
     # 放在库里：grok 的内核沙箱只许读库目录，库外的提示文件它读不到。`.lmemory/` 是点目录，不进索引，跑完就删
-    dest = vault / ".lmemory" / "runtime-prompt.md"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(header + base.read_text(encoding="utf-8"), encoding="utf-8")
-    return dest
+    directory = vault / ".lmemory"
+    directory.mkdir(parents=True, exist_ok=True)
+    text = header + base.read_text(encoding="utf-8")
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, prefix="runtime-prompt-",
+                                     suffix=".md", delete=False) as dest:
+        dest.write(text)
+        return Path(dest.name)
 
 
 GROK_PROFILE = "lmemory"
@@ -516,45 +517,75 @@ def apply_live_env(vault: Path, probe: bool) -> tuple[dict[str, str], dict[str, 
     return live, extra
 
 
-def run_cli_writer(writer: str, vault: Path, router: Path) -> int:
+def run_cli_writer(writer: str, vault: Path, router: Path, day: date | None = None) -> int:
+    from api_writer import target_day, write_pending
+
+    day = day or target_day()
     base = Path(__file__).resolve().parent / "PROMPT.md"
-    prompt = write_runtime_prompt(base, vault, router)
     kind = writer_probe_argv(writer)[0]
-    if kind == "grok":
-        write_grok_sandbox(vault, router)
-    argv = writer_invoke(writer, prompt, vault, router)
-    stdin = subprocess.DEVNULL
+    prompt = write_runtime_prompt(base, vault, router, day, kind)
     handle = None
-    if kind in ("codex", "claude"):
-        handle = open(prompt, "rb")
-        stdin = handle
     try:
-        proc = subprocess.run(argv, cwd=str(vault), stdin=stdin, env=_lane.cli_env())  # long-lived CLI token, if any
+        if kind == "grok":
+            write_grok_sandbox(vault, router)
+        argv = writer_invoke(writer, prompt, vault, router)
+        if kind in ("codex", "claude"):
+            handle = prompt.open("rb")
+        proc = _lane.run_host_cli(vault, writer, argv, len(prompt.read_text(encoding="utf-8")),
+                                  cwd=str(vault), stdin=handle if handle is not None else subprocess.DEVNULL)
         code = int(proc.returncode or 0)
+    except subprocess.TimeoutExpired:
+        code = 124
     except OSError:
         code = 1
     finally:
         if handle is not None:
             handle.close()
         prompt.unlink(missing_ok=True)
-    from api_writer import target_day, write_pending
-
-    day = target_day()
     if not distill_wrote(vault, day):
         write_pending(
             vault,
             day,
             f"CLI writer {kind} left no seal (exit {code}). Timer on; left to-summarize.",
         )
-        print(
-            "Lmemory: CLI writer left a to-summarize note.",
-            file=sys.stderr,
-        )
-    return 0
+        print(f"Lmemory: CLI writer left no valid daily seal (exit {code}).", file=sys.stderr)
+        return code or 1
+    return code
 
 
 def exec_distill(probe: bool) -> int:
-    vault = vault_root()
+    from api_writer import target_day, write_pending
+    from nightly import set_frontmatter
+
+    vault = vault_root().resolve()
+    day = target_day()
+    rc = 1
+    try:
+        rc = _exec_writer(vault, day, probe)
+    except _lane.NoModel as exc:
+        print(f"Lmemory: daily seal deferred: {exc}", file=sys.stderr)
+        if not distill_wrote(vault, day):
+            write_pending(vault, day, str(exc))
+        rc = 0
+    finally:
+        sealed = distill_wrote(vault, day)
+        state = "sealed" if sealed else "failed" if rc else "deferred"
+        if not sealed:
+            write_pending(vault, day, f"Daily seal {state}; see daily job output.")
+        health = zones.path(vault, "90 系统文件/自动化/日更健康.md")
+        fields = {
+            "daily_seal_status": state,
+            "daily_seal_target": day.isoformat(),
+            "daily_seal_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        if sealed:
+            fields["daily_seal_last_ok"] = day.isoformat()
+        set_frontmatter(health, fields)
+        print(f"Lmemory: daily seal {state} for {day.isoformat()}.", file=sys.stderr)
+    return rc
+
+
+def _exec_writer(vault: Path, day: date, probe: bool) -> int:
     payload = status_payload(detect=True, probe=probe)
     patch_health(vault, payload["key"], payload["writer"])
     ok, code, msg = distill_gate(payload)
@@ -579,9 +610,9 @@ def exec_distill(probe: bool) -> int:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from api_writer import run as run_api
 
-        return run_api(live, extra)
+        return run_api(live, extra, day=day)
     if writer_ok(probe_result) and not probe_result.startswith("api-writer") and writer:
-        return run_cli_writer(writer, vault, router)
+        return run_cli_writer(writer, vault, router, day)
     notify.send(notify.NO_WRITER, kind="no-writer")
     if probe_result.endswith(":unconfined"):
         print(f"Lmemory: {writer_kind(probe_result)} is logged in but not used: it runs with no confinement Lmemory "

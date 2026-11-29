@@ -122,6 +122,22 @@ def test_bad_requests_get_clear_codes(server):
     assert _post(url, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"MCP-Protocol-Version": "1999-01-01"})[0] == 400
     code, reply = _post(url, {"jsonrpc": "2.0", "id": 9, "method": "no/such"})
     assert code == 200 and reply["error"]["code"] == -32601
+    code, reply = _post(url, {"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                              "params": {"name": "lmemory_ask", "arguments": [1]}})
+    assert code == 200 and reply["result"]["isError"] is True
+    code, reply = _post(url, {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": ["bad"]})
+    assert code == 200 and reply["result"]["isError"] is True
+
+    sys.path.insert(0, str(SERVER.parent))
+    import mcp_server as m
+    orig_http, orig_call = m.HTTP, m.call
+    try:
+        m.HTTP = True
+        m.call = lambda *_a, **_k: (_ for _ in ()).throw(OSError("/secret/server/path/db.sqlite"))
+        err_reply = m._safe_handle({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "lmemory_ask"}})
+        assert err_reply["error"] == {"code": -32603, "message": "internal error"}
+    finally:
+        m.HTTP, m.call = orig_http, orig_call
 
 
 def test_parallel_calls_all_answer(server):

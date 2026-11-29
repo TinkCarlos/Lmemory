@@ -124,11 +124,12 @@ def test_run_cli_writer_leaves_pending(tmp_path, monkeypatch):
 
     class Fake:
         returncode = 0
+        stdout = None
 
     monkeypatch.setattr("resolve.subprocess.run", lambda *a, **k: Fake())
     from resolve import bundled_router, run_cli_writer
 
-    assert run_cli_writer(str(writer), vault, bundled_router()) == 0
+    assert run_cli_writer(str(writer), vault, bundled_router()) == 1
     pending = vault / "05 时间日志" / "2026-08" / "21｜待总结.md"
     assert pending.is_file()
     assert "to-summarize" in pending.read_text(encoding="utf-8")
@@ -143,6 +144,22 @@ def test_codex_invoke_isolates_vault(tmp_path):
     assert argv[-1] == "-"
     assert "-C" in argv
     assert str(vault) in argv
+
+
+def test_cli_prompt_uses_authenticated_lane_and_dated_evidence(tmp_path):
+    from datetime import date
+    from pathlib import Path
+
+    from resolve import bundled_router, write_runtime_prompt
+
+    base = Path(__file__).resolve().parents[1] / "extras/host-daily-evolution/PROMPT.md"
+    prompt = write_runtime_prompt(base, tmp_path, bundled_router(), date(2026, 11, 25), "codex")
+    text = prompt.read_text(encoding="utf-8")
+    assert "Writer channel: authenticated codex CLI" in text
+    assert "Proceed without an API provider or flagship model receipt" in text
+    assert "Seal the daily log for 2026-11-25" in text
+    assert "record of the earlier attempt" in text
+    assert "*_API_KEY" not in text
 
 
 def test_collect_keys_reads_install_keys_file(tmp_path, monkeypatch):

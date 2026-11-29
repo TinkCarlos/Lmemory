@@ -1,9 +1,7 @@
 # Self-evolution writer prompt
 
 The OS scheduler runs this prompt once the nightly job is installed (the one-line install asks first).
-
-Lane 1: vault-page `*_API_KEY` — lock that provider's flagship model, then distill and promote.
-Lane 2: no key — Claudian-class subscription CLI already logged in (`grok` / official Codex / `claude` / opencode / …) does the same work.
+The scheduler chooses the writer and supplies its runtime context and the target date.
 
 Do not use a PATH-level `agent`. `dsh plugin add` is a mount, not this writer.
 
@@ -21,8 +19,7 @@ The timer injects `LMEMORY_ROUTER` — that script only. Do not use `obsidian-kn
 ## Do not
 
 - Edit `canonical_sources.psv`
+- Edit the daily health and nightly upkeep pages. The scheduler records its own results there.
 - Move Clippings originals
 - Call a second memory system
 - Treat this job as a DeepSeek Harness plugin feature
-
-Default `90 系统文件/自动化/日更健康.md` `lamp: running`. Distill needs the key. If you turned the timer off, `lamp: unused`.

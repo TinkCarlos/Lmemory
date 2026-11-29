@@ -14,46 +14,18 @@ import argparse
 import json
 import os
 import re
+import sys
 from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DAY_FILE = re.compile(r"^(\d{2})[|｜](.+)\.md$")
-STUB_MARKERS = ("待总结", "to-summarize", "to_summarize")
-LOG_DIR = "05 时间日志"
-
-
-def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    if not text.startswith("---"):
-        return {}, text
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return {}, text
-    found: dict[str, str] = {}
-    for raw in parts[1].splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or ":" not in line:
-            continue
-        name, val = line.split(":", 1)
-        found[name.strip()] = val.strip().strip('"').strip("'")
-    return found, parts[2]
-
-
-def is_stub(path: Path, fm: dict[str, str]) -> bool:
-    name = path.name
-    lowered = name.lower()
-    if any(marker in name or marker in lowered for marker in STUB_MARKERS):
-        return True
-    status = fm.get("status", "").lower().replace("_", "-")
-    return status == "to-summarize"
-
-
-def is_empty_body(body: str) -> bool:
-    return not body.strip()
+sys.path.insert(0, str(ROOT / "skill/lmemory/scripts"))
+import zones  # noqa: E402
+from daily_seal import DAY_FILE, LOG_DIR, classify_day  # noqa: E402
 
 
 def iter_day_files(vault: Path) -> list[tuple[date, Path]]:
-    root = vault / LOG_DIR
+    root = zones.path(vault, LOG_DIR)
     if not root.is_dir():
         return []
     found: list[tuple[date, Path]] = []
@@ -73,28 +45,6 @@ def iter_day_files(vault: Path) -> list[tuple[date, Path]]:
                 continue
             found.append((day, path))
     return found
-
-
-def classify_day(paths: list[Path]) -> tuple[str, str | None]:
-    """sealed | stub | empty. If a real note exists, the day is sealed."""
-    kinds: list[tuple[str, Path]] = []
-    for path in paths:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        fm, body = parse_frontmatter(text)
-        if is_stub(path, fm):
-            kinds.append(("stub", path))
-        elif is_empty_body(body):
-            kinds.append(("empty", path))
-        else:
-            kinds.append(("sealed", path))
-    for kind, path in kinds:
-        if kind == "sealed":
-            return "sealed", path.name
-    if any(kind == "empty" for kind, _ in kinds):
-        empty = next(path for kind, path in kinds if kind == "empty")
-        return "empty", empty.name
-    stub = kinds[0][1]
-    return "stub", stub.name
 
 
 def streaks(days: list[date]) -> list[tuple[date, date, int]]:
@@ -171,7 +121,7 @@ def measure(
 
     return {
         "vault": str(vault),
-        "log_dir": str(vault / LOG_DIR),
+        "log_dir": str(zones.path(vault, LOG_DIR)),
         "from_date": from_date.isoformat() if from_date else None,
         "through_date": through_date.isoformat() if through_date else None,
         "expected_days": len(window_days),

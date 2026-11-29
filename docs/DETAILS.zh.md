@@ -1,7 +1,7 @@
 # Lmemory 详细说明
 
 <!-- lmemory-status:start (source: docs/STATUS.zh.md; run scripts/sync_status.py) -->
-> **Lmemory v2.1.3（2026-11-21）。** 由 [Tink](https://github.com/TinkCarlos) 维护。[发布说明](https://github.com/TinkCarlos/Lmemory/releases/tag/v2.1.3) · [中英文排序对照](https://github.com/TinkCarlos/Lmemory/blob/v2.1.3/docs/BENCHMARK.md#bilingual-ranking-2026-11-21)。上游历史测量见 [NUMBERS.zh.md](https://github.com/TinkCarlos/Lmemory/blob/v2.1.3/docs/NUMBERS.zh.md)。 [安装指南](https://github.com/TinkCarlos/Lmemory/blob/v2.1.3/README.zh.md).
+> **Lmemory v2.1.4（2026-11-29）。** 由 [Tink](https://github.com/TinkCarlos) 维护。[发布说明](https://github.com/TinkCarlos/Lmemory/releases/tag/v2.1.4) · [中英文排序对照](https://github.com/TinkCarlos/Lmemory/blob/v2.1.4/docs/BENCHMARK.md#bilingual-ranking-2026-11-21)。上游历史测量见 [NUMBERS.zh.md](https://github.com/TinkCarlos/Lmemory/blob/v2.1.4/docs/NUMBERS.zh.md)。 [安装指南](https://github.com/TinkCarlos/Lmemory/blob/v2.1.4/README.zh.md).
 <!-- lmemory-status:end -->
 
 > 历史评测与客户端记录来自上游。Lmemory 的本次复测以 README 中标明的构建和基准为准。

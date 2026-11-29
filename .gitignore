@@ -6,6 +6,8 @@
 template/.obsidian/
 __pycache__/
 .pytest_cache/
+.ruff_cache/
+.codegraph/
 .venv/
 extras/host-daily-evolution/.runtime-prompt.md
 node_modules/

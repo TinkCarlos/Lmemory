@@ -1,15 +1,21 @@
 export interface Hit { page: string; tier: string; status: string; how: string }
+export interface Reference { page: string; kb: string; title: string; source: string }
+export type AnswerState = "direct" | "related" | "none" | "";
 
 export declare class Answer {
   readonly text: string;
   readonly isError: boolean;
   readonly fields: Record<string, string>;
+  /** The receipt's memory verdict; "" if it does not report a recognized state. */
+  readonly state: AnswerState;
   readonly hits: Hit[];
-  /** The page the answer comes from; "" when the memory does not know. */
+  /** Knowledge-base sources, in receipt order. They are not memory decisions. */
+  readonly references: Reference[];
+  /** The locked page or best live recall hit. A related hit is not a confirmed answer. */
   readonly page: string;
-  /** The one line that answers it; "" when the memory does not know. */
+  /** The one-line hint from the receipt, or "" on refusal. */
   readonly how: string;
-  /** true when the vault has nothing on it (`recall: none`). */
+  /** The legacy refusal flag (`recall: none`), not a test for a direct answer. */
   readonly refused: boolean;
   readonly confidence: string;
   toString(): string;

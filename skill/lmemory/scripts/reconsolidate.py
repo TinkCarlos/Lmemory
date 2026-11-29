@@ -160,7 +160,7 @@ def main() -> int:
         try:
             verdict = ask(vault, PROMPT + "\n".join(blocks))
         except llm.NoModel as exc:
-            print(f"learning skipped: {exc}", file=sys.stderr)
+            print(f"learning {exc.state}: {exc}", file=sys.stderr)
             return 0
         new_lines = []
         for it in items:

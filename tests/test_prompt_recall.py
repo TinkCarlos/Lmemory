@@ -437,3 +437,39 @@ def test_scan_transcript_persists_reset_on_truncate_to_empty_and_guards_empty_si
             os.environ.pop("LMEMORY_STATE_DIR", None)
         else:
             os.environ["LMEMORY_STATE_DIR"] = env_old
+
+
+def test_expired_nocapture_and_scan_survive_other_session_gc_and_compact_reset(box):
+    ask = "测试环境的数据有没有办法留下来，我下周要演示"
+    assert _say(box, "#不记 今天先看目录", sid="nc.fresh") == ""
+    nc_fresh = box["state"] / "recalled/claude-nc.fresh.last.nocapture"
+    old_ts = 1_700_000_000
+    os.utime(nc_fresh, (old_ts, old_ts))
+    assert "团队手册/测试环境.md" in _note(_say(box, ask, sid="nc.fresh"))
+    assert nc_fresh.exists() and nc_fresh.stat().st_mtime > old_ts
+    assert json.loads((box["state"] / "recalled.jsonl").read_text(encoding="utf-8").splitlines()[-1])["sentence"] == ""
+
+    sid = "nc.last.scan.json"  # 会话 ID 自身以 .last.scan.json 结尾，清理只剥一层真实后缀
+    tx = box["tmp"] / "scan-keep.jsonl"
+    tx.write_text(json.dumps({"type": "user", "isCompactSummary": "false",
+                              "message": {"role": "user", "content": "#不记 先看测试环境"}}) + "\n", encoding="utf-8")
+    p_tx = {"prompt": ask, "session_id": sid, "cwd": str(box["tmp"]), "transcript_path": str(tx)}
+    r_tx = subprocess.run([sys.executable, str(HOOK), "prompt", "--agent", "claude"], input=json.dumps(p_tx),
+                          env=box["env"], capture_output=True, text=True, timeout=60)
+    assert "团队手册/测试环境.md" in _note(r_tx.stdout)
+    nc = box["state"] / f"recalled/claude-{sid}.last.nocapture"
+    sf = box["state"] / f"recalled/claude-{sid}.last.scan.json"
+    assert sf.exists() and json.loads(sf.read_text(encoding="utf-8"))["nocapture"] is True
+    nc.touch()
+    os.utime(nc, (old_ts, old_ts))
+    os.utime(sf, (old_ts, old_ts))
+    assert _say(box, ask, sid="other-gc")  # 新会话触发过期清理，不能误删活跃会话的 .last.nocapture 或 .last.scan.json
+    assert nc.exists() and sf.exists()
+    subprocess.run([sys.executable, str(HOOK), "start", "--agent", "claude"], check=True, env=box["env"],
+                   input=json.dumps({"session_id": sid, "source": "compact", "cwd": str(box["tmp"])}),
+                   capture_output=True, text=True, timeout=60)
+    assert "团队手册/测试环境.md" in _note(_say(box, ask, sid=sid))
+    assert nc.exists() and nc.stat().st_mtime > old_ts and sf.exists()
+    assert json.loads((box["state"] / "recalled.jsonl").read_text(encoding="utf-8").splitlines()[-1])["sentence"] == ""
+    assert recollect._line_compaction_kind('{"isCompactSummary":"false"}', "claude") == ""
+    assert recollect._line_compaction_kind('{"isCompactSummary":true}', "claude") == "summary"

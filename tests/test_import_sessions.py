@@ -398,3 +398,18 @@ def test_a_session_that_grew_sends_only_its_new_turns(env, monkeypatch):
     assert "digest_turns: 4" in page
     assert "- 发版只从 main 打 tag（09:05）" in page and "- 灰度先放 10%（11:05）" in page  # both halves kept
     assert first == 2 and path.exists()
+
+
+def test_read_claude_keeps_string_false_is_compact_summary_turn(tmp_path):
+    sys.path.insert(0, str(SCRIPTS))
+    import import_sessions as imp
+
+    f = tmp_path / "c.jsonl"
+    f.write_text(
+        json.dumps({"type": "user", "isCompactSummary": "false", "origin": {"kind": "human"}, "timestamp": _ts(0),
+                    "message": {"role": "user", "content": "发版只走 tag"}}) + "\n"
+        + json.dumps({"type": "assistant", "timestamp": _ts(0),
+                      "message": {"role": "assistant", "content": [{"type": "text", "text": "好的。"}]}}) + "\n",
+        encoding="utf-8",
+    )
+    assert len(imp.read_claude(f)["turns"]) == 1

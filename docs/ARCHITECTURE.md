@@ -1,7 +1,7 @@
 # Lmemory Obsidian architecture
 
 <!-- lmemory-status:start (source: docs/STATUS.md; run scripts/sync_status.py) -->
-> **Lmemory v2.1.3 (2026-11-21).** Maintained by [Tink](https://github.com/TinkCarlos). See the [release notes](https://github.com/TinkCarlos/Lmemory/releases/tag/v2.1.3) and the [bilingual ranking comparison](https://github.com/TinkCarlos/Lmemory/blob/v2.1.3/docs/BENCHMARK.md#bilingual-ranking-2026-11-21). Historical upstream measurements are labeled in [NUMBERS.md](https://github.com/TinkCarlos/Lmemory/blob/v2.1.3/docs/NUMBERS.md). [Installation](https://github.com/TinkCarlos/Lmemory/blob/v2.1.3/README.md).
+> **Lmemory v2.1.4 (2026-11-29).** Maintained by [Tink](https://github.com/TinkCarlos). See the [release notes](https://github.com/TinkCarlos/Lmemory/releases/tag/v2.1.4) and the [bilingual ranking comparison](https://github.com/TinkCarlos/Lmemory/blob/v2.1.4/docs/BENCHMARK.md#bilingual-ranking-2026-11-21). Historical upstream measurements are labeled in [NUMBERS.md](https://github.com/TinkCarlos/Lmemory/blob/v2.1.4/docs/NUMBERS.md). [Installation](https://github.com/TinkCarlos/Lmemory/blob/v2.1.4/README.md).
 <!-- lmemory-status:end -->
 
 This is the protocol detail. README is the entry; [`PROTOCOL.md`](../PROTOCOL.md) is the invariant list. The author’s private notes are not in this repository.
@@ -174,7 +174,11 @@ When building paragraph evidence, the English duration, date and frequency patte
 
 ### Nightly upkeep (bundled timer)
 
-After the daily seal, the timer (`run.sh`; `run.py` on Windows) runs `nightly.py`: `compile_subconscious.py` → `reconsolidate.py` → `consolidate_topics.py` → `answer_cards.py` → `checkup.py`; `LMEMORY_NIGHTLY=0` turns them off. Each is independent and none changes the seal's exit code. Each outcome (state, reason, model lane, calls, characters sent — metadata only) is written to `90 系统文件/自动化/夜间维护.md` and the health page (`nightly`, `nightly_at`); `status` prints it and raises `host_action` when steps are skipped, failing, or three days old. `--dry-run` lists what would be sent and written with no model call. Model steps go through `llm.py`, which owns the provider table, the flagship lock and the CLI candidates with their login probes; `api_writer.py` and `resolve.py` import them, so both lanes see the same providers and CLIs in the same order — `*_API_KEY` first (model from `LMEMORY_LEARN_MODEL` or the catalog flagship), then the CLI the writer would pick; `LMEMORY_LEARN_CLI` is the host's explicit pick and goes first. Machine output is recall-only and `provisional`: learned triggers, topic dossiers, and answer cards (specifics checked as whole tokens, answer words drawn from the page, question grounded in the page, then a second model pass on question / answer / meaning; keyed to the page hash; printed as `answer (generated):`). None of it can claim a page.
+The timer (`run.sh`, or `run.py` on Windows) attempts the daily seal and then runs the independent maintenance steps in `nightly.py`. `LMEMORY_NIGHTLY=0` leaves maintenance off. A daily seal requires a nonempty Markdown body for the target date. Pending notes do not qualify. Either stage can make the timer return nonzero, and a disabled, skipped or budget-deferred step does not. See the [daily writer contract](../extras/host-daily-evolution/README.md#contract) for status fields and exit behavior.
+
+Model steps go through `llm.py`, which owns the provider table, flagship selection, CLI detection, and the shared CLI budget. Machine output stays recall-only and `provisional`. That covers learned triggers, topic dossiers and verified answer cards keyed to page hashes. See [the host lane](HOST-LANE.md) for selection and quota accounting.
+
+**2026-11-26, local maintenance repair.** The writer and seal checker now share note validation. The timer propagates failures and the health receipt exposes the seal separately from upkeep. The installed release tag is unchanged.
 
 ### Zone names
 

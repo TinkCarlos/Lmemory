@@ -23,6 +23,7 @@ TIMEOUT = 180
 MAX_ROUNDS = 12
 MAX_FILE_BYTES = 120_000
 DENIED_NAMES = frozenset({"canonical_sources.psv", "自进化钥匙.md"})
+STATUS_PAGES = ("90 系统文件/自动化/日更健康.md", "90 系统文件/自动化/夜间维护.md")
 
 HERE = Path(__file__).resolve().parent
 PROMPT = HERE / "PROMPT.md"
@@ -46,6 +47,7 @@ def _load_lane():
 
 _lane = _load_lane()
 import zones  # noqa: E402  (skill scripts dir, appended by _load_lane)
+from daily_seal import is_sealed  # noqa: E402
 from lmemory_redact import is_secret_page, redact  # noqa: E402
 CHAT_SPECS = _lane.CHAT_SPECS
 lock_flagship = _lane.lock_flagship
@@ -207,10 +209,11 @@ def parse_files_payload(text: str) -> list[dict[str, str]]:
 
 def apply_files(vault: Path, files: list[dict[str, str]]) -> int:
     written = 0
+    protected = {zones.path(vault, rel).resolve().as_posix().casefold() for rel in STATUS_PAGES}
     for item in files[:8]:
         # 模型按默认区名给路径；库里改过区名就换成真实路径
         path = safe_vault_path(vault, zones.real(vault, str(item.get("path") or "")))
-        if path is None:
+        if path is None or path.as_posix().casefold() in protected:
             continue
         body = item["content"]
         if len(body.encode("utf-8")) > MAX_FILE_BYTES:
@@ -333,14 +336,15 @@ def _http_json(url: str, payload: dict, headers: dict[str, str]) -> dict:
 def write_pending(vault: Path, day: date, reason: str) -> None:
     month = zones.path(vault, "05 时间日志") / day.strftime("%Y-%m")
     path = month / f"{day.strftime('%d')}｜待总结.md"
-    if path.exists():
-        return
     month.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        f"---\ntitle: {day.strftime('%d')}｜待总结\ntype: daily-log\nstatus: to-summarize\ndate: {day.isoformat()}\n---\n\n"
-        f"# {day.strftime('%d')}｜待总结\n\n{reason}\n",
-        encoding="utf-8",
-    )
+    try:
+        with path.open("x", encoding="utf-8") as note:
+            note.write(
+                f"---\ntitle: {day:%d}｜待总结\ntype: daily-log\nstatus: to-summarize\ndate: {day.isoformat()}\n---\n\n"
+                f"# {day:%d}｜待总结\n\n{reason}\n"
+            )
+    except FileExistsError:
+        pass
 
 
 def run_openai_tools(vault: Path, spec: dict[str, str], key: str, user: str) -> int:
@@ -447,8 +451,9 @@ def apply_flagship_lock(spec: dict[str, str], key: str) -> dict[str, str]:
     return spec
 
 
-def run(keys: dict[str, str], extra: dict[str, str] | None = None) -> int:
+def run(keys: dict[str, str], extra: dict[str, str] | None = None, *, day: date | None = None) -> int:
     vault = vault_root()
+    day = day or target_day()
     extra = extra or {}
     spec = pick_chat(keys, extra)
     if spec is None:
@@ -456,14 +461,13 @@ def run(keys: dict[str, str], extra: dict[str, str] | None = None) -> int:
         return 1
     secret = keys.get(spec["name"], "")
     spec = apply_flagship_lock(spec, secret)
-    day = target_day()
     user = (
         f"Vault root: {vault}\n"
-        f"Target day: {day.isoformat()} (yesterday unless TARGET_DATE is set).\n"
+        f"Fixed target day: {day.isoformat()}.\n"
         f"Observed at: {datetime.now().isoformat(timespec='seconds')}\n"
         f"Locked model: {spec['model']}\n"
         f"Snapshot:\n{collect_snapshot(vault, day)}\n"
-        "Use tools if available. Seal yesterday, distill, and when the five gates pass "
+        f"Use tools if available. Seal the daily log for {day.isoformat()}, distill, and when the five gates pass "
         "write provisional the same day. Do not write active. Do not edit the key page."
     )
     os.chdir(str(vault))
@@ -479,11 +483,12 @@ def run(keys: dict[str, str], extra: dict[str, str] | None = None) -> int:
         else:
             wrote = run_single_shot(vault, spec, secret, user)
     except SystemExit:
-        write_pending(vault, day, "chat API failed; left to-summarize.")
+        if not is_sealed(vault, day):
+            write_pending(vault, day, "chat API failed; left to-summarize.")
         raise
-    if wrote == 0:
-        write_pending(vault, day, "API writer produced no files; left to-summarize.")
-        print("Lmemory: API writer left a to-summarize note.", file=sys.stderr)
-        return 0
+    if not is_sealed(vault, day):
+        write_pending(vault, day, "API writer left no valid daily seal.")
+        print("Lmemory: API writer left no valid daily seal.", file=sys.stderr)
+        return 1
     print(f"Lmemory: API writer wrote {wrote} file(s) via {spec['name']}/{spec['model']}.")
     return 0

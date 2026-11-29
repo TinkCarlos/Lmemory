@@ -50,7 +50,7 @@ sys.path.insert(0, str(HERE))
 from lmemory_home import vault_path  # noqa: E402
 import team  # noqa: E402
 
-VERSION = "2.1.3"
+VERSION = "2.1.4"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 ROUTES = ("search", "preference", "correction", "memory", "project", "suggest")
 INSTRUCTIONS = (
@@ -757,7 +757,8 @@ def handle(msg: dict) -> dict | None:
     method, mid = msg.get("method"), msg.get("id")
     if mid is None:  # notification
         return None
-    params = msg.get("params") or {}
+    params = msg.get("params")
+    params = params if isinstance(params, dict) else {}
     if method == "initialize":
         global CLIENT
         info = params.get("clientInfo")
@@ -790,6 +791,15 @@ def handle(msg: dict) -> dict | None:
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
+def _safe_handle(msg: dict) -> dict | None:
+    try:
+        return handle(msg)
+    except Exception as exc:  # noqa: BLE001  single bad call must not kill stdio or drop an HTTP reply
+        mid = msg.get("id")
+        detail = "internal error" if HTTP else f"internal error: {str(exc)[:300]}"
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": detail}} if mid is not None else None
+
+
 def serve_stdio() -> int:
     for line in sys.stdin:
         line = line.strip()
@@ -800,15 +810,7 @@ def serve_stdio() -> int:
         except ValueError:
             reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
         else:
-            if isinstance(msg, dict):
-                try:
-                    reply = handle(msg)
-                except Exception as exc:  # noqa: BLE001  single bad call must not kill a long-lived stdio server
-                    mid = msg.get("id")
-                    reply = ({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"internal error: {str(exc)[:300]}"}}
-                             if mid is not None else None)
-            else:
-                reply = None
+            reply = _safe_handle(msg) if isinstance(msg, dict) else None
         if reply is not None:
             sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
             sys.stdout.flush()
@@ -825,7 +827,8 @@ def _rpc_summary(msg) -> dict:
         if not isinstance(params, dict):
             params = {}
         out["tool"] = params.get("name")
-        q = str((params.get("arguments") or {}).get("query") or "")
+        args = params.get("arguments")
+        q = str((args.get("query") if isinstance(args, dict) else "") or "")
         if q:
             out["q_sha256"] = hashlib.sha256(q.encode("utf-8")).hexdigest()[:16]
     return out
@@ -1007,7 +1010,7 @@ def make_handler(token: str, allowed_origins: list[str], started: float):
             _ctx.vault, _ctx.label = (bank["vault"], name) if bank else (None, None)
             _ctx.who, _ctx.role, _ctx.auth = ident
             try:
-                replies = [r for r in (handle(m) if isinstance(m, dict) else
+                replies = [r for r in (_safe_handle(m) if isinstance(m, dict) else
                                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
                                        for m in (msg if batch else [msg])) if r is not None]
             finally:
@@ -1018,8 +1021,9 @@ def make_handler(token: str, allowed_origins: list[str], started: float):
             if summary.get("rpc") == "tools/call":
                 res = (replies[0].get("result") or {}) if replies else {}
                 text = "".join(c.get("text", "") for c in res.get("content") or [] if isinstance(c, dict))
+                is_err = bool(res.get("isError") or (replies and "error" in replies[0]))
                 METRICS.observe(name or LABEL or "default", str(summary.get("tool") or ""),
-                                "error" if res.get("isError") else "ok", time.perf_counter() - t0, "recall: none" in text)
+                                "error" if is_err else "ok", time.perf_counter() - t0, "recall: none" in text)
             if name:
                 summary["bank"] = name
             if not replies:  # only notifications or responses: accepted, nothing to say

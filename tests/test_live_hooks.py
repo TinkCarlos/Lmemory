@@ -125,10 +125,17 @@ def test_codex_prompt_hook_prints_nothing_and_notes_the_correction_as_codex(box)
                                                 "prompt": "以后一律用 pnpm，不要再用 npm", "transcript_path": None})
     assert res.returncode == 0 and res.stdout == ""
     page = next(box["folder"].glob("*纠正候选.md")).read_text(encoding="utf-8")
-    assert "会话 `codex:019a7f00`" in page and "项目 api" in page
+    assert "会话 `codex:019a7f00-aaaa`" in page and "项目 api" in page
     import corrections
 
-    assert list(corrections.pending(box["folder"])) == [(date.today().isoformat(), "019a7f00")]
+    other = _hook(box["env"], "prompt", "codex", {"session_id": "019a7f00-bbbb", "cwd": str(box["work"]),
+                                                  "prompt": "以后一律用 bun，不要再用 npm", "transcript_path": None})
+    assert other.returncode == 0
+    pending = corrections.pending(box["folder"])
+    day = date.today().isoformat()
+    assert set(pending) == {(day, "019a7f00-aaaa"), (day, "019a7f00-bbbb")}
+    assert "pnpm" in pending[(day, "019a7f00-aaaa")][0]["said"]
+    assert "bun" in pending[(day, "019a7f00-bbbb")][0]["said"]
 
 
 def test_codex_turn_end_records_the_turn_without_a_model_call(box):

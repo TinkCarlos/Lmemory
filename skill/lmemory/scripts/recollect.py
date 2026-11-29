@@ -664,7 +664,7 @@ def _line_has_nocapture(raw: str, agent: str) -> bool:
     from lmemory_redact import human_words
 
     if agent == "claude":
-        if d.get("type") != "user" or d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary"):
+        if d.get("type") != "user" or d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary") is True:
             return False
         origin = d.get("origin")
         if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
@@ -736,7 +736,7 @@ def _line_compaction_kind(raw: str, agent: str) -> str:
             return ""
         if d.get("type") == "system" and d.get("subtype") == "compact_boundary":
             return "boundary"
-        if d.get("isCompactSummary"):
+        if d.get("isCompactSummary") is True:
             return "summary"
         return ""
     if agent == "antigravity":
@@ -843,7 +843,7 @@ def scan_transcript(agent: str, session: str, transcript: Path) -> dict:
                             d = json.loads(raw)
                         except ValueError:
                             d = None
-                        if isinstance(d, dict) and d.get("type") == "user" and not d.get("isCompactSummary"):
+                        if isinstance(d, dict) and d.get("type") == "user" and d.get("isCompactSummary") is not True:
                             cur["pending_compact_summary"] = False
                 if pos > old_offset:
                     cur["offset"] = pos
@@ -881,8 +881,10 @@ def reset_session(agent: str, session: str) -> bool:
         return False
     safe = re.sub(r"[^\w.-]", "_", f"{agent}-{session}")[:120]
     f = state_dir() / "recalled" / f"{safe}.json"
+    if not f.exists():
+        return False
     try:
-        f.unlink()
+        _atomic_write(f, json.dumps({"given": {}, "n": 0}, ensure_ascii=False))
         return True
     except OSError:
         return False
@@ -900,7 +902,13 @@ def no_capture(agent: str, session: str, now: bool) -> bool:
         except OSError:
             pass
         return True
-    return f.exists()
+    if f.exists():
+        try:
+            f.touch()  # 还在说话的会话续期，免得别的会话清理过期文件时误删
+        except OSError:
+            pass
+        return True
+    return False
 
 
 def learn_on() -> bool:
@@ -1080,9 +1088,17 @@ def keep_new(hits: list[dict], agent: str, session: str) -> list[dict]:
             _atomic_write(f, json.dumps(st, ensure_ascii=False))
             if fresh:
                 old = time.time() - KEEP_DAYS * 86400
+                own = {f.name, f"{f.stem}.last.json", f"{f.stem}.last.nocapture", f"{f.stem}.last.scan.json"}
                 for g in folder.glob("*"):
+                    if g.name in own:
+                        continue
                     try:
-                        if g.stat().st_mtime < old:  # 连同 .last.json / .nocapture
+                        suf = next((s for s in (".last.json", ".last.nocapture", ".last.scan.json") if g.name.endswith(s)), "")
+                        if suf:
+                            sib = folder / f"{g.name[:-len(suf)]}.json"
+                            if sib.exists() and sib.stat().st_mtime >= old:
+                                continue  # 所属会话还在活跃，保留它的标记与增量扫描游标
+                        if g.stat().st_mtime < old:  # 连同别的已过期会话的 .last.json / .nocapture / .scan.json
                             g.unlink()
                     except OSError:
                         pass

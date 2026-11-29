@@ -26,9 +26,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 KEY_LINE = re.compile(r"^(?:export\s+)?([A-Z][A-Z0-9_]+)=(.*)$")
@@ -301,27 +304,31 @@ def cli_env() -> dict[str, str]:
     return env
 
 
-class _CliLock:
-    """One `claude` at a time across Lmemory processes: concurrent CLIs refreshing the same keychain login race,
-    and the loser's refresh token is spent (it logs the CLI out). A file lock, released on exit or crash."""
+@contextmanager
+def file_lock(path: Path):
+    """Hold an exclusive cross-process lock until the file is closed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            import errno
+            import msvcrt
+            import time
 
-    def __init__(self) -> None:
-        self.fh = None
-
-    def __enter__(self):
-        try:
+            deadline = time.monotonic() + TIMEOUT
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EDEADLK) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+        else:
             import fcntl
-        except ImportError:  # Windows: no flock; the long-lived token is the fix there
-            return self
-        path = Path(os.environ.get("LMEMORY_STATE_DIR") or Path.home() / ".local/state/lmemory") / "cli.lock"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.fh = open(path, "w")
-        fcntl.flock(self.fh, fcntl.LOCK_EX)
-        return self
 
-    def __exit__(self, *exc) -> None:
-        if self.fh is not None:
-            self.fh.close()
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
 
 
 def text_argv(cli: str, prompt_file: str) -> tuple[list[str], bool]:
@@ -345,6 +352,8 @@ def text_argv(cli: str, prompt_file: str) -> tuple[list[str], bool]:
 
 class NoModel(RuntimeError):
     """No key and no logged-in CLI: the caller skips its step."""
+
+    state = "skipped"
 
 
 # ---- The host lane: the agent the user already has, through its own official CLI ---------------------------------
@@ -371,7 +380,9 @@ NEEDS_MODEL = ("会话提炼（定了什么、改了什么）", "经验卡的模
 
 
 class HostCapReached(NoModel):
-    """Today's host-CLI calls reached the cap: the caller skips its step, as with no model."""
+    """The CLI has no budget remaining today."""
+
+    state = "deferred"
 
 
 def host_cli_on() -> bool:
@@ -395,26 +406,31 @@ def _host_calls_file() -> Path:
     return Path(os.environ.get("LMEMORY_STATE_DIR") or Path.home() / ".local/state/lmemory") / "host-calls.jsonl"
 
 
+def _host_call_count(day: str) -> int:
+    log = _host_calls_file()
+    try:
+        with log.open(encoding="utf-8", errors="replace") as rows:
+            completed = sum(line.startswith('{"at": "' + day) for line in rows)
+    except FileNotFoundError:
+        completed = 0
+    try:
+        recorded_day, reserved = log.with_name("host-cli-budget").read_text(encoding="utf-8").split()
+    except FileNotFoundError:
+        return completed
+    return max(completed, int(reserved)) if recorded_day == day else completed
+
+
 def host_calls_today() -> int:
-    from datetime import date
-
-    path, today, n = _host_calls_file(), date.today().isoformat(), 0
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            n += line.startswith('{"at": "' + today)
-    return n
+    return _host_call_count(datetime.now().date().isoformat())
 
 
-def _host_record(vault: Path | None, cli: str, prompt: str, text: str, ok: bool) -> None:
+def _host_record(vault: Path | None, cli: str, started: datetime, chars_in: int, chars_out: int, ok: bool) -> None:
     """One line per host-CLI call, in the state directory and on the vault page: when, which CLI, which Lmemory
     step, characters in and out, whether it worked. Never the prompt or the reply."""
-    import sys
-    from datetime import datetime
-
-    now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    now = started.isoformat(timespec="seconds")
     kind = writer_probe_argv(cli)[0]
     step = Path(sys.argv[0] or "?").stem
-    row = {"at": now, "cli": kind, "step": step, "chars_in": len(prompt), "chars_out": len(text or ""), "ok": ok}
+    row = {"at": now, "cli": kind, "step": step, "chars_in": chars_in, "chars_out": chars_out, "ok": ok}
     try:
         path = _host_calls_file()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -437,9 +453,38 @@ def _host_record(vault: Path | None, cli: str, prompt: str, text: str, ok: bool)
                             "| 时间 | 命令行 | 步骤 | 发出字数 | 收到字数 | 结果 |\n|---|---|---|---|---|---|\n",
                             encoding="utf-8")
         with page.open("a", encoding="utf-8") as fh:
-            fh.write(f"| {now} | {kind} | {step} | {len(prompt)} | {len(text or '')} | {'成功' if ok else '失败'} |\n")
+            fh.write(f"| {now} | {kind} | {step} | {chars_in} | {chars_out} | {'成功' if ok else '失败'} |\n")
     except OSError:
         pass
+
+
+def _CliLock():
+    return file_lock(_host_calls_file().with_name("cli.lock"))
+
+
+def run_host_cli(vault: Path | None, cli: str, argv: list[str], chars_in: int, **kwargs) -> subprocess.CompletedProcess:
+    if not host_cli_on():
+        raise NoModel(f"agent CLI is disabled by {HOST_CLI_FLAG}=0")
+    with _CliLock():
+        started = datetime.now()
+        day = started.date().isoformat()
+        used = _host_call_count(day)
+        limit = host_cli_max()
+        if used >= limit:
+            raise HostCapReached(f"today's {limit} calls through the agent's CLI are used up (LMEMORY_HOST_CLI_MAX)")
+        # Reserve before launch so a crash, timeout, or lost result cannot return a slot.
+        budget = _host_calls_file().with_name("host-cli-budget")
+        pending = budget.with_suffix(".tmp")
+        pending.write_text(f"{day} {used + 1}\n", encoding="utf-8")
+        pending.replace(budget)
+        proc = None
+        try:
+            proc = subprocess.run(argv, timeout=TIMEOUT, env=cli_env(), **kwargs)
+            return proc
+        finally:
+            ok = proc is not None and proc.returncode == 0
+            chars_out = len(proc.stdout or "") if ok else 0
+            _host_record(vault, cli, started, chars_in, chars_out, ok)
 
 
 def channel_report(vault: Path | None = None) -> dict:
@@ -779,7 +824,7 @@ def complete(prompt: str, vault: Path | None = None) -> str:
     specs = {f"api:{s['name']}": s for s in api_specs(keys)}
     override = _override(keys)
     errors: list[str] = []
-    capped = False
+    capped = None
     for kind, detail in plan(vault):
         try:
             if kind in specs:
@@ -794,28 +839,24 @@ def complete(prompt: str, vault: Path | None = None) -> str:
                 _record(kind, model, prompt, text, usage)
                 return text
             if kind == "cli":
-                if host_calls_today() >= host_cli_max():
-                    capped = True  # 今天借订阅的次数用完了：跳过这一级，不算失败
-                    continue
                 with tempfile.TemporaryDirectory(prefix="lmemory-llm-") as tmp:
                     prompt_file = str(Path(tmp) / "prompt.md")
                     Path(prompt_file).write_text(prompt, encoding="utf-8")
                     argv, on_stdin = text_argv(detail, prompt_file)
-                    with _CliLock():
-                        proc = subprocess.run(argv, input=prompt if on_stdin else None, capture_output=True, text=True,
-                                              timeout=TIMEOUT, cwd=tmp, stdin=None if on_stdin else subprocess.DEVNULL,
-                                              env=cli_env())
-                _host_record(vault, detail, prompt, proc.stdout if proc.returncode == 0 else "", proc.returncode == 0)
+                    proc = run_host_cli(vault, detail, argv, len(prompt), input=prompt if on_stdin else None,
+                                        capture_output=True, text=True, cwd=tmp,
+                                        stdin=None if on_stdin else subprocess.DEVNULL)
                 if proc.returncode != 0:
                     raise RuntimeError((proc.stderr or proc.stdout)[-200:])
                 _record("cli", detail, prompt, proc.stdout)
                 return proc.stdout
+        except HostCapReached as exc:
+            capped = exc
         except (urllib.error.URLError, OSError, KeyError, IndexError, ValueError, RuntimeError,
                 subprocess.TimeoutExpired) as exc:
             errors.append(f"{kind}: {str(exc)[:160]}")
     if errors:
         raise RuntimeError("all model channels failed: " + " | ".join(errors))
-    if capped:
-        raise HostCapReached(f"today's {host_cli_max()} calls through the agent's CLI are used up "
-                             f"(LMEMORY_HOST_CLI_MAX to change, {HOST_CLI_FLAG}=0 to turn off)")
+    if capped is not None:
+        raise capped
     raise NoModel("no API key and no logged-in CLI; set a *_API_KEY or log in one of: " + ", ".join(PATH_NAMES))

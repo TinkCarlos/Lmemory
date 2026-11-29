@@ -228,7 +228,7 @@ def main() -> int:
         try:
             return build(vault, t, args.force)
         except llm.NoModel as exc:
-            return {"slug": t["slug"], "status": "skipped", "error": str(exc)[:200]}
+            return {"slug": t["slug"], "status": exc.state, "error": str(exc)[:200]}
         except Exception as exc:  # 单个主题失败不影响其它主题
             return {"slug": t["slug"], "status": "failed", "error": str(exc)[:200]}
 

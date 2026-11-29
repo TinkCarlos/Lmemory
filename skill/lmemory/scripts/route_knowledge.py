@@ -122,7 +122,14 @@ def emit_daily_seal(health: Path) -> None:
             if found:
                 through = found.group(0)
     print(f"daily_seal_source: {health}")
+    meta = parse_frontmatter(health)
+    last_ok = meta.get("daily_seal_last_ok", "")
+    if last_ok:
+        sealed = max(last_ok, sealed) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", sealed) else last_ok
     print(f"daily_seal: {sealed}")
+    for field in ("daily_seal_status", "daily_seal_target", "daily_seal_at"):
+        if meta.get(field):
+            print(f"{field}: {meta[field]}")
     if through:
         print(f"daily_seal_through: {through}")
     if pending:
@@ -158,6 +165,9 @@ def emit_host_action(health: Path, vault: Path | None = None) -> None:
     print(f"lamp: {lamp}")
     print(f"self_evolution_key: {key}")
     print(f"lmemory_writer: {writer}")
+    if meta.get("daily_seal_status") in {"failed", "deferred"}:
+        print(f"host_action: Daily seal {meta['daily_seal_status']} for {meta.get('daily_seal_target', '?')}; "
+              "see the daily job output and the pending note.")
     if key != "present" or writer != "present":
         print(
             "host_action: Distill needs a callable model. Paste *_API_KEY on "
@@ -172,15 +182,17 @@ def emit_host_action(health: Path, vault: Path | None = None) -> None:
         at = meta.get("nightly_at") or ""
         print(f"nightly: {nightly}")
         print(f"nightly_at: {at}")
+        if meta.get("nightly_last_ok_at"):
+            print(f"nightly_last_ok_at: {meta['nightly_last_ok_at']}")
         stale = False
         try:
             stale = lamp == "running" and (datetime.now() - datetime.fromisoformat(at)).days >= 3
         except ValueError:
             pass
-        if nightly in {"skipped", "failed"} or stale:
-            why = "has not run for 3+ days" if stale and nightly not in {"skipped", "failed"} else nightly
-            print(f"host_action: Nightly upkeep {why}; see {report} for each step's reason. "
-                  "Model steps need the writer's lane (a *_API_KEY, or a logged-in grok / Codex / claude / …).")
+        unsettled = {"skipped", "failed", "degraded"}
+        if nightly in unsettled or stale:
+            why = nightly if nightly in unsettled else "has not finished for 3+ days"
+            print(f"host_action: Nightly upkeep {why}; see {report} for each step's reason.")
 
 
 def emit_suggestions(query: str, vault: Path, map_path: Path, route: str = "") -> None:

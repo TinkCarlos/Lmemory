@@ -4,6 +4,15 @@
 
 Nothing yet.
 
+## 2.1.4 — 2026-11-29
+
+Hardens long-context recall across compactions, expands host integrations, and isolates daily seal accounting from upkeep deferrals.
+
+- **Compaction-aware recall and `#不记` retention.** Incremental `O(delta)` transcript scanning resets per-session recall dedupe and re-hydrates `SessionStart` context once per compaction across Claude Code (`SessionStart(compact)`, `compact_boundary`, strict boolean `isCompactSummary`), Codex (`compacted`, `context_compacted`), and Antigravity (`CHECKPOINT`), while refreshing and protecting active sessions' `.last.nocapture` and `.last.scan.json` files during expiry cleanup.
+- **MCP error isolation and JavaScript SDK parity.** Both stdio and Streamable HTTP servers guard against non-object JSON-RPC `params` or `arguments` and unexpected tool exceptions without dropping sessions. The JavaScript / TypeScript `Answer` client adds `state` (`direct`, `related`, `none`) and `references` (`knowledge_base:`).
+- **Antigravity, T3 Code, and Chinese template alignment.** Adds the Antigravity hook adapter (`extras/antigravity/lmemory-agy.py`), T3 Code envelope unwrapping and setup (`extras/antigravity/install_t3.py`), `lmemory doctor` detection, and full-statement anchor / standing-index fingerprint alignment for `template-zh`.
+- **Daily seal receipts and CLI slot locking.** Enforces cross-process locking on shared host CLI daily budgets, distinguishes `deferred`, `skipped`, and `partial` nightly step outcomes, and reports target-day seal status separately from upkeep (`daily_seal.py`). Release workflows publish installable archives and `.mcpb` bundles without container pushes.
+
 ## 2.1.3 — 2026-11-21
 
 Lmemory ranks evidence more accurately in Chinese and English. A partly matching alias or a high lexical score can no longer claim a direct answer.

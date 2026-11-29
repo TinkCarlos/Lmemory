@@ -4,7 +4,7 @@
 //   import { Lmemory } from "lmemory";
 //   const kr = Lmemory.local();                                  // the vault the one-line install recorded
 //   const a = await kr.ask("how do we ship a release?");
-//   a.page, a.how, a.refused                                     // source page, one-line answer, true = not in the vault
+//   a.state, a.page, a.how, a.references                         // memory verdict, source page, hint, KB sources
 //   await kr.close();
 //
 //   const team = Lmemory.remote("https://lmemory.example/mcp/team", { token: process.env.LMEMORY_TOKEN });
@@ -59,6 +59,32 @@ export class Answer {
     }
     return out;
   }
+
+  /** Reference material listed separately from the memory hits, in receipt order. */
+  get references() {
+    const out = [];
+    let inside = false;
+    for (const line of this.text.split("\n")) {
+      if (line.startsWith("knowledge_base:")) { inside = true; continue; }
+      if (!inside) continue;
+      if (line.startsWith("- ")) {
+        const item = line.slice(2);
+        const at = item.lastIndexOf(" kb=");
+        const page = at < 0 ? item : item.slice(0, at);
+        const kb = at < 0 ? "" : item.slice(at + 4).trim().split(/\s+/, 1)[0];
+        out.push({ page: page.trim(), kb, title: "", source: "" });
+      } else if (line.startsWith("  title: ") && out.length) {
+        out[out.length - 1].title = line.slice(9).trim();
+      } else if (line.startsWith("  source: ") && out.length) {
+        out[out.length - 1].source = line.slice(10).trim();
+      } else if (!line.startsWith(" ")) {
+        inside = false;
+      }
+    }
+    return out;
+  }
+
+  get state() { return this.fields.memory?.match(/^(direct|related|none)(?![a-z])/)?.[0] ?? ""; }
 
   get refused() { return (this.fields.recall || "").startsWith("none"); }
   get confidence() { return this.fields.recall_confidence || ""; }
@@ -147,7 +173,7 @@ export class Lmemory {
   #init() {
     this.ready ??= (async () => {
       const r = await this.#call("initialize", { protocolVersion: PROTOCOL, capabilities: {},
-        clientInfo: { name: "lmemory-js", version: "2.1.3" } });
+        clientInfo: { name: "lmemory-js", version: "2.1.4" } });
       await this.t.send({ jsonrpc: "2.0", method: "notifications/initialized" });
       return r;
     })();

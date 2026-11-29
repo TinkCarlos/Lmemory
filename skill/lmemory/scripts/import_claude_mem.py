@@ -369,6 +369,7 @@ def main() -> int:
         if res == "written":
             writes.append(f"{LOG_FOLDER}/{name}")
     decisions = project_decisions(sessions)
+    blocked = {"deferred": 0, "skipped": 0}
     for (project, root), rows in sorted(decisions.items()):
         name, _ = project_page(project, rows, root=root)
         target = rule_dir / name
@@ -379,8 +380,13 @@ def main() -> int:
                 sent += n
                 calls += 1
             except Exception as exc:  # noqa: BLE001  模型失败不影响本地导入
-                failed += 1
-                print(f"distill {project}: {str(exc)[:200]}", file=sys.stderr)
+                import llm
+
+                if isinstance(exc, llm.NoModel):
+                    blocked[exc.state] += 1
+                else:
+                    failed += 1
+                    print(f"distill {project}: {str(exc)[:200]}", file=sys.stderr)
         _, page = project_page(project, rows, digest, root)
         res = write(target, page, args.dry_run)
         counts[res] += 1
@@ -399,6 +405,7 @@ def main() -> int:
                       "observations": sum(len(s["obs"]) for s in sessions.values()),
                       "projects": len(decisions), "decisions": sum(len(v) for v in decisions.values()),
                       "distilled": calls, "distill_failed": failed, "chars": sent, **counts,
+                      **{f"distill_{state}_count": count for state, count in blocked.items() if count},
                       "writes": writes if len(writes) <= 20 else writes[:20] + [f"… {len(writes) - 20} more"]},
                      ensure_ascii=False))
     return 1 if failed and not calls else 0

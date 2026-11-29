@@ -135,7 +135,7 @@ def test_without_a_model_lane_drafting_is_skipped_quietly_and_reported(vault, mo
     assert "起草：跳过，没有可用的模型通道" in lines
     import nightly
 
-    assert nightly.classify(0, json.dumps(row, ensure_ascii=False)) == ("ok", "起草跳过：没有模型通道")
+    assert nightly.classify(0, json.dumps(row, ensure_ascii=False)) == ("skipped", "技能起草：no lane")
 
 
 def _draft(vault, monkeypatch, day: str = "") -> dict:
@@ -287,7 +287,7 @@ def test_nightly_runs_the_step_and_reports_counts(vault, monkeypatch, tmp_path):
     res = subprocess.run([sys.executable, str(SCRIPTS / "nightly.py"), "--vault", str(vault), "--steps", "skills"],
                          env=env, capture_output=True, text=True, timeout=120)
     out = json.loads(res.stdout.splitlines()[-1])
-    assert out["steps"][0]["step"] == "skills" and out["steps"][0]["state"] == "ok"
+    assert out["steps"][0]["step"] == "skills" and out["steps"][0]["state"] == "skipped"
     assert "技能" in (vault / "90 系统文件/自动化/夜间维护.md").read_text(encoding="utf-8")
 
 

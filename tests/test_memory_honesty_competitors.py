@@ -21,7 +21,7 @@ PUBLISHED_DEV = {  # docs/BENCHMARK.md, dev columns
     "bm25": (19, 30, "0/10", "1/10", "10/10"),
     "basic-memory-0.22.1": (11, 28, "2/10", "7/10", "10/10"),
     "claude-mem-13.35.0": (13, 30, "0/10", "7/10", "10/10"),
-    "lmemory-1.0.1": (0, 17, "10/10", "8/10", "9/10"),
+    "krouter-1.0.1": (0, 17, "10/10", "8/10", "9/10"),
     "bm25-floor": (3, 22, "7/10", "9/10", "10/10"),
 }
 
@@ -40,7 +40,7 @@ def test_stored_raw_output_reproduces_the_published_dev_rows():
 
 def test_live_lmemory_and_bm25_still_match_the_published_rows():
     rows = bench.questions("dev")
-    assert _row(bench.score(rows, bench.lmemory_answers(rows))) == PUBLISHED_DEV["lmemory-1.0.1"]
+    assert _row(bench.score(rows, bench.lmemory_answers(rows))) == PUBLISHED_DEV["krouter-1.0.1"]
     assert _row(bench.score(rows, bench.bm25_answers(rows))) == PUBLISHED_DEV["bm25"]
 
 

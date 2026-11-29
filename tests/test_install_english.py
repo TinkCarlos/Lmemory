@@ -423,7 +423,7 @@ def test_default_install_lists_and_backs_up_each_settings_file_it_changes(tmp_pa
     assert json.loads((gemini.parent / "settings.json.lmemory-bak").read_text(encoding="utf-8")) == {"theme": "dark"}
     listed = res.stdout.split("Files changed", 1)[1]
     assert str(gemini) in listed.split("Done.", 1)[0]
-    assert "Files and folders created:" in res.stdout and "Second Brain" in res.stdout
+    assert "Files and folders created:" in res.stdout and "Lmemory Vault" in res.stdout
     assert out["imported"] == 0 and "Past sessions were not imported" in res.stdout and "--consent" in res.stdout
 
 
