@@ -51,20 +51,30 @@ def test_tokens_split_cjk_bigrams_and_latin():
     assert r.tokens("日更健康 Groq whisper") == ["日更", "更健", "健康", "groq", "whisper"]
 
 
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
 @pytest.mark.parametrize("source", ["krouter-import", "lmemory-import"])
-def test_dated_recall_keeps_existing_imported_sessions(vault, source):
+def test_dated_recall_keeps_existing_imported_sessions(vault, source, eol):
     rel = "05 时间日志/2026-02-15 Release drills.md"
-    write(
-        vault, rel,
+    p = vault / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    raw = (
         f"---\ntype: session-excerpt\nsource: {source}\nexcerpt_format: role-lines-v2\n"
         "date: 2026-02-15\nstatus: imported\n---\n\n## Excerpt\n\n"
         "- **Q** (10:30): When does the rehearsal begin?\n"
-        "  **A**: The rehearsal begins at 09:20 UTC.\n",
-    )
+        "  **A**: The rehearsal begins at 09:20 UTC.\n"
+    ).replace("\n", eol)
+    p.write_bytes(raw.encode("utf-8"))
     res = r.recall(vault, 'In the 2026-02-15 conversation I asked "When does the rehearsal begin?"')
     assert res["history_matches"] == 1
     assert res["hits"][0]["rel"] == rel
     assert res["hits"][0]["turn_quotes"][0][1] == "The rehearsal begins at 09:20 UTC."
+    if eol == "\r\n" and source == "lmemory-import":
+        import sqlite3
+        with sqlite3.connect(r.cache_path(vault)) as con:
+            con.execute("DELETE FROM history_turns")
+            con.execute("UPDATE meta SET v='recall-v22' WHERE k='schema'")
+        upgraded = r.recall(vault, 'In the 2026-02-15 conversation I asked "When does the rehearsal begin?"')
+        assert upgraded["history_matches"] == 1
 
 
 def test_old_dated_excerpt_requires_verified_turn(vault, tmp_path, monkeypatch):

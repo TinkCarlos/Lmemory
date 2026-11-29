@@ -35,7 +35,7 @@ from canonical_lookup import LITERAL_IDENTIFIER  # noqa: E402
 redact = lmemory_redact.redact
 is_secret_page = lmemory_redact.is_secret_page  # 其他夜间脚本经 ri.is_secret_page 用它
 
-SCHEMA_VERSION = "recall-v22"  # Also index dated turns from pre-rename imports.
+SCHEMA_VERSION = "recall-v23"  # Normalize CRLF before indexing dated session turns.
 IMPORTED_SOURCES = {"lmemory-import", "krouter-import"}
 STRONG_W = 0.5  # 软权重 ≥ 此值才算"有效匹配词"
 MIN_STRONG_MATCH = 2
@@ -400,7 +400,7 @@ def refresh(vault: Path, con: sqlite3.Connection, only=None) -> dict[str, int]:
         except OSError:
             continue
         # 索引、how、问答卡核对用的都是脱敏后的文字：密钥值不进缓存，也不会从这里被打印或外发
-        text = redact(raw_bytes.decode("utf-8", errors="replace"))
+        text = redact(raw_bytes.decode("utf-8", errors="replace")).replace("\r\n", "\n")
         meta, body = split_frontmatter(text)
         title = meta.get("title") or path.stem
         status = (meta.get("status") or "").lower()
@@ -951,7 +951,7 @@ def session_turns(text: str, role_lines: bool = False, captured_only: bool = Fal
     """Yield each question, reply, and the first actual reply line in a captured page."""
     ask, reply, first, quote, when = None, [], 0, "", ""
     active, explicit_roles = not captured_only, role_lines
-    for number, line in enumerate(text.split("\n"), 1):
+    for number, line in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
         if captured_only and line.startswith("## "):
             if ask is not None:
                 yield ask, " ".join(reply), first, quote, when
