@@ -47,8 +47,17 @@ def test_no_key_borrows_the_logged_in_cli_and_records_every_call(lane):
 
 
 def test_daily_cap_stops_the_borrowing_quietly(lane, monkeypatch):
-    llm, vault, _ = lane
-    monkeypatch.setenv("LMEMORY_HOST_CLI_MAX", "1")
+    llm, vault, tmp = lane
+    keys = tmp / "none.env"
+    keys.write_text("LMEMORY_HOST_CLI_MAX=1\n", encoding="utf-8")
+    assert llm.host_cli_max() == 1
+    orig_read = type(keys).read_text
+    monkeypatch.setattr(type(keys), "read_text", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("denied")))
+    assert llm.host_cli_max() == llm.HOST_CLI_MAX_DEFAULT
+    monkeypatch.setattr(type(keys), "read_text", orig_read)
+    monkeypatch.setenv("LMEMORY_HOST_CLI_MAX", "60")  # environment overrides keys file
+    assert llm.host_cli_max() == 60
+    monkeypatch.delenv("LMEMORY_HOST_CLI_MAX")
     llm.complete("one", vault)
     with pytest.raises(llm.HostCapReached) as e:  # a NoModel: callers skip the step, as with no model
         llm.complete("two", vault)

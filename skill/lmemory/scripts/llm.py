@@ -396,8 +396,16 @@ def host_cli_on() -> bool:
 
 
 def host_cli_max() -> int:
+    val = os.environ.get("LMEMORY_HOST_CLI_MAX", "").strip()
+    if not val:
+        try:
+            path = keys_file()
+            if path.is_file():
+                val = _parse(path.read_text(encoding="utf-8", errors="replace")).get("LMEMORY_HOST_CLI_MAX", "").strip()
+        except OSError:
+            val = ""
     try:
-        return max(0, int(os.environ.get("LMEMORY_HOST_CLI_MAX", "") or HOST_CLI_MAX_DEFAULT))
+        return max(0, int(val)) if val else HOST_CLI_MAX_DEFAULT
     except ValueError:
         return HOST_CLI_MAX_DEFAULT
 
