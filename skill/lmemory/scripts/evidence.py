@@ -485,10 +485,16 @@ def time_window(question: str, now: _dt.date) -> tuple[_dt.date, _dt.date] | Non
     m = re.search(r"\b(last|this|past)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|(上|这|本)(?:个)?(?:周|星期)([一二三四五六日天])", q)
     if m:
         wd = WEEKDAY[m.group(2)] if m.group(2) else CN_WEEKDAY[m.group(4)]
-        back = (now.weekday() - wd) % 7 or 7
-        day = now - d(back)
-        if (m.group(1) == "this" or m.group(3) in ("这", "本")) and back > now.weekday():
-            day = now + d((wd - now.weekday()) % 7)
+        if m.group(3) == "上":
+            # Chinese explicit "上周X" refers to weekday X of the previous calendar week (Mon–Sun).
+            day = now - d(now.weekday() + 7 - wd)
+        elif m.group(3) in ("这", "本"):
+            day = now - d(now.weekday() - wd)
+        else:
+            back = (now.weekday() - wd) % 7 or 7
+            day = now - d(back)
+            if m.group(1) == "this" and back > now.weekday():
+                day = now + d((wd - now.weekday()) % 7)
         return day - d(1), day + d(1)
     m = re.search(r"\b(\d+|" + "|".join(EN_COUNT) + r")\s+(day|week|month|year)s?\s+ago\b|(\d+|[一二两三四五六七八九十]+)\s*(?:个)?(天|周|星期|月|年)(?:以)?前", q)
     if m:

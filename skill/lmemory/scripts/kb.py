@@ -138,7 +138,7 @@ def reason(vault: Path, rel: str, text: str | None = None) -> str:
         return "clippings"
     if not auto_on(vault):
         return ""
-    score, _why, hard = page_origin(rel, text, zones.lang(vault))
+    score, _why, hard = page_origin(zones.canon(vault, rel), text, zones.lang(vault))
     return "auto" if not hard and score >= AUTO_MIN else ""
 
 
@@ -319,7 +319,7 @@ CREATE INDEX origin_dir ON origin(dir);
 """
 ORIGIN_DROP = "DROP TABLE IF EXISTS origin;"
 MINE_PREFIX = "!"  # lmemory-kb.txt 里以 ! 开头的一行：这一页或这个文件夹是你自己的（优先于自动判断）
-OWN_DIRS = ("05 时间日志/", "90 系统文件/", "02 经验与方法/", "Agent记忆/")
+OWN_DIRS = ("01 项目/", "04 已完成与复盘/", "01 Projects/", "04 Reviews/", "05 时间日志/", "90 系统文件/", "02 经验与方法/", "Agent记忆/")
 OWN_TYPE = re.compile(r"^type:\s*[\"']?(session-excerpt|decision|correction|method|rule|topic|experience|"
                       r"experience-card|skill|lmemory-skill|log|daily|daily-log|automation-log|agent-notes|imported|"
                       r"correction-candidates|note)\b", re.M | re.I)

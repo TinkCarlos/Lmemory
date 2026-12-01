@@ -258,7 +258,8 @@ def _now_line(text: str) -> str:
     return ""
 
 
-def apply_now(vault: Path, new: str, old: str = "", page: str = "", source: str = "", author: str = "") -> dict:
+def apply_now(vault: Path, new: str, old: str = "", page: str = "", source: str = "", author: str = "",
+              project_root: str = "") -> dict:
     """Make a correction hold now, with the vault's own supersede rule: a new correction page that `supersedes` the
     old one, and the old page marked `status: superseded` when it is only that decision (≤ SMALL_PAGE lines), or the
     old line annotated when the page says other things too. Plus a line in 纠错与取代记录 and today's matching
@@ -284,18 +285,29 @@ def apply_now(vault: Path, new: str, old: str = "", page: str = "", source: str 
     day = now.date().isoformat()
     zh = bool(CJK.search(new + old))
     target, line_no, rel_old = None, -1, ""
+    target_text, target_meta = "", {}
     if page:
         rel_old = zones.canon(vault, page.strip().lstrip("/").removesuffix(".md") + ".md")
         target = zones.path(vault, rel_old)
+        vault_resolved = vault.resolve()
         try:
-            inside = target.resolve().is_relative_to(vault.resolve())
+            resolved = target.resolve()
+            inside = resolved.is_relative_to(vault_resolved)
         except (OSError, ValueError):
+            resolved = target
             inside = False
-        if not inside or not target.is_file() or rel_old.startswith(SKIP_PREFIXES) or is_secret_page(rel_old):
+        if not inside or not resolved.is_file():
+            return {"error": f"page {page!r} is not a note in this vault that a correction can supersede"}
+        rel_real = resolved.relative_to(vault_resolved)
+        target = vault / rel_real
+        rel_old = zones.canon(vault, rel_real.as_posix())
+        target_text = target.read_text(encoding="utf-8")
+        target_meta = _meta(target_text)
+        if rel_old.startswith(SKIP_PREFIXES) or is_secret_page(rel_old, target_meta):
             return {"error": f"page {page!r} is not a note in this vault that a correction can supersede"}
         if not old:
             return {"error": "old is required with page: the sentence on that page that no longer holds"}
-        line_no = _grounded(old, target.read_text(encoding="utf-8"))
+        line_no = _grounded(old, target_text)
         if line_no < 0:
             return {"error": f"the old sentence is not on {rel_old}; nothing was superseded (pass the page that says it)"}
     slug = re.sub(r'[\\/:*?"<>|#^\[\]\n]', "", new)[:24].strip() or "纠正"
@@ -328,9 +340,11 @@ def apply_now(vault: Path, new: str, old: str = "", page: str = "", source: str 
     # how 给现在的说法：正文第一条是「原来」，不写的话回执的 how 会把作废的那句当答案
     fm["how"] = "\"" + (f"现在：{new}" if zh else f"Now: {new}").replace('"', "'") + "\""
     if target is not None:  # 取代哪一页，就用那一页的标题词也能找到这一页：问旧页那件事的人看得到新说法
-        tm = _meta(target.read_text(encoding="utf-8"))
-        topic = " ".join(x for x in (tm.get("title") or target.stem, tm.get("topic_terms", "")) if x)
+        topic = " ".join(x for x in (target_meta.get("title") or target.stem, target_meta.get("topic_terms", "")) if x)
         fm["topic_terms"] = "\"" + topic.replace('"', "'")[:120] + "\""
+    eff_root = " ".join((project_root or "").split()) or target_meta.get("project_root", "").strip()
+    if eff_root:
+        fm["project_root"] = eff_root
     if author:
         fm["author"] = author
     fm["written_at"] = now.astimezone().isoformat(timespec="milliseconds")

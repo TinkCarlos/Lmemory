@@ -58,6 +58,7 @@ def test_time_window():
     assert ev.time_window("museums I visited in December", now) == (dt.date(2022, 12, 1), dt.date(2022, 12, 31))
     assert ev.time_window("from July to October", dt.date(2023, 11, 1)) == (dt.date(2023, 7, 1), dt.date(2023, 10, 31))
     assert ev.time_window("上周六去哪了", now) == (dt.date(2023, 5, 26), dt.date(2023, 5, 28))
+    assert ev.time_window("上周一说了什么", dt.date(2026, 12, 2)) == (dt.date(2026, 11, 22), dt.date(2026, 11, 24))
     assert ev.time_window("What may happen next?", now) is None
     assert ev.time_window("How do I deploy?", now) is None
     assert ev.time_window("What was the deployment policy in 2022?", now) == (dt.date(2022, 1, 1), dt.date(2022, 12, 31))

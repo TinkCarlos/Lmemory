@@ -1250,11 +1250,33 @@ def main() -> int:
                          "claude-mem's memory (the old default)")
     ap.add_argument("--ask", action="store_true",
                     help="ask before importing sessions, and about distilling and the nightly job (default: import locally without asking, no model, no nightly job)")
+    ap.add_argument("--backfill-pi", action="store_true",
+                    help="opt in to the Pi-only pilot: backfill the last 7 days into an existing vault, locally")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--unregister-mcp", action="store_true", help=argparse.SUPPRESS)  # uninstall.sh 用
     ap.add_argument("--connect", default="", metavar="APP",
                     help="only connect this app's MCP settings (e.g. claude-desktop, after quitting it), then stop")
     args = ap.parse_args()
+    if args.backfill_pi:
+        if (args.unregister_mcp or args.connect or args.timer or args.apps is not None or args.ask or args.all
+                or args.import_sessions or args.import_distill or args.minimal or args.no_import
+                or os.environ.get("LMEMORY_NO_IMPORT") == "1"):
+            ap.error("--backfill-pi is a separate local-only phase; do not combine with other setup or import modes")
+        from lmemory_home import vault_path
+        from pi_backfill import run as backfill_pi
+
+        raw = args.vault or vault_path()
+        if not raw or not Path(raw).expanduser().is_dir():
+            ap.error("--backfill-pi needs an existing memory folder (use --vault PATH)")
+        agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser()
+        try:
+            result = backfill_pi(Path(raw).expanduser(), agent_dir / "sessions", args.dry_run)
+        except (OSError, ValueError):
+            print("Pi backfill could not read history or save an excerpt; existing notes were not overwritten.",
+                  file=sys.stderr)
+            return 1
+        print(json.dumps(result))
+        return 0
     if args.unregister_mcp:
         uninstall_plugin(args.dry_run)
         unregister_apps(args.dry_run)

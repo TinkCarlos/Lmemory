@@ -16,7 +16,7 @@ def test_the_core_package_has_no_required_dependencies():
     project = text.split("[project]", 1)[1].split("\n[", 1)[0]
     assert not re.search(r"^dependencies\s*=", project, re.M)
     extras = text.split("[project.optional-dependencies]", 1)[1].split("\n[", 1)[0]
-    assert re.search(r'^langgraph = \["langgraph>=1\.0,<2"\]', extras, re.M)
+    assert re.search(r'^langgraph = \["langgraph>=1\.0,<2; python_version >= \'3\.10\'"\]', extras, re.M)
     assert re.search(r"^llamaindex = ", extras, re.M)
 
 

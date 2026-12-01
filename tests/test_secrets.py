@@ -242,3 +242,22 @@ def test_rewiring_keys_keeps_lines_it_does_not_manage(tmp_path):
     wire_keys.write_keys(path, {}, "")
     assert "LMEMORY_CLI_LOGIN" not in path.read_text(encoding="utf-8")
     assert "CLAUDE_CODE_OAUTH_TOKEN=tok" in path.read_text(encoding="utf-8")
+
+
+def test_redacts_slack_webhook_basic_auth_and_strips_lmemory_hook_note():
+    sys.path.insert(0, str(SCRIPTS))
+    from lmemory_redact import human_words, redact
+
+    slack = "https://hooks.slack.com/services/T1234ABCD/B5678EFGH/secretToken987654"
+    red_slack = redact(slack)
+    assert "/services/T1234ABCD/B5678EFGH/<redacted>" in red_slack and "secretToken987654" not in red_slack
+
+    basic = "Authorization: Basic dXNlcjpzZWNyZXRwYXNz"
+    assert redact(basic) == "Authorization: Basic <redacted>"
+
+    assert human_words("Lmemory 记忆提示：这个仓库最近 30 天在你的库里记下的决定") == ""
+    assert human_words("Lmemory memory note: decisions recorded for this repo") == ""
+    assert human_words("Lmemory experience tips (from other tasks):") == ""
+    assert human_words("Lmemory（KRouter）：\n- 决定 A") == ""
+    user_q = "Lmemory (KRouter): 为什么昨天又漏提了？"
+    assert human_words(user_q) == user_q

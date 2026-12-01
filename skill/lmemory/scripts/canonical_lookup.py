@@ -30,6 +30,10 @@ def map_for(vault: Path | None) -> Path:
 
 
 PARTICLES = set("的了着过地得")
+_CJK_RUN_RE = re.compile(r"[\u3400-\u9fff]+")
+_CLAUSE_TAIL_PARTICLE = set("吗呢吧啊没")
+_DE_PROTECT_PREV = set("目标")
+_ASCII_WORD = re.compile(r"[a-z0-9]")
 LITERAL_IDENTIFIER = re.compile(r"(?<![A-Za-z0-9_])_*[A-Z][A-Z0-9]*(?:_+[A-Z0-9]+)+_*(?![A-Za-z0-9_])")
 
 
@@ -101,18 +105,65 @@ def live_rows(
     return kept
 
 
+def _strip_cjk_particles(run: str) -> str:
+    """Strip structural Chinese particles only in longer runs (>= 4 chars) so 2-3 char content words
+    such as 目的地 / 得到 / 过时 stay intact."""
+    n = len(run)
+    if n <= 3:
+        return run
+    out: list[str] = []
+    for i, ch in enumerate(run):
+        prev = run[i - 1] if i > 0 else ""
+        nxt = run[i + 1] if i + 1 < n else ""
+        if ch == "的":
+            if prev in _DE_PROTECT_PREV or nxt == "确" or i == 0:
+                out.append(ch)
+            continue
+        if ch == "了":
+            if i > 0 and (i == n - 1 or nxt in _CLAUSE_TAIL_PARTICLE) and nxt not in ("解", "结"):
+                continue
+        if ch in ("过", "着"):
+            if i > 0 and nxt in ("了", "吗", "的"):
+                continue
+        out.append(ch)
+    return "".join(out)
+
+
+@functools.lru_cache(maxsize=65536)
+def _norm_spaced(value: str) -> str:
+    """Normalized string that preserves a single space only between adjacent ASCII alphanumeric tokens
+    so Latin substring matching can enforce word boundaries."""
+    pieces: list[str] = []
+    need_space = False
+    for char in unicodedata.normalize("NFKC", value or ""):
+        if char.isspace() or unicodedata.category(char).startswith(("P", "S")):
+            need_space = True
+            continue
+        low = char.lower()
+        if need_space and pieces and pieces[-1].isascii() and pieces[-1].isalnum() and low.isascii() and low.isalnum():
+            pieces.append(" ")
+        pieces.append(low)
+        need_space = False
+    joined = "".join(pieces)
+    return _CJK_RUN_RE.sub(lambda m: _strip_cjk_particles(m.group(0)), joined)
+
+
+def _bounded_in(needle: str, haystack: str) -> bool:
+    """True when normalized `needle` appears in `haystack` on ASCII word boundaries whenever its edges are Latin/digit."""
+    ns = _norm_spaced(needle)
+    hs = _norm_spaced(haystack)
+    if not ns or not hs:
+        return False
+    left = r"(?<![a-z0-9])" if (ns[0].isascii() and ns[0].isalnum()) else ""
+    right = r"(?![a-z0-9])" if (ns[-1].isascii() and ns[-1].isalnum()) else ""
+    return re.search(left + re.escape(ns) + right, hs) is not None
+
+
 @functools.lru_cache(maxsize=65536)
 def normalize(value: str) -> str:
     """Pure: the same string always normalizes the same way, so a resident lookup process keeps the results
     (each lookup otherwise re-normalizes every alias in the table)."""
-    chars: list[str] = []
-    for char in value:
-        if char in PARTICLES or char.isspace():
-            continue
-        if unicodedata.category(char).startswith(("P", "S")):
-            continue
-        chars.append(char.lower())
-    return "".join(chars)
+    return _norm_spaced(value).replace(" ", "")
 
 
 def load_rows(path: Path) -> list[tuple[str, list[str], str, str]]:
@@ -210,11 +261,14 @@ def alias_score(query: str, alias: str) -> int:
     if not q or not a:
         return 0
     if a == q:
-        return 1000 + len(a)
-    if a in q:
+        qs, as_ = _norm_spaced(query), _norm_spaced(alias)
+        # Prevent cross-space ASCII collisions like "not e" == "note" while allowing CJK/punct variants.
+        if qs == as_ or not (qs.isascii() and as_.isascii() and (" " in qs) != (" " in as_)):
+            return 1000 + len(a)
+    if a in q and _bounded_in(alias, query):
         # below LOCK_BAND: still ranks the suggestion, never claims the page
         return 500 + len(a) if carries(a, q) else 60 + len(a)
-    if q in a and stands_in_for(q, a):
+    if q in a and stands_in_for(q, a) and _bounded_in(query, alias):
         return 100 + len(q)
     return 0
 

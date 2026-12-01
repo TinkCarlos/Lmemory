@@ -35,7 +35,7 @@ from canonical_lookup import LITERAL_IDENTIFIER  # noqa: E402
 redact = lmemory_redact.redact
 is_secret_page = lmemory_redact.is_secret_page  # 其他夜间脚本经 ri.is_secret_page 用它
 
-SCHEMA_VERSION = "recall-v23"  # Normalize CRLF before indexing dated session turns.
+SCHEMA_VERSION = "recall-v25"  # Skip log entity triggers, dead titles/triggers, and add compound/coverage gating.
 IMPORTED_SOURCES = {"lmemory-import", "krouter-import"}
 STRONG_W = 0.5  # 软权重 ≥ 此值才算"有效匹配词"
 MIN_STRONG_MATCH = 2
@@ -82,10 +82,11 @@ being am do does did done doing have has had having can could should would will 
 what which who whom whose when where why how many much long often far old there here this that these those it its
 i me my we us our you your he him his she her they them their one ones any some all each every no not more most
 less other else than too very just also only ever still again use used using get got make made way ways thing things
-please tell know want like
+something anything everything nothing someone anyone everyone
+please tell know want like up down out off before after during within without between through until since while
 """.split())
-# 含这些虚字的双字（`天的`、`帮我`）出现得极频繁，"像词"指标会误判；只影响拒答，不影响排序
-FUNCTION_CHARS = set("的了我你他她吗呢吧啊么什")
+# 含这些虚字的双字（`天的`、`帮我`、`与优`）出现得极频繁，"像词"指标会误判；只影响拒答，不影响排序
+FUNCTION_CHARS = set("的了我你他她吗呢吧啊么什与和及在是有之于把被让给对从向到")
 CJK_RE = re.compile(r"[㐀-鿿豈-﫿]+")
 LATIN_RE = re.compile(r"[a-z0-9]+")  # 与 FTS5 unicode61 的切分一致
 
@@ -284,6 +285,7 @@ def connect(db: Path) -> sqlite3.Connection:
         schema = """
             DROP TABLE IF EXISTS vcol; DROP TABLE IF EXISTS vinst; DROP TABLE IF EXISTS vrow; DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS fm;
             DROP TABLE IF EXISTS history_turns;
+            DROP TABLE IF EXISTS memory_facts;
             CREATE VIRTUAL TABLE docs USING fts5(
                 rel UNINDEXED, title, triggers, body, uni, tier UNINDEXED, status UNINDEXED, how UNINDEXED, name UNINDEXED,
                 tokenize='unicode61');
@@ -297,6 +299,23 @@ def connect(db: Path) -> sqlite3.Connection:
             CREATE INDEX history_turn_question ON history_turns(question, day);
             CREATE INDEX history_turn_rid ON history_turns(rid);
             CREATE INDEX history_turn_project ON history_turns(project);
+            CREATE TABLE IF NOT EXISTS memory_facts (
+                fact_id INTEGER PRIMARY KEY,
+                project_root TEXT NOT NULL DEFAULT '',
+                entity TEXT NOT NULL,
+                slot TEXT NOT NULL DEFAULT 'rule',
+                value TEXT NOT NULL,
+                old_value TEXT NOT NULL DEFAULT '',
+                supersedes_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'active',
+                confidence TEXT NOT NULL DEFAULT 'high',
+                day TEXT NOT NULL DEFAULT '',
+                hm TEXT NOT NULL DEFAULT '',
+                rel TEXT NOT NULL,
+                line_no INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_facts_proj_status ON memory_facts(project_root, status);
+            CREATE INDEX IF NOT EXISTS idx_facts_entity_status ON memory_facts(entity, status);
             """
         schema += associate.DROP + associate.SCHEMA + evidence.DROP + evidence.SCHEMA + kb.ORIGIN_DROP + kb.ORIGIN_SCHEMA
         for statement in schema.split(";"):
@@ -307,6 +326,484 @@ def connect(db: Path) -> sqlite3.Connection:
         if row:
             con.execute("VACUUM")  # 旧表可能含脱敏前的原文，新缓存没有旧页。
     return con
+
+
+_FACT_SKIP_TYPES = {"correction-candidates", "automation-log", "experience-card", "skill", "lmemory-skill"}
+_FACT_DIGEST_HEAD = re.compile(r"^##\s*(?:定了什么、改了什么|现在有效的、被取代的)")
+_FACT_SKIP_SECTION = re.compile(
+    r"(?:待确认|待核对|摘录|Excerpt|补录原对话|相关页面|历史|Changelog|References|Pending|会话索引)", re.I
+)
+_FACT_HEADING_SKIP = re.compile(
+    r"^(?:定了什么、改了什么|现在有效的、被取代的|摘录|Excerpt|补录原对话|相关页面|目录|索引|总览)", re.I
+)
+_FACT_TIME_RE = re.compile(r"[（(]\s*(\d{1,2}):(\d{2})\s*[)）]\s*$")
+_FACT_NONE_RE = re.compile(r"没有定下来的事|没有改主意的事|nothing decided|no decisions", re.I)
+_FACT_META_LINE = re.compile(r"^(?:出处|来源|取代仍在生效|source|replaces the corrections)\s*[:：]", re.I)
+_FACT_LINE_DEAD = ("> ⚠ 已改", "> ⚠ Replaced", "⚠ 已改", "⚠ Replaced")
+_FACT_OLD_ONLY = re.compile(r"^(?:原来|was)\s*[:：]\s*(.+)$", re.I)
+_FACT_NOW_ONLY = re.compile(r"^(?:现在|now)\s*[:：]\s*(.+)$", re.I)
+_FACT_CHANGE_EXPLICIT = re.compile(
+    r"^(?P<prefix>.*?)\s*(?:原来|以前|之前|起初|最初|\bwas\b|\bformerly\b|\bpreviously\b)\s*[:：]?\s*"
+    r"(?P<old>.+?)\s*(?:→|\s+->\s+)\s*"
+    r"(?:改成|改为|改用|改回|换成|换用|换回|统一(?:改为|改成|使用|用|为)?|变成|现在|\bnow\b|\bback to\b|\bto\b)?\s*[:：]?\s*"
+    r"(?P<new>.+)$",
+    re.I,
+)
+_FACT_CHANGE_ARROW = re.compile(
+    r"^(?P<old>.+?)\s*(?:→|\s+->\s+)\s*"
+    r"(?:改成|改为|改用|改回|换成|换用|换回|统一(?:改为|改成|使用|用|为)?|变成|现在|\bnow\b|\bto\b)?\s*[:：]?\s*"
+    r"(?P<new>.+)$",
+    re.I,
+)
+_FACT_GENERIC_LABEL = {"现在", "原来", "决定", "结论", "规则", "说明", "备注", "注意", "now", "was", "note", "rule", "decision"}
+_FACT_SUBJ_SPLIT = re.compile(
+    r"(?:原来|以前|之前|以后(?:都|一律)?|改用|改成|改为|固定(?:为|用)?|统一(?:使用|用|为)?|必须|禁止|不再|只从|默认|采用|使用|用|"
+    r"\b(?:uses?|runs?|requires?|must|should|keeps?|stores?|logs?|rotates?|ships?|writes?|needs?|is|are)\b)",
+    re.I,
+)
+_FACT_SLOTS = (
+    ("version", re.compile(r"版本|\b(?:version|release|node\s+\d|python\s+\d)\b", re.I)),
+    ("port", re.compile(r"端口|\bports?\b", re.I)),
+    ("timeout", re.compile(r"超时|过期|\b(?:timeout|time\s+out|ttl|expir\w*)\b", re.I)),
+    ("model", re.compile(r"模型|推理档位|\b(?:model|gpt-|claude-|gemini-|reasoning)\b", re.I)),
+    ("database", re.compile(r"数据库|\b(?:database|postgres\w*|sqlite|mysql|redis|mongo\w*)\b", re.I)),
+    ("schedule", re.compile(r"几点|每天|每周|定时|交接|周期|备份|\b(?:cron|schedule|handover|rotat\w*|backup\w*|nightly|weekly)\b", re.I)),
+    ("path", re.compile(r"路径|目录|放在|存在哪里|\b(?:folder|path|where|live|lives|store|stored|repo)\b", re.I)),
+    ("naming", re.compile(r"命名|名称|格式|分支名|\b(?:naming|branch|format|prefix)\b", re.I)),
+)
+_FACT_TITLE_STRIP = re.compile(r"^(?:\d{4}-\d{2}-\d{2}[｜|]|纠正[:：]\s*|Correction:\s*|纠错[｜|]|主题[｜|])", re.I)
+_FACT_TITLE_TAIL = re.compile(r"(?:\s*[（(](?:old|旧|[0-9a-f]{8,}(?:-[0-9a-f-]+)?)[）)])+$", re.I)
+_BACKTICK_ID = re.compile(r"`([^`\n]{2,48})`")
+
+
+def _clean_entity(raw: str) -> str:
+    text = re.sub(r"[*_`\"'「」『』“”]+", " ", raw or "")
+    text = re.sub(r"\[\[([^|\]]*\|)?([^\]]+)\]\]", r"\2", text)
+    text = _FACT_TITLE_STRIP.sub("", text.strip())
+    text = _FACT_TITLE_TAIL.sub("", text).strip(" :：-—·,，。;；")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.lower()[:64]
+
+
+def _extract_headings(body: str) -> list[str]:
+    out: list[str] = []
+    for raw in re.findall(r"(?m)^#{1,2}\s+(.+)$", body or ""):
+        cleaned = _clean_entity(raw)
+        if cleaned and len(cleaned) >= 2 and not _FACT_HEADING_SKIP.match(raw.strip()) and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def _infer_slot(entity: str, value: str, old_value: str) -> str:
+    blob = f"{entity} {value} {old_value}"
+    for slot, rx in _FACT_SLOTS:
+        if rx.search(blob):
+            return slot
+    return "rule"
+
+
+def _fact_tokens(text: str) -> set[str]:
+    out: set[str] = set()
+    for t in tokens(text or ""):
+        if len(t) <= 1 or t in QUERY_STOP or t in EN_FUNCTION:
+            continue
+        if is_cjk_bigram(t) and set(t) & FUNCTION_CHARS:
+            continue
+        out.add(t)
+    return out
+
+
+def _set_overlap(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / min(len(a), len(b))
+
+
+def _clean_cand_entity(cand: str) -> str:
+    cand = re.sub(r"(?:\s*(?:未|不|没|非|的|将|已|仍|都|只|还|再))+$", "", cand or "").strip()
+    return cand
+
+
+def _extract_entity(prefix: str, value: str, old_value: str, fallback: str, h2: str) -> str:
+    p = _clean_entity(prefix)
+    if len(p) >= 2 and p not in _FACT_GENERIC_LABEL:
+        return p
+    # Explicit "Subject: value" / "主题：值"
+    m = re.match(r"^([^:：\n]{2,28})[:：]\s+\S", value)
+    if m:
+        cand = _clean_entity(m.group(1))
+        if len(cand) >= 2 and cand not in _FACT_GENERIC_LABEL:
+            return cand
+    # Common leading subject between old_value and value
+    if old_value and value:
+        lo, ln = _clean_entity(old_value), _clean_entity(value)
+        n = 0
+        for a, b in zip(lo, ln):
+            if a != b:
+                break
+            n += 1
+        shared = _clean_cand_entity(lo[:n].strip(" :：-—"))
+        if len(shared) >= 2 and shared not in _FACT_GENERIC_LABEL:
+            return shared[:48]
+    # Subject phrase before first action verb in value (or old_value)
+    for src in (value, old_value):
+        if not src:
+            continue
+        m = _FACT_SUBJ_SPLIT.search(src)
+        if m and 2 <= m.start() <= 32:
+            cand = _clean_cand_entity(_clean_entity(src[:m.start()]))
+            if len(cand) >= 2 and cand not in _FACT_GENERIC_LABEL:
+                return cand
+    # Leading ASCII identifier/subject from old_value when value omits the subject (e.g., "原来 Lmemory ... → 改成提炼到最后一轮")
+    if old_value:
+        lead = re.match(r"^\s*([A-Za-z][A-Za-z0-9_.-]{1,31})\b", old_value)
+        if lead:
+            cand = _clean_entity(lead.group(1))
+            if (len(cand) >= 2 and cand not in _FACT_GENERIC_LABEL and cand not in EN_FUNCTION
+                    and cand not in {"set", "keep", "put", "run", "try", "let", "via", "for", "from"}):
+                return cand
+    # Prominent backtick identifier
+    for src in (value, old_value):
+        ids = _BACKTICK_ID.findall(src or "")
+        if ids:
+            cand = _clean_entity(ids[0])
+            if len(cand) >= 2:
+                return cand
+    for cand in (h2, fallback):
+        c = _clean_entity(cand)
+        if len(c) >= 2 and c not in _FACT_GENERIC_LABEL:
+            return c
+    return _clean_entity(value)[:48] or "rule"
+
+
+def _dedup_page_facts(rows: list[dict], unify_hm: bool = False) -> list[dict]:
+    """Merge duplicate or heavily overlapping facts within the same (day, hm, rel), preferring the change row
+    that carries `old_value`."""
+    if len(rows) <= 1:
+        return rows
+    kept: list[dict] = []
+    for row in rows:
+        merged = False
+        r_val = _fact_tokens(row["value"])
+        r_full = _fact_tokens(f"{row['entity']} {row['value']}")
+        r_all = _fact_tokens(f"{row['entity']} {row['old_value']} {row['value']}")
+        for idx, cur in enumerate(kept):
+            if cur["project_root"] != row["project_root"] or cur["day"] != row["day"] or cur["rel"] != row["rel"]:
+                continue
+            if not unify_hm and cur["hm"] != row["hm"]:
+                continue
+            c_val = _fact_tokens(cur["value"])
+            c_full = _fact_tokens(f"{cur['entity']} {cur['value']}")
+            c_all = _fact_tokens(f"{cur['entity']} {cur['old_value']} {cur['value']}")
+            same_ent = bool(cur["entity"] and cur["entity"] == row["entity"])
+            ov_val = _set_overlap(r_val, c_val)
+            ov_full = _set_overlap(r_full, c_full)
+            cross_change = (bool(cur["old_value"]) != bool(row["old_value"])
+                            and (_set_overlap(r_full, c_all) >= 0.5 or _set_overlap(c_full, r_all) >= 0.5))
+            sub_match = (cur["value"].lower() in row["value"].lower() or row["value"].lower() in cur["value"].lower())
+            if (same_ent and ov_val >= 0.5) or ov_full >= 0.5 or cross_change or (same_ent and sub_match):
+                # Keep one active fact preserving old_value=A, value=B.
+                if row["old_value"] and not cur["old_value"]:
+                    winner = {**row, "status": "superseded" if (cur["status"] == "superseded" and row["status"] == "superseded") else "active"}
+                elif cur["old_value"] and not row["old_value"]:
+                    winner = {**cur, "status": "superseded" if (cur["status"] == "superseded" and row["status"] == "superseded") else "active"}
+                else:
+                    winner = row if len(row["value"]) > len(cur["value"]) else cur
+                if not winner["hm"]:
+                    winner["hm"] = cur["hm"] or row["hm"]
+                kept[idx] = winner
+                merged = True
+                break
+        if not merged:
+            kept.append(row)
+    return kept
+
+
+def _extract_facts(rel: str, canon: str, text: str, meta: dict, body: str) -> list[dict]:
+    """Deterministically extract structured facts from a non-secret Markdown page (0 LLM)."""
+    ptype = (meta.get("type") or "").lower()
+    pstatus = (meta.get("status") or "").lower()
+    if ptype in _FACT_SKIP_TYPES or pstatus == "generated" or is_secret_page(canon, meta):
+        return []
+    name = Path(rel).name
+    is_session = ptype == "session-excerpt"
+    is_daily = ptype == "daily-log"
+    is_correction = (ptype == "correction" or name.startswith(("纠错｜", "纠正｜"))
+                     or "｜纠正｜" in name or "｜correction｜" in name)
+    page_dead = pstatus in DEAD_STATUS
+    proj_root = (meta.get("project_root") or "").strip()
+    day = evidence.page_day(rel, meta)
+    written_at = meta.get("written_at") or ""
+    m_hm = re.search(r"T(\d{2}:\d{2})", written_at)
+    default_hm = m_hm.group(1) if m_hm else ""
+    title = (meta.get("title") or Path(rel).stem).strip()
+    fallback_title = "" if (is_session or is_daily) else title
+    confidence = "medium" if (is_session and pstatus == "imported") or pstatus == "provisional" else "high"
+    offset = text[: max(0, len(text) - len(body))].count("\n") if text.endswith(body) else 0
+    lines = body.splitlines()
+
+    in_code = False
+    in_digest = False
+    skip_section = False
+    h2 = ""
+    pending_old = ""
+    out: list[dict] = []
+
+    for i, raw in enumerate(lines):
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not stripped or stripped.startswith(("|", "<!--", "![", "%%")):
+            continue
+        if stripped.startswith("#"):
+            if stripped.startswith("## "):
+                in_digest = bool(_FACT_DIGEST_HEAD.match(stripped))
+                skip_section = bool(_FACT_SKIP_SECTION.search(stripped))
+                h2 = "" if (in_digest or skip_section or _FACT_HEADING_SKIP.match(stripped[3:].strip())) else stripped[3:].strip()
+            continue
+        if stripped.startswith(_FACT_LINE_DEAD):
+            continue
+        if is_session or is_daily:
+            if not in_digest:
+                continue
+            if not re.match(r"^[-*+]\s+", stripped):
+                continue
+        elif skip_section:
+            continue
+
+        line_no = offset + i + 1
+        line_dead = (i + 1 < len(lines) and lines[i + 1].lstrip().startswith(_FACT_LINE_DEAD))
+        cleaned = _clean(stripped)
+        if len(cleaned) < 4 or STATUS_LINE_RE.match(cleaned) or _FACT_NONE_RE.search(cleaned) or _FACT_META_LINE.match(cleaned):
+            continue
+        if not is_correction and not in_digest and re.search(r"[?？]\s*$", cleaned):
+            continue
+
+        hm = default_hm
+        tm = _FACT_TIME_RE.search(cleaned)
+        if tm:
+            hm = f"{int(tm.group(1)):02d}:{tm.group(2)}"
+            cleaned = cleaned[:tm.start()].strip()
+        if not cleaned:
+            continue
+
+        if is_correction:
+            mo = _FACT_OLD_ONLY.match(cleaned)
+            if mo:
+                pending_old = mo.group(1).strip()
+                continue
+            mn = _FACT_NOW_ONLY.match(cleaned)
+            if mn:
+                val = mn.group(1).strip()
+                ent = _extract_entity("", val, pending_old, meta.get("topic_terms") or fallback_title, h2)
+                out.append({
+                    "project_root": proj_root, "entity": ent, "slot": _infer_slot(ent, val, pending_old),
+                    "value": val, "old_value": pending_old, "status": "superseded" if (page_dead or line_dead) else "active",
+                    "confidence": confidence, "day": day, "hm": hm, "rel": rel, "line_no": line_no,
+                })
+                continue
+
+        mc = _FACT_CHANGE_EXPLICIT.match(cleaned) or _FACT_CHANGE_ARROW.match(cleaned)
+        if mc:
+            prefix = (mc.groupdict().get("prefix") or "").strip(" :：-—")
+            old_part = mc.group("old").strip()
+            new_part = mc.group("new").strip()
+            full_old = f"{prefix} {old_part}".strip() if prefix and prefix.lower() not in old_part.lower() else old_part
+            full_new = f"{prefix} {new_part}".strip() if prefix and prefix.lower() not in new_part.lower() else new_part
+            ent = _extract_entity(prefix, full_new, full_old, meta.get("topic_terms") or fallback_title, h2)
+            out.append({
+                "project_root": proj_root, "entity": ent, "slot": _infer_slot(ent, full_new, full_old),
+                "value": full_new, "old_value": full_old, "status": "superseded" if (page_dead or line_dead) else "active",
+                "confidence": confidence, "day": day, "hm": hm, "rel": rel, "line_no": line_no,
+            })
+            continue
+
+        ent = _extract_entity("", cleaned, "", meta.get("topic_terms") or fallback_title, h2)
+        out.append({
+            "project_root": proj_root, "entity": ent, "slot": _infer_slot(ent, cleaned, ""),
+            "value": cleaned, "old_value": "", "status": "superseded" if (page_dead or line_dead) else "active",
+            "confidence": confidence, "day": day, "hm": hm, "rel": rel, "line_no": line_no,
+        })
+
+    return _dedup_page_facts(out, unify_hm=is_correction)
+
+
+_SCOPE_GROUPS = (
+    ("prod", re.compile(r"生产(?:环境|库|数据库|服务)?|线上|\b(?:prod|production)\b", re.I)),
+    ("staging", re.compile(r"预发|灰度|\bstaging\b", re.I)),
+    ("test", re.compile(r"测试(?:环境|数据库|服务|库|api|端口)|\b(?:test|testing)\s+(?:env|environment|db|database|server|api|port)\b", re.I)),
+    ("local", re.compile(r"本地|\b(?:local|dev|development)\b", re.I)),
+)
+
+
+def _scopes_in(text: str) -> set[str]:
+    t = text or ""
+    return {name for name, rx in _SCOPE_GROUPS if rx.search(t)}
+
+
+def _scope_clash(a: str, b: str) -> bool:
+    sa, sb = _scopes_in(a), _scopes_in(b)
+    return bool((sa - sb) and (sb - sa))
+
+
+def _old_value_overlap(old_value: str, prev: dict) -> float:
+    if _scope_clash(old_value, f"{prev['entity']} {prev['value']}"):
+        return 0.0
+    ot = _fact_tokens(old_value)
+    if not ot:
+        return 0.0
+    pt = _fact_tokens(f"{prev['entity']} {prev['value']}")
+    if not pt:
+        return 0.0
+    shared = ot & pt
+    if len(ot) == 1:
+        return 1.0 if shared and (_fact_tokens(prev["entity"]) & ot or prev["slot"] == _infer_slot("", old_value, "")) else 0.0
+    return len(shared) / min(len(ot), len(pt))
+
+
+def _resolve_memory_facts(con: sqlite3.Connection, vault: Path) -> set[str]:
+    """Remove KB pages from `memory_facts`, then causally supersede older active facts in deterministic order
+    `(day, hm, status=='superseded', rel, line_no)`. Returns rels whose active status changed."""
+    fact_rels = [r for (r,) in con.execute("SELECT DISTINCT rel FROM memory_facts")]
+    if not fact_rels:
+        return set()
+    kb_rels = set(kb.classify(con, vault, fact_rels))
+    if kb_rels:
+        for i in range(0, len(kb_rels), 400):
+            chunk = list(kb_rels)[i:i + 400]
+            con.execute(f"DELETE FROM memory_facts WHERE rel IN ({','.join('?' * len(chunk))})", chunk)
+    rows = con.execute(
+        "SELECT f.fact_id, f.project_root, f.entity, f.slot, f.value, f.old_value, f.supersedes_id, "
+        "f.status, f.day, f.hm, f.rel, f.line_no, COALESCE(d.status, ''), COALESCE(d.tier, '') "
+        "FROM memory_facts f LEFT JOIN files fi ON fi.rel = f.rel LEFT JOIN docs d ON d.rowid = fi.rid"
+    ).fetchall()
+    if not rows:
+        return set()
+    sup_pairs: set[tuple[str, str]] = set()
+    sup_out: set[str] = set()
+    for a_rel, b_rel in con.execute(
+        "SELECT e.rel, n.rel FROM edges e JOIN names n ON n.key = e.key WHERE e.kind = 'supersedes' AND e.rel <> n.rel"
+    ):
+        sup_pairs.add((a_rel, b_rel))
+        sup_out.add(a_rel)
+    fm_corr = {r for (r, txt) in con.execute("SELECT rel, text FROM fm WHERE instr(text, 'type: correction') > 0")}
+
+    items = []
+    for fid, proj, ent, slot, val, old_val, cur_sup, cur_st, day, hm, rel, lno, d_st, d_tier in rows:
+        page_dead = d_tier == "dead" or (d_st or "").lower() in DEAD_STATUS
+        name = Path(rel).name
+        is_corr = rel in fm_corr or name.startswith(("纠错｜", "纠正｜")) or "｜纠正｜" in name or "｜correction｜" in name
+        items.append({
+            "fact_id": fid, "project_root": proj, "entity": ent, "slot": slot, "value": val, "old_value": old_val,
+            "cur_sup": cur_sup, "cur_st": cur_st, "day": day, "hm": hm, "rel": rel, "line_no": lno,
+            "page_dead": page_dead, "is_corr": is_corr,
+            "new_st": "superseded" if page_dead else "active", "new_sup": None,
+        })
+
+    items.sort(key=lambda x: (
+        x["day"] or "9999-99-99",
+        x["hm"] or ("99:99" if (x["old_value"] or x["is_corr"] or x["rel"] in sup_out) else ""),
+        x["page_dead"], x["rel"], x["line_no"],
+    ))
+
+    active: dict[int, dict] = {}
+    by_slot: dict[tuple[str, str], set[int]] = {}
+    by_tok: dict[str, set[int]] = {}
+    dead_by_rel: dict[str, list[dict]] = {}
+
+    def _add_active(it: dict) -> None:
+        fid = it["fact_id"]
+        active[fid] = it
+        if it["entity"] and len(it["entity"]) >= 2:
+            by_slot.setdefault((it["entity"], it["slot"]), set()).add(fid)
+        for tok in _fact_tokens(f"{it['entity']} {it['value']}"):
+            by_tok.setdefault(tok, set()).add(fid)
+
+    def _drop_active(fid: int) -> None:
+        it = active.pop(fid, None)
+        if not it:
+            return
+        if it["entity"] and len(it["entity"]) >= 2:
+            s = by_slot.get((it["entity"], it["slot"]))
+            if s:
+                s.discard(fid)
+        for tok in _fact_tokens(f"{it['entity']} {it['value']}"):
+            s = by_tok.get(tok)
+            if s:
+                s.discard(fid)
+
+    for it in items:
+        if it["page_dead"]:
+            dead_by_rel.setdefault(it["rel"], []).append(it)
+            continue
+        is_change = bool(it["old_value"]) or it["is_corr"] or (it["rel"] in sup_out)
+        if is_change:
+            cands: set[int] = set()
+            if it["entity"] and len(it["entity"]) >= 2:
+                cands |= by_slot.get((it["entity"], it["slot"]), set())
+            if it["old_value"]:
+                for tok in _fact_tokens(it["old_value"]):
+                    cands |= by_tok.get(tok, set())
+            if it["rel"] in sup_out:
+                for fid, prev in active.items():
+                    if (it["rel"], prev["rel"]) in sup_pairs:
+                        cands.add(fid)
+            matched: list[dict] = []
+            for fid in sorted(cands):
+                prev = active.get(fid)
+                if not prev:
+                    continue
+                if prev["project_root"] and it["project_root"] and prev["project_root"] != it["project_root"]:
+                    continue
+                if prev["rel"] == it["rel"]:
+                    if prev["day"] == it["day"] and (not prev["hm"] or not it["hm"]):
+                        if prev["line_no"] >= it["line_no"]:
+                            continue
+                    elif (prev["day"] or "9999-99-99", prev["hm"] or "99:99", prev["line_no"]) >= (
+                        it["day"] or "9999-99-99", it["hm"] or "99:99", it["line_no"]
+                    ):
+                        continue
+                prev_blob = f"{prev['entity']} {prev['value']}"
+                it_blob = f"{it['entity']} {it['old_value']} {it['value']}"
+                if it["old_value"] and _scope_clash(it["old_value"], prev_blob):
+                    continue
+                edge_hit = (it["rel"], prev["rel"]) in sup_pairs and (
+                    prev["slot"] == it["slot"]
+                    or _set_overlap(_fact_tokens(f"{it['entity']} {it['value']}"), _fact_tokens(prev_blob)) >= 0.3
+                )
+                if not edge_hit and (_scopes_in(prev_blob) - _scopes_in(it_blob)):
+                    continue
+                old_ov = _old_value_overlap(it["old_value"], prev) if it["old_value"] else 0.0
+                same_slot = bool(
+                    it["entity"] and len(it["entity"]) >= 2 and prev["entity"] == it["entity"] and prev["slot"] == it["slot"]
+                    and (not it["old_value"] or old_ov >= 0.4)
+                )
+                old_hit = bool(it["old_value"]) and old_ov >= 0.5
+                if same_slot or old_hit or edge_hit:
+                    matched.append(prev)
+            for prev in matched:
+                prev["new_st"] = "superseded"
+                it["new_sup"] = prev["fact_id"]
+                _drop_active(prev["fact_id"])
+            if it["new_sup"] is None and it["rel"] in sup_out:
+                for a_rel, b_rel in sup_pairs:
+                    if a_rel == it["rel"] and b_rel in dead_by_rel:
+                        for prev in dead_by_rel[b_rel]:
+                            if prev["slot"] == it["slot"] or prev["entity"] == it["entity"]:
+                                it["new_sup"] = prev["fact_id"]
+        _add_active(it)
+
+    updates = []
+    changed_rels: set[str] = set()
+    for it in items:
+        if it["new_st"] != it["cur_st"] or it["new_sup"] != it["cur_sup"]:
+            updates.append((it["new_st"], it["new_sup"], it["fact_id"]))
+            if it["new_st"] != it["cur_st"]:
+                changed_rels.add(it["rel"])
+    if updates:
+        con.executemany("UPDATE memory_facts SET status=?, supersedes_id=? WHERE fact_id=?", updates)
+    return changed_rels
 
 
 def _only_rels(vault: Path, paths) -> list[str]:
@@ -386,10 +883,13 @@ def refresh(vault: Path, con: sqlite3.Connection, only=None) -> dict[str, int]:
             con.execute("DELETE FROM files WHERE rel=?", (rel,))
             con.execute("DELETE FROM fm WHERE rel=?", (rel,))
             con.execute("DELETE FROM history_turns WHERE rid=?", (rid,))
+            con.execute("DELETE FROM memory_facts WHERE rel=?", (rel,))
             associate.forget(con, rel, rid)
             evidence.forget(con, rid)
             con.execute("DELETE FROM origin WHERE rel=?", (rel,))
             removed += 1
+    cards_dir = zones.real(vault, EXPERIENCE_DIR) + "/"
+    skills_dir = skills_rel(vault) + "/"
     for rel, (mtime, size, path) in seen.items():
         old = known.get(rel)
         if old and old[0] == mtime and old[1] == size:
@@ -412,10 +912,23 @@ def refresh(vault: Path, con: sqlite3.Connection, only=None) -> dict[str, int]:
             mine = [c for c in mine if c.get("sha") in page_hash]
         terms = set(tokens(text)) if mine else set()
         live_cards = [c["q"] for c in mine if grounded(c, text, terms)]
-        trig = " ".join([meta.get("triggers") or meta.get("aliases") or ""] + aliases.get(rel, []) + live_cards)
         canon = zones.canon(vault, rel)
         tier = tier_of(canon, status)
         secret = is_secret_page(canon, meta)
+        page_facts = [] if (secret or rel.startswith((cards_dir, skills_dir))) else _extract_facts(rel, canon, text, meta, body)
+        dyn_triggers: list[str] = []
+        if not secret and tier != "dead":
+            # Dynamic entity triggers: title, H1/H2 headings, and (for non-log notes) active extracted fact entities.
+            dyn_triggers.append(title)
+            dyn_triggers.extend(_extract_headings(body))
+            if tier != "log":
+                dyn_triggers.extend(dict.fromkeys(f["entity"] for f in page_facts if f["status"] == "active" and f["entity"]))
+        trig = ("" if tier == "dead" else " ".join(
+            [meta.get("triggers") or meta.get("aliases") or ""]
+            + aliases.get(rel, [])
+            + live_cards
+            + dyn_triggers
+        ))
         how = secret_how if secret else (meta.get("how") or first_rule_line(body))
         dirs = " ".join(rel.split("/")[:-1])
         dir_cjk, dir_latin = token_parts(dirs)
@@ -423,6 +936,7 @@ def refresh(vault: Path, con: sqlite3.Connection, only=None) -> dict[str, int]:
         if old:
             con.execute("DELETE FROM docs WHERE rowid=?", (old[2],))
             con.execute("DELETE FROM history_turns WHERE rid=?", (old[2],))
+            con.execute("DELETE FROM memory_facts WHERE rel=?", (rel,))
             associate.forget(con, rel, old[2])
             evidence.forget(con, old[2])
             changed += 1
@@ -432,20 +946,27 @@ def refresh(vault: Path, con: sqlite3.Connection, only=None) -> dict[str, int]:
             "INSERT INTO docs(rel, title, triggers, body, uni, tier, status, how, name) VALUES(?,?,?,?,?,?,?,?,?)",
             (
                 rel,
-                " ".join(tokens(title + " " + path.stem + " " + meta.get("topic_terms", ""))),
-                " ".join(tokens(trig)),
+                "" if tier == "dead" else " ".join(tokens(title + " " + path.stem + " " + meta.get("topic_terms", ""))),
+                " ".join(tokens(trig)) if trig else "",
                 " ".join(dir_cjk + body_cjk + dir_latin + body_latin),
                 " ".join(unigrams(title + " " + trig + " " + body)),
                 tier,
                 status,
                 how,
-                compact(title + "|" + path.stem + "|" + meta.get("topic_terms", "")),
+                "" if tier == "dead" else compact(title + "|" + path.stem + "|" + meta.get("topic_terms", "")),
             ),
         )
         rid = cur.lastrowid
         if rid is None:
             raise sqlite3.DatabaseError("FTS insert did not return a row ID")
         con.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", (rel, mtime, size, rid))
+        if page_facts:
+            con.executemany(
+                "INSERT INTO memory_facts(project_root, entity, slot, value, old_value, supersedes_id, status, "
+                "confidence, day, hm, rel, line_no) VALUES(?,?,?,?,?,NULL,?,?,?,?,?,?)",
+                [(f["project_root"], f["entity"], f["slot"], f["value"], f["old_value"], f["status"],
+                  f["confidence"], f["day"], f["hm"], f["rel"], f["line_no"]) for f in page_facts],
+            )
         if not secret and tier != "dead":
             if is_dated_excerpt(meta):
                 dates = (rid, meta["date"], meta.get("project", ""))
@@ -460,6 +981,7 @@ def refresh(vault: Path, con: sqlite3.Connection, only=None) -> dict[str, int]:
         end = head.find("\n---", 4) if head.startswith("---\n") else -1
         con.execute("INSERT OR REPLACE INTO fm VALUES(?,?)", (rel, head[:end + 4].lower() if end >= 0 else ""))
     if changed or added or removed:
+        _resolve_memory_facts(con, vault)
         con.execute("INSERT OR REPLACE INTO meta VALUES('built_at', ?)", (time.strftime("%Y-%m-%dT%H:%M:%S"),))
     if rels is None:
         associate.load_cocite(con, vault)
@@ -506,12 +1028,14 @@ def unseen_words(vault: Path, res: dict, query: str) -> list[str]:
     page_latin = set(latin)
     page = set(cjk) | page_latin
     kept = set(res.get("query_tokens") or [])
+    content, generic = lexicon()
+    known_zh = content | generic
     out: list[str] = []
     for t in tokens(query):
         if t in out:
             continue
         if is_cjk_bigram(t):
-            if t in kept and t not in page:
+            if t in kept and t not in page and not (set(t) & FUNCTION_CHARS) and (not known_zh or t in known_zh):
                 out.append(t)
             continue
         if len(t) < 3 or t in EN_FUNCTION or t in UNSEEN_SKIP or t.isdigit():
@@ -615,8 +1139,11 @@ def _recall(con: sqlite3.Connection, vault: Path, query: str, scope: str, limit:
         only = sorted(_TOUCHED)
         _TOUCHED.clear()
         stats = refresh(vault, con, only=only)
+    history_miss = False
     if gate and limit > 0 and (match := historical_recall(con, vault, query, scope, limit)):
-        return {**match, "stats": stats}
+        if match.get("hits"):
+            return {**match, "stats": stats}
+        history_miss = True
     raw: list[str] = []
     for t in tokens(query):
         if len(t) == 1 and CJK_RE.fullmatch(t):
@@ -627,69 +1154,55 @@ def _recall(con: sqlite3.Connection, vault: Path, query: str, scope: str, limit:
     # 恰好写了 what 和 do 的页顶上来。全是功能词的问句照旧用原词
     raw = [t for t in raw if t not in EN_FUNCTION] or raw
     if not raw:
-        return {"hits": [], "stats": stats, "query_tokens": [], "confidence": "none", "margin": 0.0}
+        empty = {"hits": [], "stats": stats, "query_tokens": [], "confidence": "none", "margin": 0.0}
+        if history_miss:
+            empty["history_matches"] = 0
+        return empty
+    compound_cands: list[str] = []
+    for t in raw:
+        if not is_cjk_bigram(t) and len(t) >= 8 and t.isalpha():
+            for i in range(4, len(t) - 3):
+                compound_cands.extend((t[:i], t[i:]))
     df = term_df(con, raw + [c for t in raw if is_cjk_bigram(t) for c in t]
-                 + [f for t in raw if not is_cjk_bigram(t) for f in latin_forms(t)])
+                 + [f for t in raw + compound_cands if not is_cjk_bigram(t) for f in (t, *latin_forms(t))])
+    single = is_single_concept(query)
+    if gate and not single:
+        # Split closed compounds (e.g. timezone -> time + zone) only when both >=4-char halves exist in the vault.
+        expanded: list[str] = []
+        for t in raw:
+            split_pair = None
+            if not is_cjk_bigram(t) and len(t) >= 8 and t.isalpha() and not _known_latin(t, df):
+                for i in range(4, len(t) - 3):
+                    a, b = t[:i], t[i:]
+                    if a not in EN_FUNCTION and b not in EN_FUNCTION and _known_latin(a, df) and _known_latin(b, df):
+                        split_pair = (a, b)
+                        break
+            for piece in (split_pair if split_pair else (t,)):
+                if piece not in expanded:
+                    expanded.append(piece)
+        raw = expanded
     present = [t for t in raw if df.get(t, 0) > 0]
     has_cjk = any(is_cjk_bigram(t) for t in raw)
-    single = is_single_concept(query)
-    if gate and not has_cjk and not single:
-        # Recover only an absent plural's indexed singular, without adding near-miss terms.
+    if gate and not single:
+        # Recover indexed morphological forms (plural/singular, -ing/-ed/-er/-tion/-ly) for absent Latin terms.
         for term in raw:
-            if df.get(term) or len(term) < 5 or not term.isalpha() or not term.endswith("s") or term.endswith(("ss", "us", "is")):
+            if df.get(term) or is_cjk_bigram(term) or len(term) < 4 or not term.isalpha():
                 continue
-            singular = term[:-1]
-            if df.get(singular) and singular not in present:
-                present.append(singular)
+            for form in latin_forms(term):
+                if df.get(form) and form not in present:
+                    present.append(form)
     bigrams = [t for t in present if is_cjk_bigram(t)]
     named = phrase_terms(con, bigrams)
     titled = phrase_terms(con, bigrams, ("title",))
     qtok = [t for t in present if not is_cjk_bigram(t) or t in named or wordness(t, df) >= WORDNESS_MIN] or present
     if not qtok:
-        return {"hits": [], "stats": stats, "query_tokens": [], "confidence": "none", "margin": 0.0}
+        empty = {"hits": [], "stats": stats, "query_tokens": [], "confidence": "none", "margin": 0.0}
+        if history_miss:
+            empty["history_matches"] = 0
+        return empty
     match = "{title triggers body} : (" + " OR ".join('"' + t.replace('"', "") + '"' for t in qtok) + ")"
     scope = scope.strip("/")
     identifiers = set(LITERAL_IDENTIFIER.findall(query)) if gate else set()
-    # A scope or an explicit identifier must match before a row can take a candidate slot.
-    rows = con.execute(
-        "SELECT rowid, rel, tier, status, how, title, name, bm25(docs, 0, 4.0, 4.0, 1.0, 0, 0, 0, 0, 0) AS s "
-        "FROM docs WHERE docs MATCH ? AND (? = '' OR rel = ? OR instr(rel, ?) = 1) ORDER BY s LIMIT ?",
-        (match, scope, scope, scope + "/", -1 if identifiers else 80),
-    )
-    hits = []
-    qset = set(raw)
-    qname = compact(query)
-    cards_dir = zones.real(vault, EXPERIENCE_DIR) + "/"
-    skills_dir = skills_rel(vault) + "/"
-    own_cards = bool(scope) and (scope + "/").startswith((cards_dir, skills_dir))
-    for rid, rel, tier, status, how, title, name, s in rows:
-        if not own_cards and rel.startswith((cards_dir, skills_dir)):
-            continue  # 经验卡只走建议通路（experience.py），不当事实出现在召回里
-        if identifiers:
-            # A setting such as LMEMORY_STATE_DIR is a name, even though FTS indexes its pieces.
-            try:
-                text = (vault / rel).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if not identifiers.issubset(LITERAL_IDENTIFIER.findall(text)):
-                continue
-        boost = TIER_BOOST.get(tier, 1.0)
-        if tier == "topic":
-            # 点名的主题档案是这个主题的总入口，排在同名的零散规则页前面；没点名就大幅降权
-            boost *= TOPIC_NAMED if set(title.split()) & qset else TOPIC_UNNAMED
-        if qname and len(qname) >= 2 and qname in (name or ""):
-            boost *= TITLE_HIT  # 问的就是这页的名字（`DSH`、`SyGJ`、`封账`）
-        hits.append({"rid": rid, "rel": rel, "tier": tier, "status": status, "how": how,
-                     "score": round(-s * boost, 3)})
-        if len(hits) == 80:
-            break
-    hits.sort(key=lambda h: -h["score"])
-    # 知识库（kb.py）：参考资料单独排、单独过门槛，不算「你定过什么」的证据，也不影响记忆这一块的置信度。
-    # 没有知识库的页时，下面和以前一模一样
-    lib_map = kb.classify(con, vault, [h["rel"] for h in hits]) if hits else {}
-    lib = [h for h in hits if h["rel"] in lib_map]
-    if lib:
-        hits = [h for h in hits if h["rel"] not in lib_map]
     ev_setting = evidence.enabled(vault, default=None)
     ev_on = ev_setting is True
     try:
@@ -697,12 +1210,85 @@ def _recall(con: sqlite3.Connection, vault: Path, query: str, scope: str, limit:
     except (ValueError, OverflowError):
         window = None
     current_lookup = gate and not (window or PAST_LOOKUP.search(query) or associate.requested_day(query))
-    expired = [h for h in hits if h["tier"] == "dead"] if current_lookup else []
-    if expired:
-        hits = [h for h in hits if h["tier"] != "dead"]
+    qset = set(raw) | set(present)
+    qname = compact(query)
+    cards_dir = zones.real(vault, EXPERIENCE_DIR) + "/"
+    skills_dir = skills_rel(vault) + "/"
+    own_cards = bool(scope) and (scope + "/").startswith((cards_dir, skills_dir))
+    dead_sql = ",".join(f"'{s}'" for s in sorted(DEAD_STATUS))
+
+    def _fetch_hits(exclude_dead: bool = False, dead_only: bool = False, cap_rows: int = 80) -> list[dict]:
+        extra = ""
+        if dead_only:
+            extra = f" AND (tier = 'dead' OR status IN ({dead_sql}))"
+        elif exclude_dead:
+            extra = f" AND tier <> 'dead' AND status NOT IN ({dead_sql})"
+        rows = con.execute(
+            "SELECT rowid, rel, tier, status, how, title, name, bm25(docs, 0, 4.0, 4.0, 1.0, 0, 0, 0, 0, 0) AS s "
+            f"FROM docs WHERE docs MATCH ? AND (? = '' OR rel = ? OR instr(rel, ?) = 1){extra} ORDER BY s LIMIT ?",
+            (match, scope, scope, scope + "/", -1 if identifiers else cap_rows),
+        )
+        got: list[dict] = []
+        for rid, rel, tier, status, how, title, name, s in rows:
+            if not own_cards and rel.startswith((cards_dir, skills_dir)):
+                continue  # 经验卡只走建议通路（experience.py），不当事实出现在召回里
+            if identifiers:
+                # A setting such as LMEMORY_STATE_DIR is a name, even though FTS indexes its pieces.
+                try:
+                    text = (vault / rel).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if not identifiers.issubset(LITERAL_IDENTIFIER.findall(text)):
+                    continue
+            boost = TIER_BOOST.get(tier, 1.0)
+            if tier == "topic":
+                # 点名的主题档案是这个主题的总入口，排在同名的零散规则页前面；没点名就大幅降权
+                boost *= TOPIC_NAMED if set(title.split()) & qset else TOPIC_UNNAMED
+            if qname and len(qname) >= 2 and qname in (name or ""):
+                boost *= TITLE_HIT  # 问的就是这页的名字（`DSH`、`SyGJ`、`封账`）
+            got.append({"rid": rid, "rel": rel, "tier": tier, "status": status, "how": how,
+                        "score": round(-s * boost, 3)})
+            if len(got) == cap_rows:
+                break
+        if len(got) > 1 and not dead_only:
+            concept_forms = {
+                t: ([t] if is_cjk_bigram(t) else [t, *latin_forms(t)])
+                for t in raw
+                if not t.isdigit() and t not in EN_FUNCTION
+                and (not is_cjk_bigram(t) or (not set(t) & FUNCTION_CHARS and (soft_weight(t, df) >= STRONG_W or t in named)))
+            }
+            all_forms = sorted({f for fs in concept_forms.values() for f in fs})
+            if len(concept_forms) >= 2 and all_forms:
+                rids = [h["rid"] for h in got]
+                row_terms: dict[int, set[str]] = {}
+                for h_rid, term in con.execute(
+                    f"SELECT doc, term FROM vinst WHERE doc IN ({','.join('?' * len(rids))}) "
+                    f"AND term IN ({','.join('?' * len(all_forms))}) AND col IN ('title','triggers','body')",
+                    rids + all_forms,
+                ):
+                    row_terms.setdefault(h_rid, set()).add(term)
+                for h in got:
+                    present_terms = row_terms.get(h["rid"], set())
+                    matched_c = sum(1 for fs in concept_forms.values() if any(f in present_terms for f in fs))
+                    if matched_c >= 2:
+                        h["score"] = round(h["score"] * (1.0 + 0.10 * min(3, matched_c - 1)), 3)
+        got.sort(key=lambda h: -h["score"])
+        return got
+
+    # Primary query excludes DEAD_STATUS upfront so stale pages cannot crowd out live hits.
+    hits = _fetch_hits(exclude_dead=current_lookup, cap_rows=80)
+    # 知识库（kb.py）：参考资料单独排、单独过门槛，不算「你定过什么」的证据，也不影响记忆这一块的置信度。
+    # 没有知识库的页时，下面和以前一模一样
+    lib_map = kb.classify(con, vault, [h["rel"] for h in hits]) if hits else {}
+    lib = [h for h in hits if h["rel"] in lib_map]
+    if lib:
+        hits = [h for h in hits if h["rel"] not in lib_map]
+    expired: list[dict] = []
+    if current_lookup and not hits:
+        expired = _fetch_hits(dead_only=True, cap_rows=10)
     study = None
     if hits:
-        n_all = con.execute("SELECT count(*) FROM files").fetchone()[0] or 1
+        n_all = con.execute("SELECT count(*) FROM docs WHERE tier <> 'dead'").fetchone()[0] or con.execute("SELECT count(*) FROM files").fetchone()[0] or 1
         plan = evidence.question_plan(con, sys.modules[__name__], query, n_all, qtok)
         # 重排和拒答关着时，段落证据只给交出去的那几页（回执里标段落行号用），不必看满 20 页
         n_ev = EVIDENCE_PAGES if ev_on or os.environ.get("LMEMORY_EVIDENCE_STUDY") else max(limit, AGG_PAGES)
@@ -734,14 +1320,18 @@ def _recall(con: sqlite3.Connection, vault: Path, query: str, scope: str, limit:
         cap = PAGES - DIRECT_FIRST  # 联想的位置照旧两个，多出来的都给直接命中
     out = _decide(*args, hits, assoc, conflict, rival=rival, crowded=crowded, order=order, assoc_cap=cap,
                   ev_gate=ev_on)
+    if current_lookup and out["confidence"] == "none" and not expired:
+        expired = _fetch_hits(dead_only=True, cap_rows=10)
     if expired and out["confidence"] == "none":
         out["expired"] = [h["rel"] for h in expired]
-    if expired and out["confidence"] != "none" and not out.get("assoc"):
+    if current_lookup and out["confidence"] != "none" and not out.get("assoc"):
         # Keep superseded history for context only, in slots no live citation needs.
         free = limit - len(page_list(out, limit))
-        for h in expired[:max(0, free)]:
-            h.pop("rid")
-            out["hits"].append(h)
+        if free > 0:
+            dead_ctx = expired or _fetch_hits(dead_only=True, cap_rows=free)
+            for h in dead_ctx[:free]:
+                h.pop("rid", None)
+                out["hits"].append(h)
     if lib:
         ref = _decide(*args[:3], KB_PAGES, *args[4:], lib, False, False, library=True)
         if ref["hits"] and ref["confidence"] != "none":
@@ -749,6 +1339,8 @@ def _recall(con: sqlite3.Connection, vault: Path, query: str, scope: str, limit:
             out["kb_confidence"] = ref["confidence"]
     if identifiers and not hits:
         out["missing_identifiers"] = sorted(identifiers)
+    if history_miss:
+        out["history_matches"] = 0
     if study is not None:
         out["study"] = study
     return out
@@ -800,15 +1392,16 @@ def _decide(con: sqlite3.Connection, vault: Path, query: str, limit: int, stats:
     hits = hits[:limit]
     if not hits:
         return {"hits": [], "stats": stats, "query_tokens": qtok, "confidence": "none", "margin": 0.0, **asked_meta}
-    n_docs = con.execute("SELECT count(*) FROM files").fetchone()[0] or 1
-    strong = strong_matches(con, hits[0]["rid"], present, df, titled, small=n_docs < SMALL_VAULT, known=named)
+    n_docs = (con.execute("SELECT count(*) FROM docs WHERE tier <> 'dead'").fetchone()[0]
+              or con.execute("SELECT count(*) FROM files").fetchone()[0] or 1)
+    strong = strong_matches(con, hits[0]["rid"], present, df, titled, small=n_docs < SMALL_VAULT, known=named, raw=raw)
     top = hits[0]["score"]
     second = hits[1]["score"] if len(hits) > 1 else 0.0
     if rival is not None:
         second = max(second, rival)  # 最接近的对手也可能是知识库的页
     margin = top / second if second else 9.9
-    # bm25 的量级随库大小变化：小库按文档数等比缩放下限，千篇以上用满额
-    scale = min(1.0, n_docs / 1000)
+    # bm25 的量级随库大小对数变化：小库平滑对数缩放，千篇以上用满额
+    scale = min(1.0, math.log1p(n_docs / 200.0) / math.log1p(5.0))
     # 关键词式查询（`DSH`、`SyGJ`）本身只有一个实词，命中它就够；整句问题仍要求至少两个实词
     need = min(MIN_STRONG_MATCH, query_content_terms(raw, df, titled))
     # 问题的核心词库里一次都没出现（`Kubernetes`），只靠一两个边角词凑上的，判为库外
@@ -824,8 +1417,55 @@ def _decide(con: sqlite3.Connection, vault: Path, query: str, limit: int, stats:
         # 一个概念的短查询：只有一个词可比，不按"至少两个实词"拦；但仍要过（减半的）分数下限
         refuse = top < SCORE_MIN * scale * 0.5 or (unknown and strong == 0) or bool(unnamed)
     else:
+        fact_or_title = _top_fact_or_title_hit(con, hits[0]["rid"], hits[0]["rel"], raw)
+        abs_stems = absent_stems(con, raw, df) if unknown else []
+        clash = _modifier_clash(query, abs_stems)
+        # Relax the strict (unknown and strong <= 2) refusal only when matched evidence clearly outweighs
+        # truly absent stems: zero absent stems, or strong >= 2 with margin >= 1.3 and fewer absent stems
+        # than matched concepts, or an uncontested unique hit (margin >= 5.0) with at most 1 absent stem.
+        unk_block = bool(unknown and strong <= 2)
+        if unk_block and not clash:
+            if not abs_stems and strong >= 1 and (margin >= 1.3 or fact_or_title):
+                unk_block = False
+            elif strong >= 2 and len(abs_stems) < strong and margin >= 1.3:
+                unk_block = False
+            elif strong == 1 and len(abs_stems) <= 1 and margin >= 5.0 and fact_or_title:
+                unk_block = False
+        top_cov_block = False
+        if not library and gate:
+            top_terms: set[str] = set()
+            top_title_terms: set[str] = set()
+            for col, term in con.execute(
+                "SELECT col, term FROM vinst WHERE doc = ? AND col IN ('title','triggers','body')",
+                (hits[0]["rid"],),
+            ):
+                top_terms.add(term)
+                if col == "title":
+                    top_title_terms.add(term)
+            top_matched = top_missing = 0
+            has_title_hit = False
+            for t in raw:
+                if is_cjk_bigram(t) or t.isdigit() or t in EN_FUNCTION:
+                    continue
+                forms = {t, *latin_forms(t)}
+                stem = t[: max(4, len(t) - 2)] if len(t) >= 5 else ""
+                on_top = (
+                    bool(forms & top_terms)
+                    or bool(stem and any(w.startswith(stem) for w in top_terms if not is_cjk_bigram(w)))
+                    or _covered_by_query_prefix(t, raw, top_terms)
+                )
+                if on_top:
+                    top_matched += 1
+                elif len(t) >= 4:
+                    top_missing += 1
+                if (forms & top_title_terms) or (stem and any(w.startswith(stem) for w in top_title_terms if not is_cjk_bigram(w))):
+                    has_title_hit = True
+            top_cov_block = (
+                top_missing >= 2 and top_missing >= top_matched and not has_title_hit
+                and (unknown > 0 or strong >= 2)
+            )
         refuse = (top < SCORE_MIN * scale or (strong < need and top < SINGLE_TERM_SCORE * scale) or strong == 0
-                  or (unknown and strong <= 2) or (strong < need and alien >= ALIEN_MIN) or off_vault or bool(unnamed))
+                  or unk_block or top_cov_block or (strong < need and alien >= ALIEN_MIN) or off_vault or bool(unnamed))
     partial = not single and strong < need
     if gate and refuse:
         conf = "none"
@@ -1120,13 +1760,27 @@ CLIP_NOTE = ("recall_note: every page found is a clipped web page (reference som
              "say the vault does not cover it.")
 
 
+def _covered_by_query_prefix(term: str, raw: list[str], available) -> bool:
+    """True when a compound Latin term starts with another non-function query term present in `available`."""
+    if len(term) < 6 or not term.isalpha():
+        return False
+    return any(
+        u != term and len(u) >= 4 and u not in EN_FUNCTION and term.startswith(u)
+        and any(f in available for f in (u, *latin_forms(u)))
+        for u in raw
+    )
+
+
 def absent_stems(con: sqlite3.Connection, raw: list[str], df: dict[str, int]) -> list[str]:
     """Latin question words of 4+ letters that no word in the vault even starts like (`password` when the vault has
     no `passw…`; `move` is there when the vault has `moved`): the question asks about something the vault never
     mentions in any form."""
+    known = {k for k, v in df.items() if v}
     out = []
     for t in raw:
         if is_cjk_bigram(t) or len(t) < 4 or t.isdigit() or t in EN_FUNCTION or _known_latin(t, df):
+            continue
+        if _covered_by_query_prefix(t, raw, known):
             continue
         stem = t[: max(4, len(t) - 2)]
         hit = con.execute("SELECT 1 FROM vrow WHERE term >= ? AND term < ? LIMIT 1", (stem, stem + "\uffff")).fetchone()
@@ -1290,9 +1944,55 @@ def print_kb(vault: Path, res: dict, query: str, lines: int = 1) -> None:
             print(f"  L{ln}: {text}")
 
 
+_MODIFIER_CLASH_RE = re.compile(
+    r"\b(?:for|of|in|on)\s+(?:the|our|a|an)\s+(?P<mod1>[a-z]{3,})(?:\s+(?P<mod2>[a-z]{3,}))?\s+[a-z0-9_-]{2,}\b", re.I
+)
+
+
+def _modifier_clash(query: str, abs_stems: list[str]) -> bool:
+    """Detect a neighbour-domain qualifier such as 'for the search API' or 'for the internal admin API' where an
+    absent noun explicitly scopes the target entity."""
+    if not abs_stems:
+        return False
+    absent = set(abs_stems)
+    for m in _MODIFIER_CLASH_RE.finditer(unicodedata.normalize("NFKC", query or "")):
+        if m.group("mod1").lower() in absent or (m.group("mod2") and m.group("mod2").lower() in absent):
+            return True
+    return False
+
+
+def _top_fact_or_title_hit(con: sqlite3.Connection, rid: int, rel: str, raw: list[str]) -> bool:
+    """True when the top page matches an active `memory_facts` entity/value or a title stem of the query."""
+    if not raw:
+        return False
+    q_forms: set[str] = set()
+    q_stems: set[str] = set()
+    for t in raw:
+        if t.isdigit() or (is_cjk_bigram(t) and set(t) & FUNCTION_CHARS):
+            continue
+        q_forms.add(t)
+        if not is_cjk_bigram(t):
+            q_forms.update(latin_forms(t))
+            if len(t) >= 4:
+                q_stems.add(t[: max(4, len(t) - 2)])
+    if not q_forms:
+        return False
+    title_terms = {t for (t,) in con.execute("SELECT DISTINCT term FROM vinst WHERE doc = ? AND col = 'title'", (rid,))}
+    if any(t in q_forms or (not is_cjk_bigram(t) and any(t.startswith(s) for s in q_stems)) for t in title_terms):
+        return True
+    try:
+        rows = con.execute("SELECT entity, value FROM memory_facts WHERE rel = ? AND status = 'active'", (rel,)).fetchall()
+    except sqlite3.Error:
+        rows = []
+    for ent, val in rows:
+        if _fact_tokens(ent) & q_forms or _fact_tokens(val) & q_forms:
+            return True
+    return False
+
+
 def strong_matches(con: sqlite3.Connection, rid: int, terms: list[str], df: dict[str, int],
                    named: AbstractSet[str] = frozenset(), small: bool = False,
-                   known: AbstractSet[str] = frozenset()) -> int:
+                   known: AbstractSet[str] = frozenset(), raw: list[str] | None = None) -> int:
     """首条命中页里出现了几个"像词"的查询词。只碰上一个泛词的，多半是巧合。"""
     if not terms:
         return 0
@@ -1308,8 +2008,19 @@ def strong_matches(con: sqlite3.Connection, rid: int, terms: list[str], df: dict
         # 小库里 `天会` 这种跨词碎片看起来也"像词"；只认通用词表里的词和标题、触发词里出现过的词
         return not small or not is_cjk_bigram(t) or t in named or t in known or t in content or t in generic
 
-    return sum(1 for t in hit if (soft_weight(t, df) >= STRONG_W or t in named) and not t.isdigit()
-               and not set(t) & FUNCTION_CHARS and wordlike(t))
+    def ok(t: str) -> bool:
+        return (soft_weight(t, df) >= STRONG_W or t in named) and not t.isdigit() and not set(t) & FUNCTION_CHARS and wordlike(t)
+
+    if raw is None:
+        return sum(1 for t in hit if ok(t))
+    # Count at most one strong match per original query concept so expanded Latin forms never double-count.
+    count = 0
+    for rterm in raw:
+        if rterm in hit and ok(rterm):
+            count += 1
+        elif not is_cjk_bigram(rterm) and any(f in hit and ok(f) for f in latin_forms(rterm)):
+            count += 1
+    return count
 
 
 # 通用汉字频率前 1500（由 jieba 0.42.1 自带词典 dict.txt 的词频累加得出，MIT）。小库里没有「知道」「已经」
@@ -1373,15 +2084,60 @@ def alien_chars(raw: list[str], df: dict[str, int]) -> int:
 
 
 def latin_forms(t: str) -> list[str]:
-    """`services` 和库里的 `service` 是同一个词：复数 / 单数互认。"""
-    forms = [t + "s", t + "es"]
-    if t.endswith("ies"):
+    """Lightweight English morphology: plural/singular and -ing/-ed/-er/-tion/-ly stems (merging <-> merge, logging <-> log)."""
+    if not t or not t.isalpha() or len(t) < 2:
+        return []
+    forms: list[str] = [t + "s", t + "es"]
+    if len(t) >= 3:
+        if t.endswith("e"):
+            forms.extend([t + "d", t + "r", t[:-1] + "ing", t[:-1] + "ion"])
+        else:
+            forms.extend([t + "ed", t + "ing", t + "er", t + "ly"])
+            if t[-1] not in "aeiouwxy" and t[-2] in "aeiou" and t[-3] not in "aeiou":
+                forms.extend([t + t[-1] + "ing", t + t[-1] + "ed", t + t[-1] + "er"])
+    if t.endswith("ies") and len(t) > 4:
         forms.append(t[:-3] + "y")
-    if t.endswith("es"):
+    if t.endswith("ied") and len(t) > 4:
+        forms.append(t[:-3] + "y")
+    if t.endswith("y") and len(t) > 3 and t[-2] not in "aeiou":
+        forms.extend([t[:-1] + "ies", t[:-1] + "ied"])
+    if t.endswith("es") and len(t) > 3:
         forms.append(t[:-2])
-    if t.endswith("s"):
-        forms.append(t[:-1])
-    return forms
+    if t.endswith("s") and len(t) > 3 and not t.endswith(("ss", "us", "is")):
+        base = t[:-1]
+        forms.append(base)
+        if len(base) >= 3 and base[-1] not in "aeiouwxy" and base[-2] in "aeiou" and base[-3] not in "aeiou":
+            forms.extend([base + base[-1] + "ing", base + base[-1] + "ed"])
+    if t.endswith("ers") and len(t) >= 6:
+        base = t[:-3]
+        forms.extend([base, base + "e"])
+    if t.endswith("ing") and len(t) >= 6:
+        base = t[:-3]
+        forms.extend([base, base + "e", base + "s", base + "es"])
+        if len(base) >= 3 and base[-1] == base[-2]:
+            forms.extend([base[:-1], base[:-1] + "s"])
+    if t.endswith("ed") and len(t) >= 5:
+        base = t[:-2]
+        forms.extend([base, base + "e", base + "s"])
+        if len(base) >= 3 and base[-1] == base[-2]:
+            forms.extend([base[:-1], base[:-1] + "s"])
+    if t.endswith("er") and len(t) >= 5:
+        base = t[:-2]
+        forms.extend([base, base + "e"])
+        if len(base) >= 3 and base[-1] == base[-2]:
+            forms.append(base[:-1])
+    if t.endswith("tion") and len(t) >= 7:
+        base = t[:-4]
+        forms.extend([base + "te", base + "t"])
+    if t.endswith("ation") and len(t) >= 8:
+        base = t[:-5]
+        forms.extend([base + "e", base])
+    if t.endswith("ly") and len(t) >= 5:
+        base = t[:-2]
+        forms.append(base)
+        if base.endswith("i"):
+            forms.append(base[:-1] + "y")
+    return [f for f in dict.fromkeys(forms) if f != t and len(f) >= 3 and f not in EN_FUNCTION]
 
 
 def _known_latin(t: str, df: dict[str, int]) -> bool:
@@ -1393,18 +2149,22 @@ jun jul aug sep sept oct nov dec monday tuesday wednesday thursday friday saturd
 
 
 def absent_names(query: str, df: dict[str, int]) -> list[str]:
-    """问题点名、整库一次都没出现过的专名：不在句首却带大写的拉丁词（`Peter`、`Seattle`、`iPad`）。
+    """问题点名、整库一次都没出现过的专名：不在句首却带大写的拉丁词（`Peter`、`Seattle`、`iPad`），
+    以及句首的内部大写专名（`GraphQL`、`PostgreSQL`）或中文问句里的未知英文专名。
 
     问的是一个库里从没提过的人、地方或东西，库就答不了；借来的其他词（`museum`、`visit`）再多也一样。
     月份和星期不算：日期多半记在页面的日期里，不写成单词。句首的大写只是句首。"""
     text = unicodedata.normalize("NFKC", query or "")
+    has_cjk = bool(CJK_RE.search(text))
     out = []
     for m in re.finditer(r"[A-Za-z][A-Za-z0-9]*", text):
         word = m.group(0)
         if not any(c.isupper() for c in word) or (word.isupper() and len(word) <= 2):  # `OK`、`AI` 不是在点名
             continue
         before = text[: m.start()].rstrip()
-        if not before or before[-1] in ".?!。？！:：":
+        at_start = not before or before[-1] in ".?!。？！:："
+        # Sentence-initial English words (e.g. "Porsche project start?") are excluded unless CamelCase/acronym or in CJK query.
+        if at_start and not has_cjk and not any(c.isupper() for c in word[1:]):
             continue
         t = word.lower()
         if len(t) < 2 or t in EN_FUNCTION or t in CALENDAR or _known_latin(t, df):

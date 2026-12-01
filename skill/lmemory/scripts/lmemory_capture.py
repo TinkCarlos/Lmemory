@@ -137,12 +137,23 @@ def meta_of(text: str) -> dict[str, str]:
     return out
 
 
-def digest_lines(text: str) -> list[str]:
+def digest_lines(text: str, meta: dict[str, str] | None = None) -> list[str]:
     for head in DIGEST_HEADS:
         if head in text:
             block = text.split(head, 1)[1].split("\n## ", 1)[0]
             return [ln.strip() for ln in block.splitlines() if ln.strip().startswith(("-", "*"))
                     and "没有定下来的事" not in ln]
+    if meta and meta.get("type") == "correction":
+        body = text.split("\n---", 1)[1] if text.startswith("---\n") and "\n---" in text[4:] else text
+        arrows = [ln.strip() for ln in body.splitlines()
+                  if ln.strip().startswith(("-", "*")) and "→" in ln
+                  and not ln.strip().startswith(("- 出处", "- 来源", "- Source", "* 出处", "* 来源", "* Source"))]
+        if arrows:
+            return arrows[:1]
+        now_lines = [ln.strip() for ln in body.splitlines()
+                     if ln.strip().startswith(("- 现在：", "- Now:", "* 现在：", "* Now:"))]
+        if now_lines:
+            return [re.sub(r"^[-*]\s*(?:现在：|Now:\s*)", "- ", now_lines[0])]
     return []
 
 
@@ -218,6 +229,25 @@ def stale_lines(found: list[tuple[str, str, str, bool]], who: dict | None = None
                             who[i] = j  # 取代它的那一行（found 里的下标）
                         break
                     unsure.add(i)  # 值对得上、主语只对上一部分：别的环境、别的服务，不删，提醒核对
+            if i not in out:
+                for j, old, new in fixes:
+                    if j == i or found[i][2] != found[j][2]:
+                        continue
+                    gone, came = changed(old, new)
+                    spec_new, spec_mine = specific(new), specific(mine)
+                    if spec_new and not (spec_new <= spec_mine):
+                        continue
+                    # Protect distinct subjects on the same page: missing ASCII subject tokens (e.g. "api" vs "监控")
+                    # or scope-word clashes must never be suppressed on a single shared value.
+                    old_alpha = {t for t in (old - new) if re.search(r"[a-z]", t) and not any(t in c or c in t for c in came)}
+                    if old_alpha and not (old_alpha <= mine):
+                        continue
+                    ov_new = len(new & mine) / max(1, len(new))
+                    ov_all = len((old | new) & mine) / max(1, len(mine))
+                    same_subj = not ((old - new - gone) - mine)
+                    if (len(new) >= 3 and ov_new >= 0.35 and ov_all >= 0.55) or (same_subj and holds(came, mine)):
+                        out.add(i)
+                        break
         else:
             old1, new1 = sides(line)
             came1 = changed(old1, new1)[1]
@@ -257,7 +287,7 @@ def recorded_lines(vault: Path, root: str, everything: bool = True) -> list[tupl
                 continue
             ok = meta.get("status", "").lower() in CONFIRMED or meta.get("confirmed", "").lower() == "true"
             rel = zones.canon(vault, str(page.relative_to(vault)).replace(os.sep, "/"))
-            for ln in digest_lines(text):
+            for ln in digest_lines(text, meta):
                 line = re.sub(r"^[-*]\s*", "", ln)
                 if ok or everything or "→" in line:
                     found.append((meta.get("date") or "9999", line, rel, ok))
@@ -427,10 +457,128 @@ def index_text(vault: Path, room: int) -> str:
         return ""
 
 
+COMPACT_START_MAX = 400
+SHORT_TOOLS = {
+    "zh": "工具：lmemory_ask 查库（recall: none=没有），lmemory_correct 记纠错，lmemory_learn 记经验。",
+    "en": "Tools: lmemory_ask (recall: none=missing), lmemory_correct, lmemory_learn.",
+}
+
+
+def _facts_cache_stale(vault: Path, db_mtime_ns: int) -> bool:
+    """Return True if any session excerpt or correction folder/subfolder/file is newer than `db_mtime_ns`."""
+    for rel_dir in ("05 时间日志/会话摘录", "02 经验与方法/从 claude-mem 导入", "02 经验与方法"):
+        d = zones.path(vault, rel_dir)
+        if not d.is_dir():
+            continue
+        try:
+            for root, _dirs, files in os.walk(d):
+                rp = Path(root)
+                if rp.stat().st_mtime_ns > db_mtime_ns:
+                    return True
+                for name in files:
+                    if name.endswith(".md") and (rp / name).stat().st_mtime_ns > db_mtime_ns:
+                        return True
+        except OSError:
+            return True
+    return False
+
+
+def _compact_facts(vault: Path, root: str) -> list[str]:
+    """Active `memory_facts` for `root` within DAYS (newest first, deduplicated); [] if stale, unavailable or empty."""
+    if not root:
+        return []
+    try:
+        import sqlite3
+        import recall_index as ri
+
+        db = ri.cache_path(vault)
+        if not db.is_file():
+            return []
+        if _facts_cache_stale(vault, db.stat().st_mtime_ns):
+            return []
+        cut = (date.today() - timedelta(days=DAYS)).isoformat()
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT entity, value, old_value FROM memory_facts WHERE project_root = ? AND status = 'active' "
+                "AND (day = '' OR day >= ?) ORDER BY day DESC, hm DESC, fact_id DESC",
+                (root, cut),
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001
+        return []
+    seen, out = set(), []
+    for ent, val, old_val in rows:
+        ent_s = re.sub(r"\s+", " ", str(ent or "")).strip()
+        val_s = re.sub(r"\s+", " ", str(val or "")).strip()
+        if not val_s:
+            continue
+        if old_val and ent_s and ent_s.lower() not in ("general", "rule") and ent_s.lower() not in val_s.lower():
+            line = f"{ent_s}：{val_s}"
+        else:
+            line = val_s
+        key = re.sub(r"[\s。.；;]+$", "", line).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(line)
+            if len(out) >= MAX_LINES:
+                break
+    return out
+
+
+def _compact_start_text(payload: dict, vault: Path, mode: str) -> str:
+    """Compact SessionStart (default): <=8 active facts/decisions + 1 short tool line under COMPACT_START_MAX chars."""
+    root = project_root(payload.get("cwd") or os.getcwd())
+    strict = mode == "confirmed"
+    lines: list[str] = []
+    if consented():
+        if not strict:
+            lines = _compact_facts(vault, root)
+        if not lines:
+            raw_lines = project_lines(vault, root, everything=not strict)
+            lines = [f"{ln}{MARK_UNCONFIRMED['zh' if CJK.search(ln) else 'en'] if strict and not ok else ''}"
+                     for ln, _rel, ok in raw_lines]
+    if lines:
+        english = zones.lang(vault) == "en" or not any(CJK.search(ln) for ln in lines)
+        lang = "en" if english else "zh"
+        head = f"Lmemory ({Path(root).name}):" if english else f"Lmemory（{Path(root).name}）："
+        tools = SHORT_TOOLS[lang]
+        budget = COMPACT_START_MAX - len(head) - len(tools) - 2  # newlines around items
+        picked: list[str] = []
+        used = 0
+        for ln in lines[:MAX_LINES]:
+            item = redact(ln)
+            row = f"- {item}"
+            need = len(row) + (1 if picked else 0)
+            if used + need <= budget:
+                picked.append(row)
+                used += need
+            elif not picked and budget >= 12:
+                picked.append(row[:budget - 1].rstrip() + "…")
+                break
+            else:
+                break
+        return "\n".join([head, *picked, tools])[:COMPACT_START_MAX]
+    has_vault_memory = False
+    try:
+        import compile_subconscious
+        import recollect
+
+        if recollect.index_on() and compile_subconscious.table_state(vault) == "own":
+            has_vault_memory = True
+    except Exception:  # noqa: BLE001
+        pass
+    if not has_vault_memory:
+        return ""
+    lang = "en" if zones.lang(vault) == "en" else "zh"
+    return SHORT_TOOLS[lang]
+
+
 def start_text(payload: dict, vault: Path, mode: str = "") -> str:
-    """Everything the session starts with, in order: this project's decisions, the experience digest, the skills list,
-    the standing index, then one line on the write tools (and on `lmemory_ask` when there is no index to say it).
-    "" when there is nothing to say."""
+    """Everything the session starts with. Compact by default (`LMEMORY_FULL_START=1` restores full legacy output)."""
+    if os.environ.get("LMEMORY_FULL_START") != "1":
+        return _compact_start_text(payload, vault, mode)
     decisions = decisions_text(payload, vault, mode, tail=False)
     experience_part = experience_text(vault)
     skills_part = skills_text(vault)
@@ -448,6 +596,8 @@ def start_text(payload: dict, vault: Path, mode: str = "") -> str:
 
 
 def start(payload: dict, agent: str = "claude") -> int:
+    if os.environ.get("LMEMORY_IN_DISTILL") or os.environ.get("KROUTER_IN_DISTILL"):
+        return 0
     sid = str(payload.get("session_id") or "")
     transcript = str(payload.get("transcript_path") or "")
     if sid:
@@ -480,7 +630,7 @@ def start(payload: dict, agent: str = "claude") -> int:
 
 def end(payload: dict, agent: str = "claude", local: bool = False) -> int:
     transcript = payload.get("transcript_path") or ""
-    if not transcript or os.environ.get("LMEMORY_IN_DISTILL") or not consented():
+    if not transcript or os.environ.get("LMEMORY_IN_DISTILL") or os.environ.get("KROUTER_IN_DISTILL") or not consented():
         return 0
     raw = vault_path()
     if not raw:
@@ -526,7 +676,8 @@ def learn_from_turn(payload: dict, agent: str) -> None:
 
         transcript = str(payload.get("transcript_path") or "")
         raw = vault_path()
-        if os.environ.get("LMEMORY_IN_DISTILL") or not recollect.learn_on() or not transcript or not raw:
+        if (os.environ.get("LMEMORY_IN_DISTILL") or os.environ.get("KROUTER_IN_DISTILL")
+                or not recollect.learn_on() or not transcript or not raw):
             return
         recollect.capture_turn(Path(raw).expanduser(), agent, str(payload.get("session_id") or ""), Path(transcript))
     except Exception as exc:  # noqa: BLE001
@@ -553,7 +704,7 @@ def marked_out(transcript: Path, agent: str = "claude", sid: str = "") -> bool:
 def prompt(payload: dict, agent: str = "claude") -> int:
     # 跨会话消息、后台通知、系统提醒、钩子自己注入的内容不是你说的：不记纠正候选，也不拿去想起
     text = own_words(human_words(str(payload.get("prompt") or "")))
-    if not text.strip() or os.environ.get("LMEMORY_IN_DISTILL"):
+    if not text.strip() or os.environ.get("LMEMORY_IN_DISTILL") or os.environ.get("KROUTER_IN_DISTILL"):
         return 0
     try:
         note_correction(payload, agent, text)
@@ -603,6 +754,10 @@ def recall_note(payload: dict, agent: str, text: str) -> None:
                     hits = [{**h, "sentence": ""} for h in hits]  # 标了不记：照样想起，但不把你的话写进记录
                 recollect.log(hits, agent, sid)
                 recalled_text = recollect.render(hits)
+            card_hits = recollect.keep_new_cards(recollect.suggest_cards(vault, text), agent, sid)
+            if card_hits:
+                cards_text = recollect.render_cards(card_hits)
+                recalled_text = f"{recalled_text}\n\n{cards_text}" if recalled_text else cards_text
 
         combined = "\n\n".join(part for part in (rehydrate, recalled_text) if part)
         if not combined:

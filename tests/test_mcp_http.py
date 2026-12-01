@@ -97,7 +97,7 @@ def test_every_receipt_names_its_vault(server):
     code, reply = _post(server["url"], _ask("发版流程怎么定的"))
     assert code == 200 and not reply["result"]["isError"]
     text = reply["result"]["content"][0]["text"]
-    assert text.startswith("vault_label: team\n") and "receipt_version:" in text
+    assert text.startswith("vault_label: team\n") and "memory:" in text
     code, reply = _post(server["url"], _ask("量子火锅的配方是什么"))
     assert "recall: none" in reply["result"]["content"][0]["text"]  # still refuses what the vault does not hold
 

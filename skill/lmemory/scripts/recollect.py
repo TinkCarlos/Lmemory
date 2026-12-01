@@ -670,14 +670,18 @@ def _line_has_nocapture(raw: str, agent: str) -> bool:
         if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
             return False
         content = (d.get("message") or {}).get("content")
-        texts = [content] if isinstance(content, str) else (
-            [str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
-            if isinstance(content, list) else []
-        )
-        return any(
-            t.strip() and not import_sessions.NOISE.match(t) and NO_CAPTURE_RE.search(human_words(t))
-            for t in texts
-        )
+        if isinstance(content, str):
+            texts = [content]
+        elif isinstance(content, list):
+            texts = [
+                c if isinstance(c, str) else str(c.get("text") or "")
+                for c in content
+                if isinstance(c, str) or (isinstance(c, dict) and c.get("type") == "text")
+            ]
+        else:
+            texts = []
+        kept = [h for t in texts if t.strip() and not import_sessions.NOISE.match(t) for h in [human_words(t)] if h]
+        return bool(kept and NO_CAPTURE_RE.search("\n".join(kept)))
     if agent == "codex":
         p = d.get("payload")
         if d.get("type") != "response_item" or not isinstance(p, dict) or p.get("type") != "message" or p.get("role") != "user":
@@ -1107,6 +1111,79 @@ def keep_new(hits: list[dict], agent: str, session: str) -> list[dict]:
     return out
 
 
+def keep_new_cards(cards: list[dict], agent: str, session: str) -> list[dict]:
+    """Experience cards not yet surfaced in this session (at most PER_SESSION)."""
+    if not cards or not session:
+        return cards
+    folder = state_dir() / "recalled"
+    safe = re.sub(r"[^\w.-]", "_", f"{agent}-{session}")[:120]
+    f = folder / f"{safe}.cards.json"
+    try:
+        seen = set(json.loads(f.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        seen = set()
+    out = []
+    for c in cards:
+        cid = c.get("id") or c.get("rel")
+        if not cid or cid in seen or len(seen) >= PER_SESSION:
+            continue
+        seen.add(cid)
+        out.append(c)
+    if out:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            _atomic_write(f, json.dumps(sorted(seen), ensure_ascii=False))
+        except OSError:
+            pass
+    return out
+
+
+def suggest_cards(vault: Path, text: str, limit: int = 2) -> list[dict]:
+    """On-demand hot experience cards matching `text`'s trigger/situation words; [] when off, quiet, or none fits."""
+    if not routes():
+        return []
+    said = prose(text)
+    if not said or len(said) > PROSE_MAX:
+        return []
+    try:
+        import experience
+        import hot
+
+        if not experience.digest_on():
+            return []
+        cards = experience.load_cards(vault)
+        if not cards:
+            return []
+        use = experience.usage(vault)
+        win, now = hot.days(vault), hot.today()
+        hot_cards = []
+        for c in cards:
+            if hot.card_cold(c, use, win, now):
+                continue
+            if not c["when"] and not c["condition"]:
+                m = re.match(r"^When\s+([^,]{6,80}),", c.get("lesson") or "", re.I)
+                if m:
+                    c = {**c, "condition": m.group(1)}
+            hot_cards.append(c)
+        if not hot_cards:
+            return []
+        return experience.suggest(vault, said, limit=min(2, limit), cards=hot_cards)
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def render_cards(cards: list[dict]) -> str:
+    if not cards:
+        return ""
+    import experience
+
+    lang = experience.lang_of(cards)
+    head = ("Lmemory 经验提示（别的任务里的经验，非当前项目事实；处境相符再参考）：" if lang == "zh"
+            else "Lmemory experience tips (from other tasks, not facts here; use only if the situation fits):")
+    lines = [head] + [experience.digest_line(c, lang) for c in cards[:2]]
+    return redact("\n".join(lines))
+
+
 def log(hits: list[dict], agent: str, session: str) -> None:
     """One line per page brought, outside the vault: what `why` and the viewer show."""
     if not hits:
@@ -1178,7 +1255,12 @@ def main(argv: list[str]) -> int:
         return 2
     use = tuple(r for r in args.routes.split(",") if r in ROUTES) if args.routes else None
     hits = recollect(Path(raw), args.text, use)
-    print(json.dumps(hits, ensure_ascii=False, indent=1) if args.json else render(hits))
+    cards = suggest_cards(Path(raw), args.text) if not args.routes else []
+    if args.json:
+        print(json.dumps(hits, ensure_ascii=False, indent=1))
+    else:
+        parts = [p for p in (render(hits), render_cards(cards)) if p]
+        print("\n\n".join(parts))
     return 0
 
 

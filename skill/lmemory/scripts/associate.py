@@ -436,14 +436,6 @@ CHANGE_SHARE = 0.75    # 改口的同一句话须覆盖两页共有的大部分�
 CONFLICT_DEPTH = 3     # 只看前三条
 CHANGE_SENTENCE = re.compile(r"(?<=[。！？；!?;])\s*|(?<=\.)\s+")
 NUMBERED_SUBJECT = re.compile(r"([a-z][a-z_-]*|[㐀-鿿]{2})\s*#?\s*(\d{2,})(?!\d)", re.I)
-QUOTED_WORDING = r'["“「『]([^"”」』\n]{2,80})["”」』]'
-WORDING_LITERAL = re.compile(QUOTED_WORDING)
-WORDING_CHANGE = re.compile(rf"{QUOTED_WORDING}\s*(?:统一)?\s*(?:改成|改为|改回|换成|换为|替换为)\s*{QUOTED_WORDING}")
-REJECT_WORDING = re.compile(r"不要(?:再)?用|不能(?:再)?用|不(?:得|宜|应|该|建议|采用|支持|使用|显示)|弃用|禁止|禁用|"
-                            r"\b(?:not|never|obsolete|invalid|deprecated)\b", re.I)
-PAST_WORDING = re.compile(r"旧(?:称|文案|用语|说法)|原(?:称|文案|用语|说法)|曾(?:用|称)|此前|之前|历史"
-                          r"|\b(?:previously|formerly|old wording|old label)\b", re.I)
-PENDING_WORDING = re.compile(r"待(?:核对|确认|检查)|是否|有没有|\b(?:verify whether|check whether)\b", re.I)
 CONFLICT_NOTE = ("recall_conflict: an earlier page says otherwise. {new} ({new_day}) changes what {old} ({old_day}) "
                  "says; the newer page is listed first. Answer from the newer page and say it was changed.")
 CONFLICT_FLAG = ("recall_conflict: possible. {a} ({a_day}) and {b} ({b_day}) are both about this and may disagree; "
@@ -501,49 +493,6 @@ def _page_text(vault: Path, rel: str) -> str:
         return ""
 
 
-def settled_clauses(body: str) -> list[str]:
-    """Current text only, leaving explicitly pending sections out of wording comparisons."""
-    clauses = []
-    pending_level = 0
-    for line in unicodedata.normalize("NFKC", body).casefold().splitlines():
-        heading = re.match(r"^(#{1,6})\s+(.*)", line)
-        if heading:
-            level = len(heading[1])
-            if pending_level and level <= pending_level:
-                pending_level = 0
-            if not pending_level and PENDING_WORDING.search(heading[2]):
-                pending_level = level
-        if not pending_level:
-            clauses.extend(CHANGE_SENTENCE.split(line))
-    return clauses
-
-
-def agrees_with_wording_change(labels: tuple[str, str], peer_clauses: list[str]) -> bool:
-    """A quoted rename yields no disagreement if the peer already uses the new wording."""
-    old, new = (unicodedata.normalize("NFKC", label).casefold() for label in labels)
-    if old in new or new in old:
-        return False
-    agrees = False
-    for clause in peer_clauses:
-        if old not in clause and new not in clause:
-            continue
-        context = WORDING_LITERAL.sub("", clause)
-        if PENDING_WORDING.search(context) or context.rstrip().endswith("?"):
-            continue
-        rejects = REJECT_WORDING.search(context)
-        if new in clause and rejects:
-            return False
-        changed = WORDING_CHANGE.search(clause)
-        if changed and changed.groups() == (old, new):
-            agrees = True
-            continue
-        if old in clause and not (PAST_WORDING.search(context) or rejects):
-            return False
-        if new in clause:
-            agrees = True
-    return agrees
-
-
 def change_line(ri, text: str, meta: dict, body: str, peer_body: str, subject: set[str], ids: set[str],
                 numbered: set[tuple[str, str]]) -> int:
     """Find a change statement about the shared subject, using a named heading for context."""
@@ -554,7 +503,6 @@ def change_line(ri, text: str, meta: dict, body: str, peer_body: str, subject: s
     lines = body.splitlines()
     first = len(text.splitlines()) - len(lines) + 1
     names = {name for name, _num in numbered}
-    peer_clauses = None
     for number, line in enumerate(lines, first):
         if not CHANGE_RE.search(line):
             continue
@@ -564,19 +512,29 @@ def change_line(ri, text: str, meta: dict, body: str, peer_body: str, subject: s
             terms = set(ri.tokens(sentence))
             if not ids <= terms:
                 continue
-            if any(name in names and (name, value) not in numbered
-                   for name, value in NUMBERED_SUBJECT.findall(sentence.lower())):
-                continue
+            if numbered:
+                found = set(NUMBERED_SUBJECT.findall(sentence.lower()))
+                # Allow "Switched from Node 18 to Node 22" when queried for "Node 22": skip only if the
+                # sentence names another number for the same subject without naming the queried one.
+                if any(name in names and (name, value) not in numbered for name, value in found) and not (numbered <= found):
+                    continue
             match = subject & terms
             if len(match) >= CHANGE_SHARE * len(subject) or (len(heading) >= 2 and missing and missing <= match):
-                wording = WORDING_CHANGE.search(sentence)
-                if not wording:
-                    return number
-                if peer_clauses is None:
-                    peer_clauses = settled_clauses(peer_body)
-                if not agrees_with_wording_change(wording.groups(), peer_clauses):
-                    return number
+                return number
     return 0
+
+
+def _fact_supersedes_line(con: sqlite3.Connection, newer_rel: str, older_rel: str) -> int:
+    """Return the newer page's line number if `memory_facts` already records a causal supersede over `older_rel`."""
+    try:
+        row = con.execute(
+            "SELECT n.line_no FROM memory_facts n JOIN memory_facts o ON n.supersedes_id = o.fact_id "
+            "WHERE n.rel = ? AND o.rel = ? AND n.status = 'active' LIMIT 1",
+            (newer_rel, older_rel),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return 0
 
 
 def conflicts(ri, con: sqlite3.Connection, vault: Path, hits: list[dict], qtok: list[str], query: str) -> dict | None:
@@ -647,10 +605,12 @@ def conflicts(ri, con: sqlite3.Connection, vault: Path, hits: list[dict], qtok: 
                    and (not ri.is_cjk_bigram(t) or not ri.FUNCTION_CHARS.intersection(t))}
         if not subject:
             continue
-        if day1 <= day0 and (line := change_line(ri, text0, meta0, body0, body1, subject, ids, numbered)):
+        if day1 <= day0 and (line := (_fact_supersedes_line(con, first["rel"], other["rel"])
+                                      or change_line(ri, text0, meta0, body0, body1, subject, ids, numbered))):
             # 首条才是较新的（或同一天、改动的话在首条）：顺序已经对了，只说明较早的一页说法不同
             older, newer = other, first
-        elif day0 <= day1 and (line := change_line(ri, text1, meta1, body1, body0, subject, ids, numbered)):
+        elif day0 <= day1 and (line := (_fact_supersedes_line(con, other["rel"], first["rel"])
+                                        or change_line(ri, text1, meta1, body1, body0, subject, ids, numbered))):
             older, newer = first, other
         else:
             continue

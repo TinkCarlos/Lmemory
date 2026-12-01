@@ -53,7 +53,7 @@ import team  # noqa: E402
 VERSION = "2.1.4"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 ROUTES = ("search", "preference", "correction", "memory", "project", "suggest")
-INSTRUCTIONS = (
+FULL_INSTRUCTIONS = (
     "Lmemory answers from the user's own Obsidian vault: decisions, rules, corrections and past sessions. "
     "Call lmemory_ask before answering a question about how this user does things, what was decided before, or what "
     "was corrected. The receipt's first line says what the memory has: `memory: direct` (answer from the page and cite "
@@ -73,13 +73,27 @@ INSTRUCTIONS = (
     "means the user's own memory has nothing on the question, whatever reference material matched. "
     "If a receipt has `host_action:`, tell the user that line."
 )
-CORRECT_INSTRUCTION = (" When the user corrects a decision or says to do something differently from now on, call "
-                       "lmemory_correct in the same turn (new, old, and the page that gave the old answer; leave old and "
-                       "page out when lmemory_ask finds nothing about it), so the next lookup already has the new answer.")
-LEARN_INSTRUCTION = (" When this session ran into an error or a wrong result and you found the cause and fixed it, record "
-                     "the lesson with lmemory_learn before your final reply (not for plain edits, renames, explanations "
-                     "or questions).")
+FULL_CORRECT_INSTRUCTION = (" When the user corrects a decision or says to do something differently from now on, call "
+                            "lmemory_correct in the same turn (new, old, and the page that gave the old answer; leave old and "
+                            "page out when lmemory_ask finds nothing about it), so the next lookup already has the new answer.")
+FULL_LEARN_INSTRUCTION = (" When this session ran into an error or a wrong result and you found the cause and fixed it, record "
+                          "the lesson with lmemory_learn before your final reply (not for plain edits, renames, explanations "
+                          "or questions).")
+FULL_SKILL_INSTRUCTION = (" lmemory_skill lists procedures grown from the user's own lessons: when the user's task is exactly "
+                          "the situation one of them is for, fetch it, follow its steps and say which skill (with its id) "
+                          "you followed; otherwise do not mention them.")
+
+INSTRUCTIONS = "Vault: lmemory_ask (direct|related|none; recall: none; knowledge_base:=ref)."
+CORRECT_INSTRUCTION = " lmemory_correct."
+LEARN_INSTRUCTION = " lmemory_learn."
+SKILL_INSTRUCTION = " lmemory_skill."
+
 TOPICS_TOOL = {
+    "name": "lmemory_topics",
+    "description": "Topics",
+    "inputSchema": {"type": "object", "properties": {"group": {"type": "string"}}},
+}
+FULL_TOPICS_TOOL = {
     "name": "lmemory_topics",
     "description": "List what the user's memory has settled, by group (folder), when the session-start index says some "
                    "topics are not listed. With no group: the groups and how many topics each holds (every topic when "
@@ -89,6 +103,18 @@ TOPICS_TOOL = {
                                                                  "listed, or empty for the groups."}}},
 }
 TOOLS = [
+    {
+        "name": "lmemory_ask",
+        "description": "Search (knowledge_base:=ref)",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "route": {"type": "string"}},
+            "required": ["query"],
+        },
+    },
+    {"name": "lmemory_status", "description": "Status", "inputSchema": {"type": "object"}},
+]
+FULL_TOOLS = [
     {
         "name": "lmemory_ask",
         "description": "Look up the user's vault for one question. The first line is `memory: direct`, `memory: "
@@ -120,6 +146,15 @@ TOOLS = [
 ]
 NOTE_TOOL = {
     "name": "lmemory_note",
+    "description": "Note",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"text": {"type": "string"}, "kind": {"type": "string"}},
+        "required": ["text"],
+    },
+}
+FULL_NOTE_TOOL = {
+    "name": "lmemory_note",
     "description": "Write one line into the user's memory: a decision they made, a correction they gave, or a fact "
                    "worth keeping. It lands on today's notes page as a clue (never a rule page), is listed in the change "
                    "ledger, and is one git commit the user can revert. Write it as one sentence in the user's own terms; "
@@ -135,6 +170,24 @@ NOTE_TOOL = {
     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
 }
 LEARN_TOOL = {
+    "name": "lmemory_learn",
+    "description": "Learn",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "situation": {"type": "string"},
+            "action": {"type": "string"},
+            "result": {"type": "string"},
+            "subject": {"type": "array", "items": {"type": "string"}},
+            "lesson": {"type": "string"},
+            "title": {"type": "string"},
+            "quotes": {"type": "array", "items": {"type": "string"}},
+            "same_as": {"type": "string"},
+        },
+        "required": ["situation"],
+    },
+}
+FULL_LEARN_TOOL = {
     "name": "lmemory_learn",
     "description": "",  # experience.LEARN_HELP，见 tools()
     "inputSchema": {
@@ -158,6 +211,15 @@ LEARN_TOOL = {
 }
 SKILL_TOOL = {
     "name": "lmemory_skill",
+    "description": "Skill",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}},
+        "required": ["id"],
+    },
+}
+FULL_SKILL_TOOL = {
+    "name": "lmemory_skill",
     "description": "",  # skills_description()：列出库里的技能（名字、什么时候用、编号）
     "inputSchema": {
         "type": "object",
@@ -166,10 +228,16 @@ SKILL_TOOL = {
     },
     "annotations": {"readOnlyHint": True, "openWorldHint": False},
 }
-SKILL_INSTRUCTION = (" lmemory_skill lists procedures grown from the user's own lessons: when the user's task is exactly "
-                     "the situation one of them is for, fetch it, follow its steps and say which skill (with its id) "
-                     "you followed; otherwise do not mention them.")
 CORRECT_TOOL = {
+    "name": "lmemory_correct",
+    "description": "Correct",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"new": {"type": "string"}, "old": {"type": "string"}, "page": {"type": "string"}},
+        "required": ["new"],
+    },
+}
+FULL_CORRECT_TOOL = {
     "name": "lmemory_correct",
     "description": "Make a correction hold now, in this turn, with no model and no nightly wait: when the user changes "
                    "a decision or says to do something differently from now on (\"use SQLite from now on\"). Writes a "
@@ -189,6 +257,19 @@ CORRECT_TOOL = {
     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
 }
 CHANGES_TOOL = {
+    "name": "lmemory_changes",
+    "description": "Team write journal.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "page": {"type": "string"},
+            "who": {"type": "string"},
+            "text": {"type": "string"},
+            "limit": {"type": "integer", "default": 20},
+        },
+    },
+}
+FULL_CHANGES_TOOL = {
     "name": "lmemory_changes",
     "description": "Who changed what in this memory, and when: the team server's journal of every write (notes, "
                    "corrections, lessons) with the person, their app, the pages and any conflict, newest first. "
@@ -354,10 +435,15 @@ class Worker:
     def alive(self) -> bool:
         return self.proc.poll() is None
 
-    def ask(self, argv: list[str], env: dict, timeout: float) -> dict:
-        req = {"argv": argv, "env": env, "refresh": self.stale, "touched": sorted(getattr(self, "touched", ()))}
-        self.stale = False
-        self.touched = set()
+    def ask(self, argv: list[str], env: dict, timeout: float,
+            stale: bool | None = None, touched: list[str] | None = None) -> dict:
+        if stale is None:
+            stale = self.stale
+            self.stale = False
+        if touched is None:
+            touched = sorted(getattr(self, "touched", ()))
+            self.touched = set()
+        req = {"argv": argv, "env": env, "refresh": stale, "touched": touched}
         try:
             stdin = self.proc.stdin
             if stdin is None:
@@ -405,11 +491,15 @@ class Pool:
         except queue.Empty:
             raise TimeoutError from None
         try:
-            if w is None or not w.alive():
-                w = Worker(self.vault)
-                with self.lock:
+            with self.lock:
+                if w is None or not w.alive():
+                    w = Worker(self.vault)
                     self.started = [x for x in self.started if x.alive()] + [w]
-            return w.ask(argv, env, LOOKUP_TIMEOUT)
+                stale = w.stale
+                touched = sorted(getattr(w, "touched", ()))
+                w.stale = False
+                w.touched = set()
+            return w.ask(argv, env, LOOKUP_TIMEOUT, stale=stale, touched=touched)
         finally:
             self.idle.put(w if w is not None and w.alive() else None)
 
@@ -445,9 +535,11 @@ def _route(name: str, query: str, extra_env: dict | None) -> tuple[str, bool]:
     vault = cur_vault()
     if not vault:
         return ("No vault configured: run the Lmemory one-line install, or set LMEMORY_VAULT (or the old name OBSIDIAN_VAULT) for this server.", True)
+    compact = (extra_env or {}).get("LMEMORY_COMPACT", os.environ.get("LMEMORY_COMPACT", "")) != "0"
+    argv = [name, query, *(["--compact"] if compact else [])]
     if WORKERS > 0:
         try:
-            res = pool_for(vault).ask([name, query], extra_env or {})
+            res = pool_for(vault).ask(argv, extra_env or {})
         except TimeoutError:
             return (f"Lmemory timed out after {LOOKUP_TIMEOUT} s.", True)
         except (OSError, ValueError):
@@ -459,7 +551,7 @@ def _route(name: str, query: str, extra_env: dict | None) -> tuple[str, bool]:
             return (text, False)
     env = {**os.environ, "OBSIDIAN_VAULT": vault, **(extra_env or {})}
     try:
-        proc = subprocess.run([sys.executable, str(HERE / "route_knowledge.py"), name, query], env=env,
+        proc = subprocess.run([sys.executable, str(HERE / "route_knowledge.py"), *argv], env=env,
                               capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return ("Lmemory timed out after 120 s.", True)
@@ -500,22 +592,40 @@ def skills_description(found: list[dict]) -> str:
             f"confirmed. Skills: {rows}")
 
 
-def tools() -> list[dict]:
-    out = TOOLS + ([NOTE_TOOL, CORRECT_TOOL] if may_write() else []) + ([CHANGES_TOOL] if HTTP and (WRITE or USERS) else [])
-    if os.environ.get("LMEMORY_TOPICS") == "1":
-        out = out + [TOPICS_TOOL]  # 第 48 套：默认关
-    if learn_on():
-        import experience
+def _full_schema() -> bool:
+    return os.environ.get("LMEMORY_FULL_SCHEMA") == "1"
 
-        out = out + [{**LEARN_TOOL, "description": experience.LEARN_HELP}]
+
+def tools() -> list[dict]:
+    full = _full_schema()
+    base = FULL_TOOLS if full else TOOLS
+    note_tool = FULL_NOTE_TOOL if full else NOTE_TOOL
+    correct_tool = FULL_CORRECT_TOOL if full else CORRECT_TOOL
+    changes_tool = FULL_CHANGES_TOOL if full else CHANGES_TOOL
+    topics_tool = FULL_TOPICS_TOOL if full else TOPICS_TOOL
+    learn_tool = FULL_LEARN_TOOL if full else LEARN_TOOL
+    skill_tool = FULL_SKILL_TOOL if full else SKILL_TOOL
+    out = base + ([note_tool, correct_tool] if may_write() else []) + ([changes_tool] if HTTP and (WRITE or USERS) else [])
+    if os.environ.get("LMEMORY_TOPICS") == "1":
+        out = out + [topics_tool]  # 第 48 套：默认关
+    if learn_on():
+        if full:
+            import experience
+
+            out = out + [{**learn_tool, "description": experience.LEARN_HELP}]
+        else:
+            out = out + [learn_tool]
     found = skill_list()
     if found:
-        out = out + [{**SKILL_TOOL, "description": skills_description(found)}]
+        if full:
+            out = out + [{**skill_tool, "description": skills_description(found)}]
+        else:
+            out = out + [skill_tool]
     return out
 
 
 def skill(args: dict) -> tuple[str, bool]:
-    """The full text of one skill; a `fetched` line in the use records (stdio only: a team server stays read-only)."""
+    """The full text of one skill; a `fetched` line in the use records (writes only when may_write())."""
     import skills
 
     raw = cur_vault()
@@ -527,11 +637,14 @@ def skill(args: dict) -> tuple[str, bool]:
     if not text:
         known = ", ".join(s["id"] for s in skills.listing(vault)) or "none"
         return (f"no skill {sid!r}; the skills are: {known}", True)
-    if WRITE:
+    if may_write():
+        client, who = cur_client(), actor()
+        src = f"MCP（{who + '，' if who else ''}{client or 'unknown client'}）"
         try:
-            entry = skills.find(vault, sid)
-            if entry is not None:
-                skills.record_fetch(vault, entry["id"], f"MCP（{CLIENT or 'unknown client'}）")
+            with team.writing(vault):
+                entry = skills.find(vault, sid)
+                if entry is not None:
+                    skills.record_fetch(vault, entry["id"], src)
         except OSError:
             pass
     return (text, False)
@@ -611,7 +724,7 @@ def learn(args: dict) -> tuple[str, bool]:
         if not path and why.startswith("again: "):
             return (f"recorded: the lesson of {why[7:]} came up again (no new card)", False)
         if not path:
-            return (why, True)
+            return (f"{why}\n\n{experience.LEARN_HELP}", True)
         now = datetime.now()
         rid = team.unique_run(vault, now)
         undo = f"python3 {HERE / 'import_sessions.py'} --vault '{vault}' --undo {rid}"
@@ -772,13 +885,18 @@ def handle(msg: dict) -> dict | None:
         global CLIENT_SAMPLING
         CLIENT_SAMPLING = isinstance(caps, dict) and "sampling" in caps
         asked = params.get("protocolVersion")
+        full = _full_schema()
+        base_inst = FULL_INSTRUCTIONS if full else INSTRUCTIONS
+        corr_inst = FULL_CORRECT_INSTRUCTION if full else CORRECT_INSTRUCTION
+        learn_inst = FULL_LEARN_INSTRUCTION if full else LEARN_INSTRUCTION
+        skill_inst = FULL_SKILL_INSTRUCTION if full else SKILL_INSTRUCTION
+        label_inst = ((f" This server answers from the '{cur_label()}' vault (`vault_label:` in each receipt); say which vault an answer came from."
+                       if full else f" '{cur_label()}' vault.") if cur_label() else "")
         result = {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
                   "capabilities": {"tools": {"listChanged": False}},
                   "serverInfo": {"name": "lmemory", "title": f"Lmemory ({cur_label()})" if cur_label() else "Lmemory",
                                  "version": VERSION},
-                  "instructions": INSTRUCTIONS + (CORRECT_INSTRUCTION if may_write() else "") + (LEARN_INSTRUCTION if learn_on() else "") + (SKILL_INSTRUCTION if skill_list() else "") + (f" This server answers from the '{cur_label()}' vault "
-                                                  "(`vault_label:` in each receipt); say which vault an answer "
-                                                  "came from." if cur_label() else "")}
+                  "instructions": base_inst + (corr_inst if may_write() else "") + (learn_inst if learn_on() else "") + (skill_inst if skill_list() else "") + label_inst}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
@@ -1076,6 +1194,8 @@ def serve_http(addr: str, token_file: str, allowed_origins: list[str], log_queri
         if cur_vault():
             t0 = time.perf_counter()
             _route("search", "lmemory index warm-up", {"LMEMORY_NO_QUERY_LOG": "1"})
+            if cur_vault() in POOLS:
+                POOLS[cur_vault()].mark_stale()
             METRICS.index_s[name or LABEL or "default"] = time.perf_counter() - t0
             print(f"index ready{' for ' + name if name else ''} in {time.perf_counter() - t0:.1f} s", file=sys.stderr)
     _ctx.vault = None

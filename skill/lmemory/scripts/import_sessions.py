@@ -138,18 +138,43 @@ def _texts(content, kinds: tuple[str, ...]) -> list[str]:
     return []
 
 
+def json_rows(lines):
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
 def _lines(path: Path):
     try:
         with path.open(encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    d = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(d, dict):
-                    yield d
+            yield from json_rows(fh)
     except OSError:
         return
+
+
+def _add_tool(turn: dict, label: str) -> None:
+    if not label:
+        return
+    tools = turn.setdefault("tools", [])
+    if label not in tools and len(tools) < 8:
+        tools.append(label)
+
+
+def _claude_tools(turn: dict, content) -> None:
+    if not isinstance(content, list):
+        return
+    for c in content:
+        if not isinstance(c, dict) or c.get("type") != "tool_use":
+            continue
+        name = str(c.get("name") or "").strip()
+        inp = c.get("input") if isinstance(c.get("input"), dict) else {}
+        fp = inp.get("file_path") or inp.get("path") or ""
+        label = f"{name}:{Path(str(fp)).name}" if fp and name in ("Edit", "Write", "MultiEdit", "NotebookEdit") else name
+        _add_tool(turn, label)
 
 
 def read_claude(path: Path) -> dict:
@@ -178,6 +203,7 @@ def read_claude(path: Path) -> dict:
             if asks:
                 s["turns"].append({"ts": d.get("timestamp", ""), "ask": "\n".join(asks), "answer": ""})
         elif d.get("type") == "assistant" and s["turns"]:
+            _claude_tools(s["turns"][-1], msg.get("content"))
             said = [t for t in _texts(msg.get("content"), ("text",)) if t.strip()]
             if said:
                 s["turns"][-1]["answer"] = said[-1]  # 这一轮最后说的那段，通常是结论
@@ -185,6 +211,9 @@ def read_claude(path: Path) -> dict:
         # 在桌面会话的 shell 里跑的 `claude -p` 继承了 entrypoint=claude-desktop，认不出是 sdk；但它没有一轮是人打的
         return {**s, "turns": []}
     return s
+
+
+PATCH_FILES = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", re.M)
 
 
 def read_codex(path: Path) -> dict:
@@ -198,6 +227,18 @@ def read_codex(path: Path) -> dict:
             s["id"] = str(p.get("id") or s["id"])
             if "exec" in str(p.get("originator") or ""):
                 return {**s, "turns": []}  # codex exec：无头自动化
+            continue
+        if d.get("type") == "response_item" and p.get("type") in ("function_call", "custom_tool_call") and s["turns"]:
+            name = str(p.get("name") or "").strip()
+            if name == "apply_patch":
+                raw = str(p.get("input") or p.get("arguments") or "")
+                files = [Path(f.strip()).name for f in PATCH_FILES.findall(raw)]
+                for fn in files[:4]:
+                    _add_tool(s["turns"][-1], f"apply_patch:{fn}")
+                if not files:
+                    _add_tool(s["turns"][-1], name)
+            else:
+                _add_tool(s["turns"][-1], name)
             continue
         if d.get("type") != "response_item" or p.get("type") != "message":
             continue
@@ -277,6 +318,7 @@ def read_cursor(path: Path) -> dict:
                 # 没有 <timestamp> 的提问记在文件最后修改的时刻上
                 s["turns"].append({"ts": _cursor_ts(raw) or mtime, "ask": ask, "answer": ""})
         elif d.get("role") == "assistant" and s["turns"]:
+            _claude_tools(s["turns"][-1], msg.get("content"))
             said = [t for t in _texts(msg.get("content"), ("text",)) if t.strip()]
             if said:
                 s["turns"][-1]["answer"] = said[-1]
@@ -590,9 +632,11 @@ def prior_digest(path: Path | None, e: dict) -> tuple[list[str], int]:
     return (lines, done) if lines else ([], 0)
 
 
-def render(e: dict, digest: str = "", covers: int | None = None) -> str:
+def render(e: dict, digest: str = "", covers: int | None = None, *,
+           lang: str | None = None, local_only: bool = False) -> str:
     """The page for one session and day. `covers`: how many turns the digest was made from (all of them by default)."""
     turns = e["turns"]
+    en = (lang or PAGE_LANG) == "en"
     status = "superseded" if e.get("superseded_by") else "imported"  # 后来的会话整页改掉了它：重新导入也照旧标着
     meta = ["---", "type: session-excerpt", f"source: {MARK}", "excerpt_format: role-lines-v2",
             f"status: {status}", f"date: {e['day'].isoformat()}",
@@ -612,18 +656,19 @@ def render(e: dict, digest: str = "", covers: int | None = None) -> str:
         first = re.sub(r"^[-*]\s*", "", digest.strip().splitlines()[0])
         meta.append(f"how: {first}")  # 召回命中这页时先给的那一句：这段会话定下来的第一件事
     else:
-        meta.append(f"how: session excerpt ({len(turns)} turns, not distilled yet): {title}" if PAGE_LANG == "en"
+        meta.append(f"how: session excerpt ({len(turns)} turns, not distilled yet): {title}" if en
                     else f"how: 会话摘录（{len(turns)} 轮，还没提炼）：{title}")
     out = meta + ["---", "", f"# {title}", ""]
     if digest:
         out += [DIGEST_HEAD, "", digest.strip(), ""]
-    en = PAGE_LANG == "en"  # 英文库写英文标签；解析两种都认（TURN_MARK、excerpt_of），中文库照旧
     if en:
         out += [f"## Excerpt ({e['day'].isoformat()} · {e['project'] or '?'} · {e['agent']} · {len(turns)} turns)", "",
+                "Local redacted excerpt; not a confirmed decision or model summary." if local_only else
                 "Only your questions and each turn's closing answer, redacted. The digest above is written by a model; "
                 "every run's changes are in the memory change ledger, and one command takes a run back.", ""]
     else:
         out += [f"## 摘录（{e['day'].isoformat()} · {e['project'] or '?'} · {e['agent']} · {len(turns)} 轮）", "",
+                "仅为本机脱敏摘录，不是已确认的决定，也没有调用模型提炼。" if local_only else
                 "只留你的提问和每轮最后的回答，已脱敏。上面的提炼由模型自动写入，每一轮改了什么记在「记忆变更记录」里，不对可以一条命令撤销。", ""]
     if e.get("covered_by"):
         out[-1:-1] = [f"That day's daily note: [[{e['covered_by'].removesuffix('.md')}]] (that page sums the day up; "
@@ -639,7 +684,23 @@ def render(e: dict, digest: str = "", covers: int | None = None) -> str:
             out.append(f"- ({len(turns) - i} more turns, past the page's limit, not shown)" if en
                        else f"- （还有 {len(turns) - i} 轮，超出一页的摘录上限，未展开）")
             break
-        ask = role_lines(clean(t["ask"], ASK_MAX))
+        questions = t.get("questions")
+        if questions:
+            remaining = max(ASK_MAX, PAGE_MAX - size)
+            parts = []
+            for j, question in enumerate(questions):
+                part = clean(question, ASK_MAX)
+                if parts and len(part) + 1 > remaining:
+                    n = len(questions) - j
+                    parts.append(f"({n} queued questions not shown: page limit)" if en
+                                 else f"（另有 {n} 条排队提问，因页长限制未展开）")
+                    break
+                parts.append(part)
+                remaining -= len(part) + 1
+            ask = "\n".join(parts)
+        else:
+            ask = clean(t["ask"], ASK_MAX)
+        ask = role_lines(ask)
         block = [f"- **Q** ({local_hm(t['ts'])}): {ask}" if en else f"- **问**（{local_hm(t['ts'])}）：{ask}"]
         if t["answer"]:
             block.append(("  **A**: " if en else "  **答**：") + role_lines(clean(t["answer"], ANSWER_MAX)))
@@ -648,30 +709,20 @@ def render(e: dict, digest: str = "", covers: int | None = None) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
-DISTILL_PROMPT = """下面是一个人和他的编程 agent 在 {day} 的一段会话摘录（项目：{project}；只有提问和每轮最后的回答，已脱敏）。
+DISTILL_JSON_PROMPT = """下面是一个人和他的编程 agent 在 {day} 的一段会话摘录（项目：{project}；只有提问和每轮最后的回答，已脱敏）。
+{state_block}
+只做一件事：提取本段摘录里**真正定下来的事**和**改主意的事**，输出一个 JSON 对象：
+{{"decisions": [{{"entity": "主题或配置项", "val": "当前定下来的做法或取值", "old": "若本段改了主意则填原来的做法，否则留空字符串", "ts": "HH:MM", "turn": "HH:MM"}}], "lessons": {lessons_schema}}}
 
-只做一件事：列出这段会话里**定下来的事**和**改主意的事**，每条一行，最多 8 条。
-- 定下来的事：一个决定、一条规则、一个做法，写成能直接照做的一句话（例：「发版只从 main 打 tag」）。
-- 改主意的事：先定了 A，后来改成 B，写成「原来 A → 改成 B」。
-- 每条行尾用括号标出处：那一轮提问的时间，例如（14:05）。
-- 只写摘录里明确出现的内容，不推测、不补充；没有就只回一行「- （这段会话没有定下来的事）」。
-- agent 提议、这个人接受了或接着照做的，也算定下来的事。
-- 不算的（不要列）：操作步骤和执行过程（「先跑一下测试」「重启服务」）；排查和讨论（「可能是缓存问题」），除非最后选定了
-  其中一个；一次性的事（「把这段文字翻译一下」）。
-- 输出纯 Markdown 列表，不要前言和总结。
-
-摘录：
-
-{text}
-"""
-CHANGES_PROMPT = """下面是一个人和他的编程 agent 在 {day} 的一段会话摘录（项目：{project}；只有提问和每轮最后的回答，已脱敏）。
-
-只做一件事：找出这段会话里**改主意**的地方：先定了（或在用）A，后来改成了 B。每条一行，写成「原来 A → 改成 B」，行尾用括号
-标出改的那一轮的提问时间，例如（14:05）。最多 8 条。
-- 只写摘录里明确出现的改动；A 和 B 都要写清楚，让人不看原文也知道改了什么。
-- agent 提议改、这个人接受了或接着照做的，也算。
-- 没有就只回一行「- （这段会话没有改主意的事）」。
-- 输出纯 Markdown 列表，不要前言和总结。
+规则：
+- decisions 最多 8 条；只写本段摘录明确拍板、确认或实施的内容，不推测、不补充；没有就返回 []。
+- ts 和 turn 填对应那一轮提问的 HH:MM 时间；若是把前面的决定改成了新做法，old 写清楚原来的做法、val 写清楚新做法。
+- 不算决定/改动（严禁输出）：
+  1. 提示词改写确认请求（如「按这个范围检查吗？（确认 / 修改 / 使用原文）」）；
+  2. 只读核查、方案讨论、未执行或明说「未运行模型或改动产品代码」「仅核对需求和验收边界」「只读审查」「未修改」的轮次（不得从此类轮次抽取「原来 … → 改成 …」或已完成改动）；
+  3. 提问或验证/重测指令里引用的其他项目或历史测试样例（例如当前项目为 {project} 时，验证或重测提示词里提到的其他项目名）。
+- 操作步骤、临时排查猜测、一次性任务不要列。
+{lessons_rule}- 只输出合法 JSON，不要额外前言或总结。
 
 摘录：
 
@@ -679,9 +730,35 @@ CHANGES_PROMPT = """下面是一个人和他的编程 agent 在 {day} 的一段�
 """
 SEGMENT_CHARS = 6_000   # 长会话按轮切成这么长的段分别提炼：一次只看整段，写满 8 条就把后面的决定挤掉了
 DIGEST_LINES = 24       # 一页最多留这么多条；开新会话时只带 8 条，改主意的排在最前
+RUNNING_STATE_CHARS = 800
 NONE_LINES = ("没有定下来的事", "没有改主意的事")
 TURN_MARK = re.compile(r"(?m)^- \*\*(?:问\*\*（|Q\*\* \()")  # 中文库「- **问**（」，英文库「- **Q** (」
 EXCERPT_HEAD = re.compile(r"\n## (?:摘录|Excerpt)\b")
+HM_RE = re.compile(r"(?:（|\()\s*(\d{1,2}:\d{2})\s*(?:）|\))")
+OLD_SIDE_RE = re.compile(r"^(?:原来|以前|之前|起初|最初)\s*")
+NEW_SIDE_RE = re.compile(r"^(?:改成|改为|改用|换成|换用)\s*")
+PROMPT_CONFIRM_RE = re.compile(
+    r"优化后的提示词|（\s*确认\s*/\s*修改\s*/\s*使用原文\s*）|按这个(?:范围|方向|方案)(?:检查|执行|处理)吗"
+)
+READONLY_REPLY_RE = re.compile(
+    r"未运行模型或改动产品代码|仅核对需求和验收边界|本轮只做核验|只读审查|仅做?(?:核查|核验|审查|分析)|"
+    r"未改动?(?:任何|产品)?代码|未修改(?:代码|任何文件|产品)|"
+    r"(?:^|[，。；\n])(?:本轮|此次|这次)?(?:均)?未修改(?:$|[，。；\n])|"
+    r"只(?:核对|检查|分析|审查).*?(?:未改|不改|不修改)"
+)
+COMPLETED_CHANGE_RE = re.compile(
+    r"→|改成|改为|改用|换成|换用|撤掉|删掉|移除|取消|已改|已修|已换|已切|已删|已加|统一使用|固定为|"
+    r"\b(?:fixed|changed|switched|removed|replaced|updated|renamed)\b", re.I
+)
+TEST_FIXTURE_ASK_RE = re.compile(
+    r"重测|复测|复验|测试样例|真实会话|确认.*?(?:没有漏掉|能在新(?:聊天|会话)里查回|查回)|"
+    r"用.*?(?:样本|样例|会话|fixture).*?(?:验证|测试|重测)|"
+    r"\b(?:re-?test|test\s*(?:fixture|case|sample)|verify\b.*\brecall)\b", re.I
+)
+TEST_FIXTURE_ANS_RE = re.compile(
+    r"查回|召回|新.*(?:聊天|会话)|测试结果|验证结果|重测|复测|复验|核验明细|\bverified\b|\brecalled\b", re.I
+)
+FOREIGN_TOKEN_RE = re.compile(r"\b[A-Z][A-Za-z0-9_-]{2,}\b")
 
 
 def excerpt_of(page: str) -> str:
@@ -705,23 +782,99 @@ def segments(body: str) -> list[str]:
     return out + ([head + cur] if cur else [])
 
 
+def _turn_text(t: dict, en: bool) -> str:
+    questions = t.get("questions")
+    ask = "\n".join(clean(q, ASK_MAX) for q in questions) if questions else clean(t.get("ask", ""), ASK_MAX)
+    ask = role_lines(ask)
+    hm = local_hm(t.get("ts", ""))
+    block = [f"- **Q** ({hm}): {ask}" if en else f"- **问**（{hm}）：{ask}"]
+    if t.get("answer"):
+        block.append(("  **A**: " if en else "  **答**：") + role_lines(clean(t["answer"], ANSWER_MAX)))
+    if t.get("tools"):
+        tools = redact(", ".join(str(x) for x in t["tools"][:8]))
+        block.append(f"  [tools: {tools}]" if en else f"  [工具：{tools}]")
+    return "\n".join(block) + "\n"
+
+
+def turn_segments(turns: list[dict], start: int = 0, lang: str | None = None) -> list[tuple[str, int]]:
+    """Build distillation segments directly from `turns[start:]` through `len(turns)`, returning `(text, covered_turns)`."""
+    if start >= len(turns):
+        return []
+    en = (lang or PAGE_LANG) == "en"
+    out: list[tuple[str, int]] = []
+    cur = ""
+    for idx in range(start, len(turns)):
+        piece = _turn_text(turns[idx], en)
+        if cur and len(cur) + len(piece) > SEGMENT_CHARS:
+            out.append((cur, idx))
+            cur = ""
+        cur += piece
+    if cur:
+        out.append((cur, len(turns)))
+    return out
+
+
+def _hm_of(line: str) -> str:
+    hits = HM_RE.findall(line)
+    if not hits:
+        return ""
+    hh, mm = hits[-1].split(":")
+    return f"{int(hh):02d}:{mm}"
+
+
+def _hm_minutes(hm: str) -> int:
+    if not hm or ":" not in hm:
+        return -1
+    hh, mm = hm.split(":", 1)
+    return int(hh) * 60 + int(mm)
+
+
 def merge_digest(lines: list[str]) -> list[str]:
-    """Drop "nothing decided" lines and near-duplicates (the same change found in a segment and by the change pass),
-    put changes of mind first, keep at most DIGEST_LINES."""
+    """Drop "nothing decided" lines and near-duplicates, keeping `→` and newer entries over earlier plain lines and
+    suppressing redundant plain `B` lines when `原来 A → 改成 B` from the same turn/entity already exists."""
     import recall_index as ri
 
     def words(s: str) -> set[str]:
+        s = HM_RE.sub(" ", s)
         return {t for t in ri.question_terms(s) if t not in ri.EN_FUNCTION}
 
-    kept: list[str] = []
-    for ln in lines:
-        if any(n in ln for n in NONE_LINES):
-            continue
+    def new_words(k: str) -> set[str]:
+        _, rhs = k.split("→", 1)
+        return words(NEW_SIDE_RE.sub("", rhs.strip()))
+
+    cleaned = [(i, ln.strip(), _hm_of(ln), "→" in ln)
+               for i, ln in enumerate(lines)
+               if ln.strip() and not any(n in ln for n in NONE_LINES)]
+    # Deduplicate `→` lines first (newer timestamp first, ties preserve order), then plain lines (newer first).
+    order = sorted(
+        cleaned,
+        key=lambda item: (
+            0 if item[3] else 1,
+            -_hm_minutes(item[2]) if item[2] else 1,
+            item[0] if (item[3] and item[2]) else -item[0],
+        ),
+    )
+    kept: list[tuple[int, str, str, bool, set[str], set[str]]] = []
+    for idx, ln, hm, is_arrow in order:
         w = words(ln)
-        if any(len(w & words(k)) / max(1, len(w | words(k))) >= 0.5 for k in kept):
-            continue
-        kept.append(ln)
-    return sorted(kept, key=lambda ln: "→" not in ln)[:DIGEST_LINES]
+        dup = False
+        for _, _k, khm, k_arrow, kw, knew in kept:
+            if w and kw and len(w & kw) / max(1, len(w | kw)) >= 0.5:
+                dup = True
+                break
+            if not is_arrow and k_arrow and w:
+                # Suppress redundant plain B line (or earlier plain A line) already covered by `原来 A → 改成 B`.
+                same_or_newer = (not hm or not khm or _hm_minutes(hm) >= _hm_minutes(khm))
+                if knew and same_or_newer and (w & knew) and len(w & kw) / len(w) >= 0.75:
+                    dup = True
+                    break
+                if hm and khm and _hm_minutes(hm) <= _hm_minutes(khm) and w <= kw:
+                    dup = True
+                    break
+        if not dup:
+            kept.append((idx, ln, hm, is_arrow, w, new_words(ln) if is_arrow else set()))
+    kept.sort(key=lambda item: (0 if item[3] else 1, item[0]))
+    return [item[1] for item in kept[:DIGEST_LINES]]
 
 
 def from_turn(body: str, n: int) -> str:
@@ -732,32 +885,300 @@ def from_turn(body: str, n: int) -> str:
     return body[: starts[0]] + (body[starts[n]:] if n < len(starts) else "")
 
 
-def distill(e: dict, page: str, vault: Path, dry: bool, start: int = 0, prior: list[str] | None = None
-            ) -> tuple[str, int]:
-    """What was decided and what changed, from one session-day: each segment distilled, plus one pass over the whole
-    excerpt for changes of mind (a change often spans segments: decided early, changed later).
+def _clean_field(val) -> str:
+    return re.sub(r"\s+", " ", str(val or "")).strip()
 
-    `start` > 0 continues an earlier digest (`prior`, made from the first `start` turns): only the new turns are
-    segmented, the change pass sees them with CONTEXT_TURNS before and the earlier lines, and the lines are merged."""
-    whole = excerpt_of(page)
-    body = from_turn(whole, start)[:DISTILL_MAX]
-    fill = {"day": e["day"].isoformat(), "project": e["project"] or "?"}
-    prompts = [DISTILL_PROMPT.format(**fill, text=seg) for seg in segments(body)]
-    changes = from_turn(whole, start - CONTEXT_TURNS)[:DISTILL_MAX] if start else body
-    if prior:
-        changes = "这段会话前面已经记下：\n" + "\n".join(prior) + "\n\n" + changes
-    prompts.append(CHANGES_PROMPT.format(**fill, text=changes))
-    chars = sum(len(p) for p in prompts)
+
+def _norm_hm(val) -> str:
+    m = re.search(r"\b(\d{1,2}):(\d{2})\b", str(val or ""))
+    if not m:
+        return ""
+    hh, mm = int(m.group(1)), int(m.group(2))
+    return f"{hh:02d}:{mm:02d}" if hh < 24 and mm < 60 else ""
+
+
+def _format_decision(d) -> dict | None:
+    if isinstance(d, str):
+        ln = redact(d.strip())
+        if not ln:
+            return None
+        if not ln.startswith(("-", "*")):
+            ln = "- " + ln
+        return {"line": ln, "entity": "", "hm": _hm_of(ln), "is_change": "→" in ln}
+    if not isinstance(d, dict):
+        return None
+    entity = _clean_field(d.get("entity"))
+    val = _clean_field(d.get("val") or d.get("value") or d.get("new"))
+    old = _clean_field(d.get("old"))
+    hm = _norm_hm(d.get("turn") or d.get("ts"))
+    if not val and not old:
+        return None
+    if old and old != val:
+        old_clean = OLD_SIDE_RE.sub("", old).strip()
+        val_clean = NEW_SIDE_RE.sub("", val).strip()
+        prefix = entity if (entity and entity.lower() not in old_clean.lower() and entity.lower() not in val_clean.lower()) else ""
+        core = f"{prefix}原来 {old_clean} → 改成 {val_clean}" if prefix else f"原来 {old_clean} → 改成 {val_clean}"
+        is_change = True
+    else:
+        core = f"{entity}：{val}" if (entity and entity.lower() not in val.lower()) else val
+        is_change = "→" in core
+    ln = redact(f"- {core}" + (f"（{hm}）" if hm else ""))
+    return {"line": ln, "entity": entity, "hm": hm, "is_change": is_change}
+
+
+def _parse_distill_reply(text: str) -> tuple[bool, list[dict], list | None]:
+    """Parse structured JSON `{decisions, lessons}` or plain Markdown `- ...` / `* ...` bullet lines."""
+    raw = redact(text or "").strip()
+    if not raw:
+        return False, [], None
+    stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I | re.S).strip()
+    m = re.search(r"\{.*\}", stripped, re.S)
+    if m:
+        try:
+            data = json.loads(m.group(0))
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and ("decisions" in data or "lessons" in data):
+            decs = data.get("decisions") if isinstance(data.get("decisions"), list) else []
+            items = [it for d in decs if (it := _format_decision(d)) is not None]
+            lessons = data.get("lessons") if isinstance(data.get("lessons"), list) else None
+            return True, items, lessons
+    bullets = [ln.rstrip() for ln in raw.splitlines() if ln.strip().startswith(("-", "*"))]
+    items = [it for ln in bullets if (it := _format_decision(ln)) is not None]
+    return False, items, None
+
+
+def _claim_terms(text: str) -> set[str]:
+    import recall_index as ri
+
+    cleaned = HM_RE.sub(" ", text)
+    return {t for t in ri.question_terms(cleaned) if t not in ri.EN_FUNCTION}
+
+
+def _foreign_candidates(item: dict, project: str) -> list[str]:
+    proj = (project or "").strip().lower()
+    raw = [item.get("entity", "")] + FOREIGN_TOKEN_RE.findall(item.get("line", ""))
+    cands: list[str] = []
+    seen_lower: set[str] = set()
+    for tok in raw:
+        t = tok.strip()
+        tl = t.lower()
+        if len(t) < 2 or tl in seen_lower:
+            continue
+        if proj and (tl == proj or tl in proj or proj in tl):
+            continue
+        # Require either CamelCase/capitalized identifier or explicit JSON entity name
+        if tok == item.get("entity", "") and len(t) >= 2:
+            cands.append(t)
+            seen_lower.add(tl)
+        elif FOREIGN_TOKEN_RE.fullmatch(t):
+            cands.append(t)
+            seen_lower.add(tl)
+    return cands
+
+
+def _appears(token: str, text: str) -> bool:
+    if not token or not text:
+        return False
+    if token.isascii():
+        return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", text, re.I))
+    return token in text
+
+
+def _sentences_with(token: str, text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"[。！？\n]+", text or "") if s.strip() and _appears(token, s)]
+
+
+def _in_quotes_only(token: str, sent: str) -> bool:
+    if sent.lstrip().startswith(">"):
+        return True
+    cleaned = re.sub(r"(?:「[^」]*」|“[^”]*”|\"[^\"]*\"|`[^`]*`)", " ", sent)
+    return not _appears(token, cleaned)
+
+
+def _is_test_fixture_only(token: str, turn_meta: list[dict]) -> bool:
+    """True when `token` appears in the session's turns ONLY in read-only turns or inside quoted/test/verification clauses."""
+    seen_any = False
+    for m in turn_meta:
+        in_ask = _appears(token, m["ask"])
+        in_ans = _appears(token, m["ans"])
+        if not (in_ask or in_ans):
+            continue
+        seen_any = True
+        if m["prompt_confirm"] or m["readonly"]:
+            continue
+        for s in _sentences_with(token, m["ask"]):
+            if not (TEST_FIXTURE_ASK_RE.search(s) or _in_quotes_only(token, s)):
+                return False
+        # If the user's ask in this turn only cited `token` as a test/verification fixture, the reply's mention is part of that test check.
+        if in_ask:
+            continue
+        for s in _sentences_with(token, m["ans"]):
+            if not (TEST_FIXTURE_ANS_RE.search(s) or _in_quotes_only(token, s)):
+                return False
+    return seen_any
+
+
+def _filter_decisions(items: list[dict], turns: list[dict], project: str) -> list[dict]:
+    """Deterministic anti-hallucination gate: reject prompt-confirm / read-only change claims and cross-project test fixtures."""
+    if not items or not turns:
+        return items
+    turn_meta = []
+    for t in turns:
+        questions = t.get("questions")
+        ask = "\n".join(questions) if questions else (t.get("ask") or "")
+        ans = t.get("answer") or ""
+        turn_meta.append({
+            "hm": local_hm(t.get("ts", "")),
+            "ask": ask,
+            "ans": ans,
+            "prompt_confirm": bool(PROMPT_CONFIRM_RE.search(ans)),
+            "readonly": bool(READONLY_REPLY_RE.search(ans)),
+            "terms": _claim_terms(ask + " " + ans),
+        })
+    kept: list[dict] = []
+    for item in items:
+        line = item["line"]
+        if any(n in line for n in NONE_LINES):
+            continue
+        is_change = item["is_change"] or "→" in line or bool(COMPLETED_CHANGE_RE.search(line))
+        at_hm = [m for m in turn_meta if item["hm"] and m["hm"] == item["hm"]]
+        if at_hm:
+            if all(m["prompt_confirm"] for m in at_hm):
+                continue
+            if is_change and all(m["readonly"] for m in at_hm):
+                continue
+        cw = _claim_terms(line)
+        if cw:
+            matched = [m for m in turn_meta
+                       if len(cw & m["terms"]) >= min(2, len(cw)) and len(cw & m["terms"]) / len(cw) >= 0.4]
+            if matched:
+                if all(m["prompt_confirm"] for m in matched):
+                    continue
+                if is_change and all(m["readonly"] for m in matched):
+                    continue
+        if any(_is_test_fixture_only(tok, turn_meta) for tok in _foreign_candidates(item, project)):
+            continue
+        kept.append(item)
+    return kept
+
+
+def _update_running_state(running: list[tuple[str, str]], items: list[dict]) -> list[tuple[str, str]]:
+    import recall_index as ri
+
+    def words(s: str) -> set[str]:
+        return {t for t in ri.question_terms(HM_RE.sub(" ", s)) if t not in ri.EN_FUNCTION}
+
+    out = list(running)
+    for item in items:
+        ln, ent = item["line"], item["entity"].strip().lower()
+        w = words(ln)
+        filtered = []
+        for old_ent, old_ln in out:
+            same_ent = bool(ent and old_ent and ent == old_ent.lower())
+            ow = words(old_ln)
+            overlap = bool(w and ow and len(w & ow) / max(1, len(w | ow)) >= 0.5)
+            if (same_ent and (item["is_change"] or overlap)) or overlap:
+                continue
+            filtered.append((old_ent, old_ln))
+        filtered.append((item["entity"], ln))
+        out = filtered
+    return out
+
+
+def _format_running_state(running: list[tuple[str, str]], limit: int = RUNNING_STATE_CHARS) -> str:
+    if not running:
+        return ""
+    chosen: list[str] = []
+    total = 0
+    for _ent, ln in reversed(running):
+        s = ln.strip()[:200]
+        add = len(s) + (1 if chosen else 0)
+        if total + add > limit:
+            break
+        chosen.append(s)
+        total += add
+    chosen.reverse()
+    return "\n".join(chosen)
+
+
+def _distill_prompt(e: dict, seg_text: str, running: list[tuple[str, str]], exp_on: bool) -> str:
+    state = _format_running_state(running)
+    state_block = (f"\n这段会话前面已经记下（供对照是否改主意，只输出本段新增或改动的条目）：\n{state}\n"
+                   if state else "")
+    lessons_schema = ('[{"title": "12-30字无题材经验", "situation": "当时处境", "action": "实际做法", '
+                      '"result": "最终结果", "subject": ["题材词"], "lesson": "通用说法"}]'
+                      if exp_on else "[]")
+    lessons_rule = ("- lessons 最多 2 条：仅当本段遇到明确问题、实际采取了办法并看得到结果时提取可迁移经验卡"
+                    "（lesson 不含 subject 词，数字必须原文出现），否则 []。\n" if exp_on else "")
+    return DISTILL_JSON_PROMPT.format(
+        day=e["day"].isoformat(),
+        project=e.get("project") or "?",
+        state_block=state_block,
+        lessons_schema=lessons_schema,
+        lessons_rule=lessons_rule,
+        text=seg_text,
+    )
+
+
+def distill(e: dict, page: str, vault: Path, dry: bool, start: int = 0, prior: list[str] | None = None,
+            state: dict | None = None) -> tuple[str, int]:
+    """What was decided and what changed, from one session-day: single-pass stateful JSON distillation across all turns
+    from `start` to `len(turns)`, with segment-level checkpointing and anti-hallucination gating."""
+    import experience
+
+    exp_on = experience.enabled()
+    turns = e.get("turns") or []
+    segs = turn_segments(turns, start, PAGE_LANG) if turns else [(s, len(turns)) for s in segments(from_turn(excerpt_of(page), start))]
+    running: list[tuple[str, str]] = [("", ln) for ln in (prior or []) if not any(n in ln for n in NONE_LINES)]
     if dry:
+        chars = sum(len(_distill_prompt(e, seg_text, running if idx == 0 else [], exp_on)) for idx, (seg_text, _cov) in enumerate(segs))
         return "", chars
     import llm
 
-    lines: list[str] = []
-    for prompt in prompts:
-        text = llm.complete(prompt, vault)
-        lines += [ln.rstrip() for ln in redact(text).splitlines() if ln.strip().startswith(("-", "*"))]
-    merged = merge_digest(list(prior or []) + lines)
-    return "\n".join(merged) if merged else "- （这段会话没有定下来的事）", chars
+    all_items: list[dict] = []
+    all_lessons: list[dict] = []
+    saw_lessons_json = False
+    chars = 0
+    for seg_text, covered in segs:
+        prompt = _distill_prompt(e, seg_text, running, exp_on)
+        chars += len(prompt)
+        reply = llm.complete(prompt, vault)
+        is_json, items, lessons = _parse_distill_reply(reply)
+        items = _filter_decisions(items, turns, e.get("project") or "")
+        all_items.extend(items)
+        running = _update_running_state(running, items)
+        if is_json and lessons is not None:
+            saw_lessons_json = True
+            all_lessons.extend(x for x in lessons if isinstance(x, dict))
+        if state is not None:
+            merged_so_far = merge_digest(list(prior or []) + [it["line"] for it in all_items])
+            state["partial_digest"] = "\n".join(merged_so_far) if merged_so_far else "- （这段会话没有定下来的事）"
+            state["covers"] = covered
+            state["chars"] = chars
+            state["lessons"] = all_lessons[:2] if saw_lessons_json else None
+    merged = merge_digest(list(prior or []) + [it["line"] for it in all_items])
+    digest = "\n".join(merged) if merged else "- （这段会话没有定下来的事）"
+    if state is not None:
+        state["partial_digest"] = digest
+        state["covers"] = len(turns)
+        state["chars"] = chars
+        state["lessons"] = all_lessons[:2] if saw_lessons_json else None
+    return digest, chars
+
+
+def _save_lessons(e: dict, lessons: list[dict], excerpt: str, vault: Path, source: str) -> list[Path]:
+    import experience
+
+    written: list[Path] = []
+    day = e["day"].isoformat() if hasattr(e["day"], "isoformat") else str(date.today())
+    for item in lessons[:2]:
+        ok = isinstance(item, dict) and not experience.names_subject(item) and not experience.unsupported_figures(item, excerpt)
+        card = experience.valid(item, excerpt) if ok else None
+        path = experience.write_card(vault, card, source, day) if card else None
+        if path:
+            written.append(path)
+    return written
 
 
 _LOCK = None
@@ -963,14 +1384,24 @@ def main() -> int:
         if not digest and distill_on and id(e) in to_distill:
             prior, done = prior_digest(before, e)
             incremental += bool(done)
+            state: dict = {}
+            lessons = None
             try:
-                digest, n = distill(e, page, vault, args.dry_run, start=done, prior=prior)
+                digest, n = distill(e, page, vault, args.dry_run, start=done, prior=prior, state=state)
                 sent += n
                 calls += 1
                 fresh = bool(digest)
+                lessons = state.get("lessons")
             except Exception as exc:  # noqa: BLE001  模型失败不影响本地摘录
                 import llm
 
+                if state.get("covers", 0) > done:
+                    digest = state["partial_digest"]
+                    covers = state["covers"]
+                    sent += state.get("chars", 0)
+                    calls += 1
+                    fresh = bool(digest)
+                    lessons = state.get("lessons")
                 if manual_distill and isinstance(exc, llm.NoModel):
                     # 手动要提炼、却没有任何模型通道：说一次没做，后面的会话不再试，摘录照写，不算失败
                     distill_on = False
@@ -983,11 +1414,16 @@ def main() -> int:
                     failed += 1
                     print(f"distill {target.name}: {str(exc)[:200]}", file=sys.stderr)
             if (fresh or args.dry_run) and experience.enabled():
-                # 经验卡（实验，LMEMORY_EXPERIENCE=1）：同一段摘录再问一次「遇到什么、怎么做、结果如何」；没有模型就安静跳过
+                # 经验卡（实验，LMEMORY_EXPERIENCE=1）：优先复用单次 JSON 提炼返回的 lessons；仅纯文本兼容回退才调 extract
                 link = f"[[{zones.canon(vault, str(target.relative_to(vault)).replace(os.sep, '/')).removesuffix('.md')}]]"
                 try:
-                    excerpt = from_turn(excerpt_of(page), done)[:DISTILL_MAX]
-                    cards, n = experience.extract(e, excerpt, vault, link, args.dry_run)
+                    excerpt = "\n".join(_turn_text(t, PAGE_LANG == "en") for t in e["turns"][done:covers])
+                    if args.dry_run:
+                        cards, n = [], 0
+                    elif lessons is not None:
+                        cards, n = _save_lessons(e, lessons, excerpt, vault, link), 0
+                    else:
+                        cards, n = experience.extract(e, excerpt, vault, link, args.dry_run)
                     sent += n
                     for card in cards:
                         touched.append(card)
@@ -998,7 +1434,7 @@ def main() -> int:
                     exp_failed += 1
                     print(f"experience {target.name}: {str(exc)[:200]}", file=sys.stderr)
         mine = []
-        if fresh and not args.dry_run:
+        if fresh and not args.dry_run and covers == len(e["turns"]):
             day, sid = e["day"].isoformat(), e["id"]
             mine = cands.pop((day, sid), [])
             prefix = sid[:8]

@@ -89,3 +89,34 @@ def test_nightly_report_says_what_is_off_without_a_lane(lane, monkeypatch):
     monkeypatch.setenv("LMEMORY_HOST_CLI", "0")
     text = "\n".join(nightly.channel_lines(vault))
     assert "off" in text and "这些功能没开" in text and "会话提炼" in text
+
+
+def test_failures_do_not_spend_daily_cap_and_trip_circuit_breaker(lane, monkeypatch):
+    llm, vault, tmp = lane
+    monkeypatch.setenv("LMEMORY_HOST_CLI_MAX", "1")
+    cli = tmp / "bin/claude"
+    cli.write_text("#!/bin/sh\ncase \"$1\" in auth) exit 0 ;; esac\necho \"cli failed\" >&2\nexit 1\n")
+    cli.chmod(0o755)
+
+    with pytest.raises(RuntimeError):
+        llm.complete("first fail", vault)
+    assert llm.host_calls_today() == 0
+    assert llm.circuit_open_until(str(cli)) == 0.0
+
+    with pytest.raises(RuntimeError):
+        llm.complete("second fail", vault)
+    assert llm.host_calls_today() == 0
+    assert llm.circuit_open_until(str(cli)) > 0
+
+    with pytest.raises(llm.HostCircuitOpen) as exc:
+        llm.complete("while open", vault)
+    assert isinstance(exc.value, llm.NoModel) and exc.value.state == "deferred"
+    rows = [json.loads(line) for line in (tmp / "state/host-calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2 and all(r["ok"] is False for r in rows)
+
+    # Clear circuit to prove `"ok": false` rows left the 1-call daily cap available
+    (tmp / "state/cli-circuit.json").unlink()
+    cli.write_text("#!/bin/sh\necho \"ok now\"\n")
+    cli.chmod(0o755)
+    assert llm.complete("succeeds now", vault).strip() == "ok now"
+    assert llm.host_calls_today() == 1

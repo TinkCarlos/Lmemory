@@ -92,11 +92,12 @@ def decide(now: datetime, slots: list[tuple[int, int]], st: dict) -> tuple[datet
 
 
 def router_dir(arg: str) -> Path:
-    if arg:
-        return Path(arg).expanduser()
-    env = os.environ.get("LMEMORY_ROUTER")
-    if env:
-        return Path(env).expanduser()
+    raw = arg or os.environ.get("LMEMORY_ROUTER") or ""
+    if raw:
+        p = Path(raw).expanduser()
+        if p.is_file() or p.suffix.lower() in {".sh", ".py", ".ps1", ".cmd", ".bat"}:
+            return p.parent
+        return p
     return Path.home() / ".agents/skills/lmemory/scripts"
 
 

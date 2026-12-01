@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -338,10 +339,17 @@ def text_argv(cli: str, prompt_file: str) -> tuple[list[str], bool]:
         or CLI_FLAGSHIP.get(kind, "")
     prompt = Path(prompt_file).read_text(encoding="utf-8")
     if kind == "codex":
-        return [cli, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"], True
+        argv = [cli, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-c", "mcp_servers={}"]
+        if model:
+            argv += ["-m", model]
+        return argv + ["-"], True
     if kind == "claude":
         argv = [cli, "--print", "--tools", "", "--output-format", "text", "--no-session-persistence"]
-        return argv + (["--model", model] if model else []) + [prompt], False
+        if model:
+            argv += ["--model", model]
+        if len(prompt) > 8000:
+            return argv, True
+        return argv + [prompt], False
     if kind == "grok":
         argv = [cli] + (["--model", model] if model else [])
         return argv + ["--prompt-file", prompt_file, "--max-turns", "1", "--cwd", str(Path(prompt_file).parent)], False
@@ -385,6 +393,17 @@ class HostCapReached(NoModel):
     state = "deferred"
 
 
+class HostCircuitOpen(NoModel):
+    """The CLI tripped its circuit breaker after consecutive failures."""
+
+    state = "deferred"
+
+
+CIRCUIT_WINDOW = 15 * 60
+CIRCUIT_COOLDOWN = 15 * 60
+CIRCUIT_THRESHOLD = 2
+
+
 def host_cli_on() -> bool:
     """`LMEMORY_HOST_CLI=0` (environment or keys file) stops every call through an agent's CLI."""
     val = os.environ.get(HOST_CLI_FLAG, "").strip()
@@ -410,22 +429,94 @@ def host_cli_max() -> int:
         return HOST_CLI_MAX_DEFAULT
 
 
+def _state_dir() -> Path:
+    return Path(os.environ.get("LMEMORY_STATE_DIR") or Path.home() / ".local/state/lmemory")
+
+
 def _host_calls_file() -> Path:
-    return Path(os.environ.get("LMEMORY_STATE_DIR") or Path.home() / ".local/state/lmemory") / "host-calls.jsonl"
+    return _state_dir() / "host-calls.jsonl"
+
+
+def _circuit_file() -> Path:
+    return _state_dir() / "cli-circuit.json"
+
+
+def _circuit_load() -> dict:
+    try:
+        data = json.loads(_circuit_file().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _circuit_save(data: dict) -> None:
+    path = _circuit_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def circuit_open_until(cli: str, now: float | None = None) -> float:
+    """Epoch timestamp until which `cli` is tripped, or 0.0 when closed."""
+    ts = time.time() if now is None else now
+    kind = writer_probe_argv(cli)[0]
+    entry = _circuit_load().get(kind)
+    if not isinstance(entry, dict):
+        return 0.0
+    try:
+        until = float(entry.get("open_until") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return until if until > ts else 0.0
+
+
+def _circuit_record_success(cli: str) -> None:
+    kind = writer_probe_argv(cli)[0]
+    data = _circuit_load()
+    if kind in data:
+        data.pop(kind, None)
+        _circuit_save(data)
+
+
+def _circuit_record_failure(cli: str, err: str = "", now: float | None = None) -> float:
+    ts = time.time() if now is None else now
+    kind = writer_probe_argv(cli)[0]
+    data = _circuit_load()
+    entry = data.get(kind) if isinstance(data.get(kind), dict) else {}
+    failures: list[float] = []
+    for raw in entry.get("failures") or []:
+        try:
+            ft = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= ts - ft <= CIRCUIT_WINDOW:
+            failures.append(ft)
+    failures.append(ts)
+    open_until = ts + CIRCUIT_COOLDOWN if len(failures) >= CIRCUIT_THRESHOLD else 0.0
+    data[kind] = {"failures": failures, "open_until": open_until, "last_error": err[:160]}
+    _circuit_save(data)
+    return open_until
 
 
 def _host_call_count(day: str) -> int:
     log = _host_calls_file()
+    completed = 0
     try:
         with log.open(encoding="utf-8", errors="replace") as rows:
-            completed = sum(line.startswith('{"at": "' + day) for line in rows)
+            for raw in rows:
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and str(row.get("at") or "").startswith(day) and row.get("ok") is True:
+                    completed += 1
     except FileNotFoundError:
-        completed = 0
-    try:
-        recorded_day, reserved = log.with_name("host-cli-budget").read_text(encoding="utf-8").split()
-    except FileNotFoundError:
-        return completed
-    return max(completed, int(reserved)) if recorded_day == day else completed
+        return 0
+    return completed
 
 
 def host_calls_today() -> int:
@@ -466,33 +557,48 @@ def _host_record(vault: Path | None, cli: str, started: datetime, chars_in: int,
         pass
 
 
-def _CliLock():
+def cli_lock():
     return file_lock(_host_calls_file().with_name("cli.lock"))
+
+
+_CliLock = cli_lock
 
 
 def run_host_cli(vault: Path | None, cli: str, argv: list[str], chars_in: int, **kwargs) -> subprocess.CompletedProcess:
     if not host_cli_on():
         raise NoModel(f"agent CLI is disabled by {HOST_CLI_FLAG}=0")
-    with _CliLock():
-        started = datetime.now()
-        day = started.date().isoformat()
-        used = _host_call_count(day)
+    with cli_lock():
+        open_until = circuit_open_until(cli)
+        if open_until > 0:
+            kind = writer_probe_argv(cli)[0]
+            rem = max(1, int(open_until - time.time()))
+            raise HostCircuitOpen(f"{kind} CLI circuit open after repeated failures ({rem}s remaining)")
         limit = host_cli_max()
-        if used >= limit:
+        if host_calls_today() >= limit:
             raise HostCapReached(f"today's {limit} calls through the agent's CLI are used up (LMEMORY_HOST_CLI_MAX)")
-        # Reserve before launch so a crash, timeout, or lost result cannot return a slot.
-        budget = _host_calls_file().with_name("host-cli-budget")
-        pending = budget.with_suffix(".tmp")
-        pending.write_text(f"{day} {used + 1}\n", encoding="utf-8")
-        pending.replace(budget)
+        started = datetime.now()
         proc = None
+        err_msg = ""
+        interrupted = False
         try:
             proc = subprocess.run(argv, timeout=TIMEOUT, env=cli_env(), **kwargs)
+            if proc.returncode != 0:
+                err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}")[-160:]
             return proc
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
+        except Exception as exc:
+            err_msg = str(exc)[-160:]
+            raise
         finally:
             ok = proc is not None and proc.returncode == 0
             chars_out = len(proc.stdout or "") if ok else 0
             _host_record(vault, cli, started, chars_in, chars_out, ok)
+            if ok:
+                _circuit_record_success(cli)
+            elif not interrupted:
+                _circuit_record_failure(cli, err_msg)
 
 
 def channel_report(vault: Path | None = None) -> dict:
@@ -522,7 +628,15 @@ def _parse(text: str) -> dict[str, str]:
 
 
 def keys_file() -> Path:
-    return Path(os.environ.get("LMEMORY_KEYS_ENV") or Path.home() / ".dsh-lmemory-keys.env")
+    env = os.environ.get("LMEMORY_KEYS_ENV", "").strip()
+    if env:
+        return Path(env).expanduser()
+    home = Path.home()
+    primary = home / ".lmemory-keys.env"
+    for cand in (primary, home / ".dsh-lmemory-keys.env", home / ".dsh-krouter-keys.env"):
+        if cand.is_file():
+            return cand
+    return primary
 
 
 PROVIDER_WORDS = (  # 标签里的厂商名 → 变量名（先长后短，`openrouter` 在 `openai` 前）
@@ -783,6 +897,18 @@ def plan(vault: Path | None = None) -> list[tuple[str, str]]:
         cli = logged_in_cli()
         if cli:
             steps.append(("cli", cli))
+            if circuit_open_until(cli) > 0 and not os.environ.get("LMEMORY_WRITER", "").strip():
+                primary_kind = writer_probe_argv(cli)[0]
+                for cand in detect_candidates():
+                    cstr = str(cand)
+                    if cstr == cli or writer_probe_argv(cstr)[0] == primary_kind or circuit_open_until(cstr) > 0:
+                        continue
+                    res = probe_writer(cstr)
+                    if res == "path-agent":
+                        continue
+                    if writer_ok(gate(res)):
+                        steps.append(("cli", cstr))
+                        break
     return steps
 
 
@@ -858,7 +984,7 @@ def complete(prompt: str, vault: Path | None = None) -> str:
                     raise RuntimeError((proc.stderr or proc.stdout)[-200:])
                 _record("cli", detail, prompt, proc.stdout)
                 return proc.stdout
-        except HostCapReached as exc:
+        except (HostCapReached, HostCircuitOpen) as exc:
             capped = exc
         except (urllib.error.URLError, OSError, KeyError, IndexError, ValueError, RuntimeError,
                 subprocess.TimeoutExpired) as exc:

@@ -13,7 +13,7 @@ recall_confidence: medium
 recall_margin: 9.9
 recall_strong_terms: 3
 recall:
-- 周报/开头怎么写.md tier=other status=active score=4.416
+- 周报/开头怎么写.md tier=other status=active score=5.782
   how: 周报不要用提问开头，先写这一周发生的一件事。
   L8 (passage L6-L8): 周报不要用提问开头，先写这一周发生的一件事。
 - 周报/发布时间.md tier=other status=active score=0.0

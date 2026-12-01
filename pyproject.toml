@@ -23,7 +23,10 @@ lmemory = "lmemory.cli:main"
 
 [project.optional-dependencies]
 llamaindex = ["llama-index-core>=0.12"]
-langgraph = ["langgraph>=1.0,<2"]   # lmemory.integrations.langgraph：LangGraph 的长期记忆存储（需要 Python 3.10+）
+langgraph = ["langgraph>=1.0,<2; python_version >= '3.10'"]   # lmemory.integrations.langgraph：LangGraph 的长期记忆存储（需要 Python 3.10+）
+
+[tool.pyright]
+extraPaths = ["sdk", "skill/lmemory/scripts", "extras/host-daily-evolution"]
 
 [tool.setuptools]
 packages = ["lmemory", "lmemory.integrations", "lmemory_router", "lmemory_template", "lmemory_template_zh"]

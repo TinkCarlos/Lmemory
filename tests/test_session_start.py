@@ -15,7 +15,7 @@ REPO = Path(__file__).resolve().parents[1]
 def hook(monkeypatch):
     import lmemory_capture
 
-    for k in ("LMEMORY_RECALL_INDEX", "LMEMORY_EXPERIENCE", "LMEMORY_SKILLS", "LMEMORY_INJECT"):
+    for k in ("LMEMORY_RECALL_INDEX", "LMEMORY_EXPERIENCE", "LMEMORY_SKILLS", "LMEMORY_INJECT", "LMEMORY_FULL_START"):
         monkeypatch.delenv(k, raising=False)
     return lmemory_capture
 
@@ -62,6 +62,7 @@ def _decisions(monkeypatch, hook, text: str) -> None:
 
 
 def test_order_and_each_tool_said_once(hook, tmp_path, monkeypatch):
+    monkeypatch.setenv("LMEMORY_FULL_START", "1")
     vault = _vault(tmp_path)
     _decisions(monkeypatch, hook, "Lmemory：这个仓库（demo）最近 30 天在你的库里记下的决定：\n- 数据库用 SQLite 〔05 时间日志/x.md〕")
     text = hook.start_text({}, vault)
@@ -79,6 +80,7 @@ def test_order_and_each_tool_said_once(hook, tmp_path, monkeypatch):
 
 
 def test_without_the_index_the_tools_line_names_lmemory_ask(hook, tmp_path, monkeypatch):
+    monkeypatch.setenv("LMEMORY_FULL_START", "1")
     monkeypatch.setenv("LMEMORY_RECALL_INDEX", "0")
     vault = _vault(tmp_path)
     text = hook.start_text({}, vault)
@@ -88,6 +90,7 @@ def test_without_the_index_the_tools_line_names_lmemory_ask(hook, tmp_path, monk
 
 
 def test_budgets_hold_and_the_index_gives_way_first(hook, tmp_path, monkeypatch):
+    monkeypatch.setenv("LMEMORY_FULL_START", "1")
     vault = _vault(tmp_path, cards=54, skills=20, en_cards=True)
     full = hook.start_text({}, vault)
     index_alone = hook.index_text(vault, hook.START_MAX)
@@ -113,6 +116,7 @@ def test_each_part_stays_under_its_own_cap(hook, tmp_path, monkeypatch):
 
 
 def test_no_room_for_the_index_drops_it_and_says_lmemory_ask_in_the_tools_line(hook, tmp_path, monkeypatch):
+    monkeypatch.setenv("LMEMORY_FULL_START", "1")
     vault = _vault(tmp_path)
     head = len(hook.experience_text(vault)) + len(hook.skills_text(vault)) + 2 * len(hook.SEP)
     tools = max(len(hook.TOOLS["zh"]), len(hook.TOOLS_WRITE["zh"])) + len(hook.NONE_LINE["zh"]) + 1 + len(hook.SEP)
@@ -165,3 +169,56 @@ def test_the_template_table_fingerprint_matches_the_template(tmp_path):
         assert compile_subconscious.table_state(old_zh) == "sample"
     finally:
         compile_subconscious.sample_path = orig
+
+
+def test_compact_start_is_default_and_dedupes_and_prefers_memory_facts(hook, tmp_path, monkeypatch):
+    import json
+    from datetime import date
+    import recall_index as ri
+
+    vault = _vault(tmp_path, cards=30, skills=5)
+    repo = tmp_path / "work/KRouter"
+    repo.mkdir(parents=True)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "import.json").write_text(json.dumps({"consent": True}), encoding="utf-8")
+    monkeypatch.setenv("LMEMORY_STATE_DIR", str(state))
+    monkeypatch.setenv("LMEMORY_CACHE_DIR", str(tmp_path / "cache"))
+    day = date.today().isoformat()
+    folder = vault / "05 时间日志/会话摘录"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{day}｜长会话提取规则（01a22763）.md").write_text(
+        f"---\ntype: session-excerpt\nsource: lmemory-import\nstatus: imported\ndate: {day}\nproject: KRouter\nproject_root: {repo}\n---\n\n"
+        "# 长会话提取\n\n## 定了什么、改了什么（模型提炼）\n\n"
+        "- 原来 Lmemory 提炼超长会话时会漏掉末轮 → 改成提炼到最后一轮（22:28）\n"
+        "- Lmemory 提炼长会话时必须覆盖到最后一轮（22:28）\n"
+        "- 原来 Lmemory 提炼未固定模型（用 gpt-5.4） → 改成统一使用 `gpt-6.2-sol / medium`（22:28）\n"
+        "- Lmemory 的提炼模型固定为 `gpt-6.2-sol / medium`（22:28）\n",
+        encoding="utf-8",
+    )
+
+    # 1. Fallback to deduplicated project_lines (before index exists): 0 duplicate pairs, 0 card/skill/index dump
+    compact = hook.start_text({"cwd": str(repo)}, vault)
+    assert 0 < len(compact) <= 400
+    assert "Lmemory 经验摘要" not in compact and "Lmemory 下意识索引" not in compact and "〔C" not in compact
+    assert "必须覆盖到最后一轮" not in compact and "的提炼模型固定为" not in compact
+    assert "提炼到最后一轮" in compact and "gpt-6.2-sol" in compact and "lmemory_ask" in compact
+
+    # 2. Once recall_index builds memory_facts, compact SessionStart prefers active memory_facts with subject preserved
+    ri.recall(vault, "warm")
+    compact_facts = hook.start_text({"cwd": str(repo)}, vault)
+    assert 0 < len(compact_facts) <= 400
+    assert "Lmemory 经验摘要" not in compact_facts and "Lmemory 下意识索引" not in compact_facts
+    body_facts = "\n".join(compact_facts.splitlines()[1:])
+    assert "lmemory" in body_facts.lower() and "提炼到最后一轮" in body_facts and "提炼未" not in body_facts and "lmemory_ask" in compact_facts
+
+    # 3. A newer correction page written after the cache must trigger fallback to fresh disk decisions
+    import time
+    time.sleep(0.02)
+    (folder / f"{day}｜纠正｜模型改为 gpt-6.3.md").write_text(
+        f"---\ntype: correction\nsource: lmemory-correct\ndate: {day}\nproject_root: {repo}\n---\n\n"
+        "- 原来 Lmemory 的提炼模型固定为 gpt-6.2-sol / medium → 改成统一使用 gpt-6.3（23:10）\n",
+        encoding="utf-8",
+    )
+    refreshed = hook.start_text({"cwd": str(repo)}, vault)
+    assert "gpt-6.3" in refreshed and "改成统一使用 `gpt-6.2-sol / medium`" not in refreshed

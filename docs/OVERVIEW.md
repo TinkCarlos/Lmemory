@@ -16,7 +16,7 @@ recall_confidence: medium
 recall_margin: 9.9
 recall_strong_terms: 5
 recall:
-- Newsletter/Opening lines.md tier=other status=active score=3.148
+- Newsletter/Opening lines.md tier=other status=active score=4.04
   how: Do not open an issue with a question to the reader. Open with the one thing tha…
   L8 (passage L6-L8): Do not open an issue with a question to the reader. Open with the one thing that happened this week.
 - Newsletter/Formatting.md tier=other status=active score=0.0

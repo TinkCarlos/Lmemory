@@ -640,3 +640,122 @@ def test_a_question_that_matches_one_word_is_answered_as_low_and_says_so(tmp_pat
     assert full["confidence"] in ("high", "medium") and not full["partial"]
     assert full["hits"][0]["rel"].endswith("封面标题规则.md")
     assert "recall_note" in r.PARTIAL_NOTE
+
+
+def test_memory_facts_causal_superseding_and_same_timestamp_dedup(tmp_path, monkeypatch):
+    """`原来 A → 改成 B` marks prior active fact A superseded, and same-timestamp duplicate bullets deduplicate."""
+    monkeypatch.setenv("LMEMORY_CACHE_DIR", str(tmp_path / "cache"))
+    v = tmp_path / "vault"
+    write(
+        v,
+        "05 时间日志/会话摘录/2026-11-20｜决定.md",
+        "---\ntype: session-excerpt\ndate: 2026-11-20\nstatus: distilled\n---\n\n"
+        "## 定了什么、改了什么\n\n"
+        "- Lmemory 的提炼模型先用 gpt-5.4 （19:16）\n"
+        "- 提炼模型统一用 gpt-5.4 （19:16）\n",
+    )
+    write(
+        v,
+        "05 时间日志/会话摘录/2026-11-29｜改主意.md",
+        "---\ntype: session-excerpt\ndate: 2026-11-29\nstatus: distilled\n---\n\n"
+        "## 定了什么、改了什么\n\n"
+        "- 原来 Lmemory 的提炼模型用 gpt-5.4 → 改成统一使用 gpt-6.2-sol （22:28）\n",
+    )
+    con = r.connect(r.cache_path(v))
+    try:
+        r.refresh(v, con)
+        old_rows = con.execute(
+            "SELECT fact_id, status, value FROM memory_facts WHERE rel = '05 时间日志/会话摘录/2026-11-20｜决定.md'"
+        ).fetchall()
+        new_rows = con.execute(
+            "SELECT fact_id, status, supersedes_id, old_value, value FROM memory_facts "
+            "WHERE rel = '05 时间日志/会话摘录/2026-11-29｜改主意.md'"
+        ).fetchall()
+        assert len(old_rows) == 1  # same-timestamp duplicate bullets collapsed into one row
+        assert old_rows[0][1] == "superseded"
+        assert len(new_rows) == 1
+        assert new_rows[0][1] == "active" and new_rows[0][2] == old_rows[0][0]
+
+        # Same-day correction with empty hm ("") must still supersede an earlier timestamped ("10:00") fact (cross-page and same-page).
+        write(
+            v,
+            "05 时间日志/会话摘录/2026-11-28｜同日早先决定.md",
+            "---\ntype: session-excerpt\ndate: 2026-11-28\nstatus: distilled\n---\n\n"
+            "## 定了什么、改了什么\n\n- 数据库用 MySQL（10:00）\n",
+        )
+        write(
+            v,
+            "05 时间日志/会话摘录/2026-11-28｜同日纠错无时间.md",
+            "---\ntype: correction\ndate: 2026-11-28\nstatus: active\n---\n\n"
+            "- 原来 数据库用 MySQL → 改成 数据库用 Postgres\n",
+        )
+        write(
+            v,
+            "05 时间日志/会话摘录/2026-11-27｜同页无时间纠错.md",
+            "---\ntype: session-excerpt\ndate: 2026-11-27\nstatus: distilled\n---\n\n"
+            "## 定了什么、改了什么\n\n"
+            "- 缓存用 Memcached（10:00）\n"
+            "- 原来 缓存用 Memcached → 改成 缓存用 Redis\n",
+        )
+        write(
+            v,
+            "01 项目/生产数据库.md",
+            "---\ntype: project\ndate: 2026-11-26\nstatus: active\n---\n\n- 数据库: 生产环境 Postgres 16\n",
+        )
+        write(
+            v,
+            "05 时间日志/会话摘录/2026-11-27｜本地改库.md",
+            "---\ntype: correction\ndate: 2026-11-27\nstatus: active\n---\n\n"
+            "- 数据库: 原来 本地 Postgres 16 → 改成 SQLite（11:00）\n",
+        )
+        r.refresh(v, con)
+        same_day_rows = con.execute(
+            "SELECT value, status FROM memory_facts WHERE day = '2026-11-28'"
+        ).fetchall()
+        assert any("Postgres" in val and st == "active" for val, st in same_day_rows)
+        assert not any("MySQL" in val and st == "active" for val, st in same_day_rows)
+        same_page_rows = con.execute(
+            "SELECT value, status FROM memory_facts WHERE rel = '05 时间日志/会话摘录/2026-11-27｜同页无时间纠错.md'"
+        ).fetchall()
+        assert any("Redis" in val and st == "active" for val, st in same_page_rows)
+        assert not any("Memcached" in val and st == "active" for val, st in same_page_rows)
+        prod_rows = con.execute(
+            "SELECT value, status FROM memory_facts WHERE rel = '01 项目/生产数据库.md'"
+        ).fetchall()
+        assert prod_rows and prod_rows[0][1] == "active"
+        assert not r._scope_clash("production API 8080", "prod API 8080")
+        assert not r._scope_clash("local product API 8080", "local API 8080")
+        assert not r._scope_clash("local test database Postgres", "本地测试数据库用 Postgres")
+        assert not r._scope_clash("Unit test runner uses nose", "单元测试用 nose")
+        assert r._scope_clash("生产环境 Postgres 16", "本地 Postgres 16")
+        assert r._extract_entity("", "pnpm", "use npm", "", "") != "use"
+        assert r._extract_entity("", "9090", "the port 8080", "", "") != "the"
+
+        # Same-day untimestamped old fact superseded by timestamped correction (cross-page & same-page).
+        write(
+            v,
+            "01 项目/配置25.md",
+            "---\ntype: project\ndate: 2026-11-25\nstatus: active\n---\n\n- 缓存用 Memcached\n",
+        )
+        write(
+            v,
+            "05 时间日志/会话摘录/2026-11-25｜纠正缓存.md",
+            "---\ntype: correction\ndate: 2026-11-25\nstatus: active\n---\n\n"
+            "- 原来 缓存用 Memcached → 改成 缓存用 Redis（14:30）\n",
+        )
+        write(
+            v,
+            "05 时间日志/会话摘录/2026-11-24｜同页旧行无时间.md",
+            "---\ntype: session-excerpt\ndate: 2026-11-24\nstatus: distilled\n---\n\n"
+            "## 定了什么、改了什么\n\n"
+            "- 队列用 RabbitMQ\n"
+            "- 原来 队列用 RabbitMQ → 改成 队列用 Kafka（14:30）\n",
+        )
+        r.refresh(v, con)
+        r25 = con.execute("SELECT value, status FROM memory_facts WHERE rel = '01 项目/配置25.md'").fetchall()
+        assert r25 and r25[0][1] == "superseded"
+        r24 = con.execute("SELECT value, status FROM memory_facts WHERE rel = '05 时间日志/会话摘录/2026-11-24｜同页旧行无时间.md'").fetchall()
+        assert any("Kafka" in val and st == "active" for val, st in r24)
+        assert not any("RabbitMQ" in val and st == "active" for val, st in r24)
+    finally:
+        con.close()

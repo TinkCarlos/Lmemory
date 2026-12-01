@@ -237,7 +237,7 @@ def collect_snapshot(vault: Path, day: date) -> str:
     logs = zones.path(vault, "05 时间日志")
     names: list[str] = []
     if logs.is_dir():
-        for p in sorted(logs.rglob("*.md")):
+        for p in sorted(logs.rglob("*.md"), reverse=True):
             try:
                 rel = p.relative_to(vault).as_posix()
             except ValueError:

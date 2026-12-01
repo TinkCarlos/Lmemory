@@ -152,3 +152,23 @@ def test_distilled_change_of_mind_supersedes_the_page_it_replaced(tmp_path):
     assert any("aaaa0001" in h and "status=superseded" in h and "tier=dead" in h for h in hits)  # 回执里写明已被取代
     assert any("bbbb0002" in h for h in hits)
     # 新旧两页都还在时谁排第一，是 recall_index 的事（另一个会话在做「新页在前」的兜底），这里不断言顺序
+
+
+def test_apply_now_blocks_dotdot_traversal_and_tracks_project_root(tmp_path):
+    vault = _vault(tmp_path)
+    auto_page = vault / "90 系统文件/自动化/日更健康.md"
+    auto_page.parent.mkdir(parents=True, exist_ok=True)
+    auto_page.write_text("# 日更健康\n\n- 每日巡检正常。\n", encoding="utf-8")
+    err = corrections.apply_now(vault, "改巡检", "每日巡检正常", "01 项目/../90 系统文件/自动化/日更健康.md", "t")
+    assert "error" in err
+
+    old_page = vault / OLD_PAGE
+    old_page.write_text(old_page.read_text(encoding="utf-8").replace("status: active\n", "status: active\nproject_root: /work/shop\n", 1),
+                        encoding="utf-8")
+    inherited = corrections.apply_now(vault, "本地开发数据库改用 SQLite", "本地开发数据库用 Postgres 16", OLD_PAGE, "t")
+    assert "error" not in inherited
+    assert "project_root: /work/shop" in (vault / inherited["written"]).read_text(encoding="utf-8")
+
+    explicit = corrections.apply_now(vault, "只跑定向测试", "", "", "t", project_root="/work/custom")
+    assert "error" not in explicit
+    assert "project_root: /work/custom" in (vault / explicit["written"]).read_text(encoding="utf-8")

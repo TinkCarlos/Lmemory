@@ -220,7 +220,10 @@ def test_mcp_lists_skills_and_returns_the_full_text(vault, monkeypatch, tmp_path
                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "lmemory_skill", "arguments": {"id": "S0000"}}})
     assert "lmemory_skill" in out[0]["result"]["instructions"]
     tool = next(t for t in out[1]["result"]["tools"] if t["name"] == "lmemory_skill")
-    assert f"{d['id']} = 慢活的结果存起来复用 (draft): 当同一件耗时的事每次都要从头做一遍时" in tool["description"]
+    assert d["id"] not in tool["description"]  # 默认精简 Schema 不把技能清单内联进 description
+    full = _mcp({**env, "LMEMORY_FULL_SCHEMA": "1"}, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    full_tool = next(t for t in full[0]["result"]["tools"] if t["name"] == "lmemory_skill")
+    assert f"{d['id']} = 慢活的结果存起来复用 (draft): 当同一件耗时的事每次都要从头做一遍时" in full_tool["description"]
     assert out[2]["result"]["isError"] is False and "## 做法" in out[2]["result"]["content"][0]["text"]
     assert out[3]["result"]["isError"] is True and d["id"] in out[3]["result"]["content"][0]["text"]
     assert experience.usage(vault)[d["id"]].get("offered", 0) == 0  # 取全文记为 fetched，不算提出或采纳
@@ -231,7 +234,8 @@ def test_mcp_lists_skills_and_returns_the_full_text(vault, monkeypatch, tmp_path
 
 def test_session_start_lists_skills_after_the_experience_digest(vault, monkeypatch, tmp_path):
     d = _draft(vault, monkeypatch)
-    e = {**os.environ, "OBSIDIAN_VAULT": str(vault), "LMEMORY_STATE_DIR": str(tmp_path / "no-consent")}
+    e = {**os.environ, "OBSIDIAN_VAULT": str(vault), "LMEMORY_STATE_DIR": str(tmp_path / "no-consent"),
+         "LMEMORY_FULL_START": "1"}
     res = subprocess.run([sys.executable, str(SCRIPTS / "lmemory_capture.py"), "start", "--agent", "claude"],
                          input=json.dumps({"cwd": str(tmp_path), "session_id": "s1"}), env=e, capture_output=True,
                          text=True, timeout=60)

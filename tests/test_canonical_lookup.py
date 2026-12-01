@@ -152,3 +152,13 @@ def test_hints_need_a_shared_content_pair_not_scattered_characters():
     assert near_score("标题有什么讲究", "方法什么时候能进") == 0
     assert near_score("剪藏的规矩", "剪藏原件") > 0
     assert near_score("发版流程改了吗", "上次的发版流程") > 0
+
+
+def test_cjk_content_word_and_ascii_word_boundary_preserved():
+    from canonical_lookup import alias_score, normalize
+
+    assert normalize("目的地") == "目的地"
+    assert normalize("到达目的地") == "到达目的地"
+    assert alias_score("cannot explain", "note") == 0
+    assert alias_score("not explain", "note") == 0
+    assert alias_score("not e", "note") == 0

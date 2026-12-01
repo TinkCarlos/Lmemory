@@ -253,7 +253,18 @@ def log_query(route: str, query: str, status: str, top: str = "", confidence: st
     except OSError:
         pass
 
-def canonical_lookup(query: str, vault: Path, map_path: Path, route: str) -> bool:
+def _is_compact(flag: bool | None = None) -> bool:
+    if flag is not None:
+        return flag
+    return os.environ.get("LMEMORY_COMPACT") == "1"
+
+
+def _norm_cmp(text: str) -> str:
+    s = re.sub(r"^[-*#>\s]+", "", text or "")
+    return re.sub(r"[\s`*_\"'.,;:!?。，、；：！？()（）\[\]【】]+", "", s).lower()
+
+
+def canonical_lookup(query: str, vault: Path, map_path: Path, route: str, compact: bool | None = None) -> bool:
     if not query or not map_path.is_file():
         return False
     rows = rows_for_lock(query, load_rows(map_path), vault)
@@ -265,6 +276,27 @@ def canonical_lookup(query: str, vault: Path, map_path: Path, route: str) -> boo
     if not source.is_file():
         print(f"Canonical source missing: {source}", file=sys.stderr)
         return False
+    is_compact = _is_compact(compact)
+    if is_compact:
+        print("memory: direct")
+        log_query(route, query, "canonical-match", relative, "lock")
+        print("canonical_match: true")
+        print(f"source: {relative}")
+        print(f"canonical_source: {relative}")
+        _, correction_first = how_for(vault, case_id, anchor)
+        if correction_first:
+            print("correction_first: yes")
+        how_text = redact(anchor)
+        print(f"how: {how_text}")
+        try:
+            import recall_index as _ri
+
+            for ln, text in _ri.best_lines(source, _ri.tokens(anchor or query), 1):
+                if _norm_cmp(text) != _norm_cmp(how_text):
+                    print(f"L{ln}: {text}")
+        except Exception:  # noqa: BLE001
+            pass
+        return True
     try:
         import recall_index as _ri
 
@@ -428,12 +460,13 @@ def print_history_ambiguity(matches: int | None) -> None:
               "Keep their answers separate and ask which source was intended if necessary.")
 
 
-def print_recall(res: dict, vault: Path, lines: int, query: str = "") -> None:
-    from recall_index import PARTIAL_NOTE, print_extras, print_kb, unseen_note
+def print_recall(res: dict, vault: Path, lines: int, query: str = "", compact: bool = False) -> None:
+    from recall_index import PARTIAL_NOTE, print_extras, print_kb, unseen_note, via_text
 
-    print(f"recall_confidence: {res.get('confidence', 'none')}")
-    print(f"recall_margin: {res.get('margin', 0)}")
-    print(f"recall_strong_terms: {res.get('strong', 0)}")
+    if not compact:
+        print(f"recall_confidence: {res.get('confidence', 'none')}")
+        print(f"recall_margin: {res.get('margin', 0)}")
+        print(f"recall_strong_terms: {res.get('strong', 0)}")
     if res.get("partial"):
         print(PARTIAL_NOTE)
     history = res.get("history_matches")
@@ -442,18 +475,28 @@ def print_recall(res: dict, vault: Path, lines: int, query: str = "") -> None:
         print(note)
     print_extras(res, "conflict")
     print("recall:")
-    _print_hits(res["hits"], res, vault, lines)
-    print_extras(res, "assoc")
-    if res.get("more"):
-        if history:
-            print("more: additional recorded excerpts with the same dated quotation")
-        else:
-            print("more: further direct hits for a question that adds up or lists (after the pages above)")
-        _print_hits(res["more"], res, vault, lines)
+    _print_hits(res["hits"][:3] if compact else res["hits"], res, vault, lines, dedup_how=compact)
+    if compact:
+        if res.get("assoc"):
+            a = res["assoc"][0]
+            flag = f" status={a['status']}" if a["status"] else ""
+            print("associated:")
+            print(f"- {a['rel']} tier={a['tier']}{flag} assoc={a['score']}")
+            print(f"  via: {via_text(a['via'])}")
+            if a["how"]:
+                print(f"  how: {a['how']}")
+    else:
+        print_extras(res, "assoc")
+        if res.get("more"):
+            if history:
+                print("more: additional recorded excerpts with the same dated quotation")
+            else:
+                print("more: further direct hits for a question that adds up or lists (after the pages above)")
+            _print_hits(res["more"], res, vault, lines)
     print_kb(vault, res, query)
 
 
-def _print_hits(hits: list[dict], res: dict, vault: Path, lines: int) -> None:
+def _print_hits(hits: list[dict], res: dict, vault: Path, lines: int, dedup_how: bool = False) -> None:
     from recall_index import hit_lines
 
     for h in hits:
@@ -464,10 +507,13 @@ def _print_hits(hits: list[dict], res: dict, vault: Path, lines: int) -> None:
             print(f"  answer (generated): {redact(h['answer'])}")
         if h["how"]:
             print(f"  how: {h['how']}")
+        how_norm = _norm_cmp(h["how"]) if (dedup_how and h["how"]) else ""
         ev = h.get("ev") or {}
         span = (ev["l0"], ev["l1"]) if ev.get("l0") and ev.get("pc", 0) > 0 else None
         budget = max(2, lines) if h.get("turn_quotes") else lines
         for i, (ln, text) in enumerate(hit_lines(vault, h, res["query_tokens"], budget, span)):
+            if how_norm and _norm_cmp(text) == how_norm:
+                continue
             # 段落证据：最好的那一段是哪几行（只标在第一行上，回执不加行）
             where = f" (passage L{span[0]}-L{span[1]})" if i == 0 and span and span[0] <= ln <= span[1] and span[1] > span[0] else ""
             print(f"  L{ln}{where}: {text}")
@@ -475,7 +521,9 @@ def _print_hits(hits: list[dict], res: dict, vault: Path, lines: int) -> None:
             print("  more_answer_lines: " + ", ".join(f"L{ln}" for ln, _ in h["turn_quotes"][budget:]))
 
 
-def bounded_search(scope: Path, vault: Path, map_path: Path, route: str, query: str) -> None:
+def bounded_search(scope: Path, vault: Path, map_path: Path, route: str, query: str,
+                   compact: bool | None = None) -> None:
+    is_compact = _is_compact(compact)
     res = None
     try:
         from recall_index import recall
@@ -504,50 +552,58 @@ def bounded_search(scope: Path, vault: Path, map_path: Path, route: str, query: 
     # 严格模式：只有直接依据算答案；「只有相关的页」按记忆里没有交给宿主，相关页折成一行
     folded = strict and _ri.answer_state(res) == "related"
     if res and res["hits"] and res.get("confidence") != "none" and not folded:
-        print(_ri.state_line(vault, res, query))
-        emit_receipt(scope, "ranked-recall-complete", route, query, vault, map_path)
+        if is_compact:
+            state = _ri.answer_state(res) if _ri is not None else "related"
+            print("memory: direct" if state == "direct" else "memory: related (quote exact line or say not in memory)")
+        else:
+            print(_ri.state_line(vault, res, query))
+            emit_receipt(scope, "ranked-recall-complete", route, query, vault, map_path)
         log_query(route, query, "ranked-recall-complete" + ("+widened" if widened else ""), res["hits"][0]["rel"],
                   res.get("confidence", ""), [h["rel"] for h in res["hits"][:3]])
+        if not is_compact:
+            emit_suggestions(query, vault, map_path, route)
+            print(f"route: {route}")
+            print(f"scope: {scope}")
+        if widened:
+            print("scope_widened: vault" if is_compact else "scope_widened: vault (the route scope had no page covering this question)")
+        print_recall(res, vault, 4 if (scope.is_file() and not widened) else 1, query, compact=is_compact)
+        if not is_compact:
+            if res.get("history_matches"):
+                print("open_page: read the matching answer at the cited line for the complete historical reply")
+            else:
+                print("open_page: read any relevant listed page needed to verify a sentence that answers the question")
+        return
+    if _ri is not None:
+        if is_compact:
+            print("memory: none")
+        else:
+            # 记忆里没有（只有知识库对得上时这一行这样说）；严格模式下「只有相关的页」也走这里
+            print(_ri.state_line(vault, res, query, strict=strict))
+    status = "bounded-literal-search-complete"
+    if not is_compact:
+        emit_receipt(scope, status, route, query, vault, map_path)
+    log_query(route, query, status)
+    if not is_compact:
         emit_suggestions(query, vault, map_path, route)
         print(f"route: {route}")
         print(f"scope: {scope}")
-        if widened:
-            print("scope_widened: vault (the route scope had no page covering this question)")
-        print_recall(res, vault, 4 if (scope.is_file() and not widened) else 1, query)
-        if res.get("history_matches"):
-            print("open_page: read the matching answer at the cited line for the complete historical reply")
-        else:
-            print("open_page: read any relevant listed page needed to verify a sentence that answers the question")
-        return
-    if _ri is not None:
-        # 记忆里没有（只有知识库对得上时这一行这样说）；严格模式下「只有相关的页」也走这里
-        print(_ri.state_line(vault, res, query, strict=strict))
-    exact_history = ((res is not None and "history_matches" in res)
-                     or (res is None and _ri is not None and _ri.history_request(query) is not None))
-    status = "dated-history-not-found" if exact_history and not folded else "bounded-literal-search-complete"
-    emit_receipt(scope, status, route, query, vault, map_path)
-    log_query(route, query, status)
-    if exact_history and not folded:
-        print("recall: none (no verified answer to the quoted question on that date in this scope)")
-        return
-    emit_suggestions(query, vault, map_path, route)
-    print(f"route: {route}")
-    print(f"scope: {scope}")
     if res is not None:
         if res.get("asked_lead"):
             print(_ri.ASKED_NOTE.format(pages=res["asked"][0]))
         if res.get("missing_identifiers"):
             names = ", ".join(res["missing_identifiers"])
             print(f"recall_note: no matching memory page contains the complete identifiers: {names}")
-        print("recall: none (no page covers enough of the question; do not guess)")
+        print("recall: none" if is_compact else "recall: none (no page covers enough of the question; do not guess)")
         if os.environ.get("LMEMORY_NEAREST") == "1" and not folded:
             print_nearest(vault, query)
         if folded:
             print_history_ambiguity(res.get("history_matches"))
             print(_ri.RELATED_PAGES[_ri._note_lang(vault, query)].format(pages="; ".join(_ri.page_list(res))))
         _ri.print_kb(vault, res, query, 2)
-    if folded:
-        return  # 相关页已经点名，不再把字面检索的原文行当结果打出来
+    elif is_compact:
+        print("recall: none")
+    if folded or is_compact:
+        return  # 相关页已点名，或 compact 模式拒答：不运行 md_search 倾倒全文
     # 索引这次没用上（recall 抛了错）就别拿它挑候选页：它可能缺页或过期，整个范围照老办法扫
     skip = [*(res or {}).get("asked", ()), *(res or {}).get("expired", ())]
     md_search(query, scope, vault=vault if res is not None else None, skip=skip)
@@ -635,14 +691,18 @@ def topics(vault: Path, group: str) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
+    raw_args = sys.argv[1:]
+    compact_flag = "--compact" in raw_args
+    args = [a for a in raw_args if a != "--compact"]
+    compact = compact_flag or os.environ.get("LMEMORY_COMPACT") == "1"
+    if not args:
         print(
-            "usage: route_knowledge.py {status|preference|correction|memory|project|search|suggest} [literal query]",
+            "usage: route_knowledge.py [--compact] {status|preference|correction|memory|project|search|suggest} [literal query]",
             file=sys.stderr,
         )
         return 2
-    route = sys.argv[1]
-    query = sys.argv[2] if len(sys.argv) > 2 else ""
+    route = args[0]
+    query = args[1] if len(args) > 1 else ""
     vault_raw = vault_path()
     if not vault_raw:
         print("set LMEMORY_VAULT to your memory folder (OBSIDIAN_VAULT also works), or run the one-line install, which "
@@ -656,7 +716,7 @@ def main() -> int:
         return topics(vault, query)
     if route not in ALLOWED:
         print(
-            "usage: route_knowledge.py {status|preference|correction|memory|project|search|suggest} [literal query]",
+            "usage: route_knowledge.py [--compact] {status|preference|correction|memory|project|search|suggest} [literal query]",
             file=sys.stderr,
         )
         return 2
@@ -670,13 +730,15 @@ def main() -> int:
         "project": zones.path(vault, "01 项目"),
         "search": vault,
     }
-    if route in scopes and query and canonical_lookup(query, vault, map_path, route):
+    if route in scopes and query and canonical_lookup(query, vault, map_path, route, compact=compact):
         return 0
     if route == "status":
-        emit_receipt(canonical, "requested-fields-returned", route, query, vault, map_path)
+        if not compact:
+            emit_receipt(canonical, "requested-fields-returned", route, query, vault, map_path)
+            print(f"l0: how is on the lock receipt; do not ingest {Path(zones.real(vault, '90 系统文件/自动化/下意识.md')).name}")
         print("route: status")
-        print("evidence_scope: selected-frontmatter-fields")
-        print(f"l0: how is on the lock receipt; do not ingest {Path(zones.real(vault, '90 系统文件/自动化/下意识.md')).name}")
+        if not compact:
+            print("evidence_scope: selected-frontmatter-fields")
         if canonical.is_file():
             meta = parse_frontmatter(canonical)
             for field in STATUS_FIELDS:
@@ -689,21 +751,22 @@ def main() -> int:
     if route == "suggest":
         if not query:
             print(
-                "usage: route_knowledge.py {status|preference|correction|memory|project|search|suggest} [literal query]",
+                "usage: route_knowledge.py [--compact] {status|preference|correction|memory|project|search|suggest} [literal query]",
                 file=sys.stderr,
             )
             return 2
-        emit_receipt(map_path, "alias-suggestions", route, query, vault, map_path)
+        if not compact:
+            emit_receipt(map_path, "alias-suggestions", route, query, vault, map_path)
         emit_suggestions(query, vault, map_path)
         return 0
     if route in scopes:
         if not query:
             print(
-                "usage: route_knowledge.py {status|preference|correction|memory|project|search|suggest} [literal query]",
+                "usage: route_knowledge.py [--compact] {status|preference|correction|memory|project|search|suggest} [literal query]",
                 file=sys.stderr,
             )
             return 2
-        bounded_search(scopes[route], vault, map_path, route, query)
+        bounded_search(scopes[route], vault, map_path, route, query, compact=compact)
         return 0
     return 2
 

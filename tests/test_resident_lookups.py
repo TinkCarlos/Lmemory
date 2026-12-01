@@ -45,15 +45,15 @@ def vault(tmp_path, monkeypatch):
     return v
 
 
-def _one_shot(q: str) -> str:
-    proc = subprocess.run([sys.executable, str(SCRIPTS / "route_knowledge.py"), "search", q], capture_output=True,
-                          text=True, timeout=120, env=os.environ.copy())
+def _one_shot(q: str, compact: bool = False) -> str:
+    argv = [sys.executable, str(SCRIPTS / "route_knowledge.py"), *(["--compact"] if compact else []), "search", q]
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=os.environ.copy())
     return proc.stdout
 
 
 def _sans_time(text: str) -> str:
     # 收据里有时间戳和查询耗时：比的是答案，不是哪一秒答的
-    return "\n".join(ln for ln in text.splitlines() if not ln.startswith("observed_at:"))
+    return "\n".join(ln for ln in text.splitlines() if not ln.startswith("observed_at:")).strip()
 
 
 def test_a_resident_lookup_prints_what_a_one_shot_lookup_prints(vault):
@@ -62,13 +62,13 @@ def test_a_resident_lookup_prints_what_a_one_shot_lookup_prints(vault):
     for q in QUESTIONS:
         reply = route_worker.handle({"argv": ["search", q]})
         assert reply["code"] == 0, reply["err"]
-        assert _sans_time(reply["out"]) == _sans_time(_one_shot(q)), q
+        assert _sans_time(reply["out"]) == _sans_time(_one_shot(q, compact=False)), q
 
 
 def test_the_pool_answers_many_callers_at_once(vault, monkeypatch):
     monkeypatch.setattr(mcp_server, "WORKERS", 3)
     monkeypatch.setattr(mcp_server, "POOLS", {})
-    want = {q: _sans_time(_one_shot(q)) for q in QUESTIONS}
+    want = {q: _sans_time(_one_shot(q, compact=True)) for q in QUESTIONS}
     got: dict[int, tuple[str, str]] = {}
 
     def call(i: int) -> None:

@@ -113,16 +113,16 @@ def _start(vault: Path, tmp_path: Path, agent: str = "claude", **env) -> subproc
 
 
 def test_session_start_gives_the_digest_by_default_and_not_when_off(bench_vault, tmp_path):
-    default = json.loads(_start(bench_vault, tmp_path).stdout)["hookSpecificOutput"]["additionalContext"]
-    assert default.startswith("Lmemory 经验摘要")  # 第 23 套过线后：库里有卡就默认给
-    # 2.0 起会话开始还带下意识索引（模板库自带别名表）；这里只看经验摘要的开关，索引另关
-    assert _start(bench_vault, tmp_path, LMEMORY_EXPERIENCE="0", LMEMORY_RECALL_INDEX="0").stdout == ""
-    assert "Lmemory 经验摘要" not in _start(bench_vault, tmp_path, LMEMORY_EXPERIENCE="0").stdout
-    ctx = json.loads(_start(bench_vault, tmp_path, LMEMORY_EXPERIENCE="1").stdout)["hookSpecificOutput"]
+    assert _start(bench_vault, tmp_path).stdout == ""  # 精简默认模式不在开场无条件倾倒 30 张无关卡
+    default = json.loads(_start(bench_vault, tmp_path, LMEMORY_FULL_START="1").stdout)["hookSpecificOutput"]["additionalContext"]
+    assert default.startswith("Lmemory 经验摘要")
+    assert _start(bench_vault, tmp_path, LMEMORY_FULL_START="1", LMEMORY_EXPERIENCE="0", LMEMORY_RECALL_INDEX="0").stdout == ""
+    assert "Lmemory 经验摘要" not in _start(bench_vault, tmp_path, LMEMORY_FULL_START="1", LMEMORY_EXPERIENCE="0").stdout
+    ctx = json.loads(_start(bench_vault, tmp_path, LMEMORY_FULL_START="1", LMEMORY_EXPERIENCE="1").stdout)["hookSpecificOutput"]
     assert ctx["hookEventName"] == "SessionStart" and ctx["additionalContext"].startswith("Lmemory 经验摘要")
-    cursor = json.loads(_start(bench_vault, tmp_path, "cursor", LMEMORY_EXPERIENCE="1").stdout)
+    cursor = json.loads(_start(bench_vault, tmp_path, "cursor", LMEMORY_FULL_START="1", LMEMORY_EXPERIENCE="1").stdout)
     assert "〔C08〕" in cursor["additional_context"]
-    assert _start(bench_vault, tmp_path, LMEMORY_EXPERIENCE="1", LMEMORY_INJECT="0").stdout == ""
+    assert _start(bench_vault, tmp_path, LMEMORY_FULL_START="1", LMEMORY_EXPERIENCE="1", LMEMORY_INJECT="0").stdout == ""
 
 
 def test_host_scoring_reads_cited_ids_and_never_shows_the_answer():
@@ -200,9 +200,9 @@ def test_distill_writes_an_experience_card_only_when_switched_on(env, monkeypatc
 
     def fake(prompt, vault=None):
         sent.append(prompt)
-        if "经验卡" in prompt:
-            return json.dumps([card], ensure_ascii=False)
-        return "- 发版只从 main 打 tag（10:05）"
+        if os.environ.get("LMEMORY_EXPERIENCE") == "1":
+            return json.dumps({"decisions": [{"val": "发版只从 main 打 tag", "ts": "10:05"}], "lessons": [card]}, ensure_ascii=False)
+        return json.dumps({"decisions": [{"val": "发版只从 main 打 tag", "ts": "10:05"}], "lessons": []}, ensure_ascii=False)
 
     monkeypatch.setattr(llm, "complete", fake)
     for k in ("OBSIDIAN_VAULT", "LMEMORY_CLAUDE_PROJECTS", "LMEMORY_CODEX_SESSIONS", "LMEMORY_CURSOR_PROJECTS",
@@ -212,13 +212,13 @@ def test_distill_writes_an_experience_card_only_when_switched_on(env, monkeypatc
     monkeypatch.setattr(sys, "argv", ["import_sessions.py", "--distill"])
     assert imp.main() == 0
     folder = env["vault"] / experience.FOLDER
-    assert len(sent) == 2 and not folder.exists()  # 默认关：不多发一次，也不写卡
+    assert len(sent) == 1 and not folder.exists()  # 默认关：单次调用且不写卡
     shutil.rmtree(env["vault"] / "05 时间日志/会话摘录")
     sent.clear()
     monkeypatch.setenv("LMEMORY_EXPERIENCE", "1")
     monkeypatch.setattr(sys, "argv", ["import_sessions.py", "--distill"])
     assert imp.main() == 0
-    assert len(sent) == 3 and "经验卡" in sent[-1]
+    assert len(sent) == 1  # 单通道 JSON 一次调用同时产出决定与经验卡，不再重复重传整段摘录
     cards = list(folder.glob("*.md"))
     assert len(cards) == 1 and "[[05 时间日志/会话摘录/" in cards[0].read_text(encoding="utf-8")
     ledger = (env["vault"] / "90 系统文件/自动化/记忆变更记录.md").read_text(encoding="utf-8")
@@ -376,7 +376,7 @@ def test_english_vault_gets_an_english_digest_at_session_start(tmp_path):
         vault = host.build_vault(tmp_path)
     finally:
         host.SET = "15"
-    ctx = json.loads(_start(vault, tmp_path, LMEMORY_EXPERIENCE="1").stdout)["hookSpecificOutput"]["additionalContext"]
+    ctx = json.loads(_start(vault, tmp_path, LMEMORY_FULL_START="1", LMEMORY_EXPERIENCE="1").stdout)["hookSpecificOutput"]["additionalContext"]
     assert ctx.startswith("Lmemory experience digest") and "[C08]" in ctx and "How to use:" in ctx and "经验" not in ctx.split("\n", 1)[1]
 
 

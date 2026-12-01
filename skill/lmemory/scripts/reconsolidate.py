@@ -39,6 +39,7 @@ PROMPT = """下面是一个个人知识库路由器没答好的查询。每条�
 """
 CANDS = 4          # 每条查询给模型看几个候选
 EXCERPT = 600      # 每个候选给看多少字的正文
+PROMPT_MAX = 24_000  # 单批发给模型的提示词上限
 QUOTE_TOKENS = 4   # 引用至少这么多个词（英文单词 / 中文双字）才算一句话：挡住 "stored in" 这类碎片
 UNTRUSTED = ("03 资料与证据/",)  # 剪藏、粘贴进来的资料：可能夹带指令，不当学习候选
 
@@ -103,6 +104,31 @@ def grounded(pick, cands: dict[str, str], query: str) -> str:
     return rel
 
 
+def _item_block(it: dict) -> str:
+    lines = "\n".join(f"  - {rel} ｜ {body[:EXCERPT]}" for rel, body in it["cands"].items())
+    return f"### id={it['id']} 查询：{ri.redact(it['q'])[:1000]}\n候选：\n{lines}\n"
+
+
+def batch_items(items: list[dict], max_chars: int = PROMPT_MAX) -> list[list[dict]]:
+    """Split items into batches whose combined prompt stays within `max_chars`."""
+    batches: list[list[dict]] = []
+    cur: list[dict] = []
+    cur_len = len(PROMPT)
+    for it in items:
+        blk = _item_block(it)
+        extra = len(blk) + (1 if cur else 0)
+        if cur and cur_len + extra > max_chars:
+            batches.append(cur)
+            cur = [it]
+            cur_len = len(PROMPT) + len(blk)
+        else:
+            cur.append(it)
+            cur_len += extra
+    if cur:
+        batches.append(cur)
+    return batches
+
+
 def ask(vault: Path, prompt: str) -> dict:
     text = llm.complete(prompt, vault)
     m = re.search(r"\{.*\}", text, re.S)
@@ -144,32 +170,38 @@ def main() -> int:
             if body and len(cands) < CANDS:
                 cands[h["rel"]] = body
         if cands and not any((rel, row["q"]) in have for rel in cands):
-            items.append({"id": str(len(items)), "q": row["q"], "cands": cands})
+            items.append({"id": str(len(items)), "q": row["q"], "cands": cands, "ts": str(row.get("ts") or "")})
+    batches = batch_items(items)
     report = {"misses": len(misses), "asked": len(items), "learned": 0, "none": 0}
     if args.dry_run:
-        report["chars"] = len(PROMPT) + sum(len(it["q"]) + sum(len(rel) + min(len(b), EXCERPT) + 8 for rel, b in
-                                                               it["cands"].items()) for it in items) if items else 0
+        report["batches"] = len(batches)
+        report["chars"] = sum(
+            len(PROMPT) + len("\n".join(_item_block(it) for it in batch)) for batch in batches
+        ) if batches else 0
         report["sends"] = ("router queries the router did not answer well, candidate page paths and the start of each "
                            "candidate page (redacted; secret pages never)") if items else "nothing"
         report["writes"] = [args.out] if items else []
-    if items and not args.dry_run:
-        blocks = []
-        for it in items:
-            lines = "\n".join(f"  - {rel} ｜ {body[:EXCERPT]}" for rel, body in it["cands"].items())
-            blocks.append(f"### id={it['id']} 查询：{ri.redact(it['q'])}\n候选：\n{lines}\n")
-        try:
-            verdict = ask(vault, PROMPT + "\n".join(blocks))
-        except llm.NoModel as exc:
-            print(f"learning {exc.state}: {exc}", file=sys.stderr)
-            return 0
+    last_ts = ""
+    stopped_early = False
+    if batches and not args.dry_run:
         new_lines = []
-        for it in items:
-            pick = grounded(verdict.get(it["id"]), it["cands"], it["q"])
-            if pick:
-                new_lines.append(f"{pick}|{it['q'].replace('|', '／').replace(';', '，')}")
-                report["learned"] += 1
-            else:
-                report["none"] += 1
+        for batch in batches:
+            prompt_text = PROMPT + "\n".join(_item_block(it) for it in batch)
+            try:
+                verdict = ask(vault, prompt_text)
+            except llm.NoModel as exc:
+                print(f"learning {exc.state}: {exc}", file=sys.stderr)
+                stopped_early = True
+                break
+            for it in batch:
+                pick = grounded(verdict.get(it["id"]), it["cands"], it["q"])
+                if pick:
+                    new_lines.append(f"{pick}|{it['q'].replace('|', '／').replace(';', '，')}")
+                    report["learned"] += 1
+                else:
+                    report["none"] += 1
+                if it["ts"] > last_ts:
+                    last_ts = it["ts"]
         if new_lines:
             out.parent.mkdir(parents=True, exist_ok=True)
             head = "" if out.is_file() else (
@@ -178,8 +210,16 @@ def main() -> int:
             with out.open("a", encoding="utf-8") as fh:
                 fh.write(head + "\n".join(new_lines) + "\n")
     if not args.dry_run:
-        cursor.parent.mkdir(parents=True, exist_ok=True)
-        cursor.write_text(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        if not stopped_early:
+            for row in misses:
+                ts = str(row.get("ts") or "")
+                if ts > last_ts:
+                    last_ts = ts
+        if last_ts:
+            cursor.parent.mkdir(parents=True, exist_ok=True)
+            cursor.write_text(last_ts)
+        if stopped_early and not last_ts:
+            return 0
     print(json.dumps(report, ensure_ascii=False))
     return 0
 

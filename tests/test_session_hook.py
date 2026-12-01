@@ -66,7 +66,9 @@ def test_start_brings_every_distilled_decision_with_its_page_and_no_human_gate(t
     """Distilling writes memory without a yes (the change ledger shows what it wrote), so every line is brought in,
     corrections first, none marked as awaiting confirmation."""
     s = _setup(tmp_path)
-    ctx = _ctx(_hook(s["env"], "start", {"cwd": str(s["shop"])}))
+    compact_ctx = _ctx(_hook(s["env"], "start", {"cwd": str(s["shop"])}))
+    assert "shop" in compact_ctx.splitlines()[0] and len(compact_ctx) <= 400 and "lmemory_ask" in compact_ctx
+    ctx = _ctx(_hook({**s["env"], "LMEMORY_FULL_START": "1"}, "start", {"cwd": str(s["shop"])}))
     lines = ctx.splitlines()
     assert "shop" in lines[0] and "待确认" not in ctx
     assert lines[1].startswith("- 原来手动上传 → 改成 CI 发布") and "05 时间日志/会话摘录/" in lines[1]
@@ -78,7 +80,7 @@ def test_start_brings_every_distilled_decision_with_its_page_and_no_human_gate(t
 
 def test_inject_confirmed_keeps_the_old_gate(tmp_path):
     s = _setup(tmp_path)
-    strict = _ctx(_hook({**s["env"], "LMEMORY_INJECT": "confirmed"}, "start", {"cwd": str(s["shop"])}))
+    strict = _ctx(_hook({**s["env"], "LMEMORY_INJECT": "confirmed", "LMEMORY_FULL_START": "1"}, "start", {"cwd": str(s["shop"])}))
     assert "发版只从 main 打 tag" not in strict  # 没确认、也不是纠错：不带
     assert "改成 CI 发布（10:20）（待确认）" in strict and "- 数据库每晚 02:00 备份 〔" in strict
 
@@ -119,7 +121,7 @@ def test_header_follows_the_language_of_the_lines(tmp_path):
     en = tmp_path / "en-repo"
     en.mkdir()
     _page(s["folder"], "english", _root(en), ["Was: manual uploads → now: CI uploads (10:20)"])
-    ctx = _ctx(_hook(s["env"], "start", {"cwd": str(en)}))
+    ctx = _ctx(_hook({**s["env"], "LMEMORY_FULL_START": "1"}, "start", {"cwd": str(en)}))
     assert ctx.startswith("Lmemory: decisions recorded") and "(unconfirmed)" not in ctx and "lmemory_ask" in ctx
     assert not any("一" <= ch <= "鿿" for ch in ctx.replace("05 时间日志/会话摘录", ""))
 

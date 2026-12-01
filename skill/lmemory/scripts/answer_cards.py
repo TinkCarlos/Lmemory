@@ -166,13 +166,16 @@ def verify(vault: Path, by_rel: dict[str, list[dict]], jobs: int = 3) -> dict[st
         return got
 
     out: dict[str, list[bool]] = {}
-    try:
-        with ThreadPoolExecutor(max_workers=jobs) as ex:
-            for got in ex.map(one, chunks):
-                out.update(got)
-    except llm.NoModel as exc:
-        print(f"answer cards verification {exc.state}: {exc}", file=sys.stderr)
-        return None
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+        futs = [ex.submit(one, chunk) for chunk in chunks]
+        for fut in futs:
+            try:
+                out.update(fut.result())
+            except llm.NoModel as exc:
+                print(f"answer cards verification {exc.state}: {exc}", file=sys.stderr)
+                for rest in futs:
+                    rest.cancel()
+                return out or None
     return out
 
 
@@ -241,12 +244,24 @@ def main() -> int:
         return 0
     made = empty = 0
     dropped: dict[str, int] = {}
-    try:
-        with ThreadPoolExecutor(max_workers=args.jobs) as ex:
-            parts = list(ex.map(lambda b: ask(vault, b), batches))
-    except llm.NoModel as exc:
-        print(f"answer cards {exc.state}: {exc}", file=sys.stderr)
-        return 0
+    parts: list[dict] = []
+    no_model: llm.NoModel | None = None
+    if batches:
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+            futs = [ex.submit(ask, vault, b) for b in batches]
+            for fut in futs:
+                try:
+                    parts.append(fut.result())
+                except llm.NoModel as exc:
+                    if no_model is None:
+                        no_model = exc
+                    for rest in futs:
+                        rest.cancel()
+                    break
+    if no_model is not None:
+        print(f"answer cards {no_model.state}: {no_model}", file=sys.stderr)
+        if not parts:
+            return 0
     fresh_by_rel: dict[str, list[dict]] = {}
     for part in parts:
         for rel, items in part.items():
@@ -265,7 +280,7 @@ def main() -> int:
     for c in keep:
         if not c.get("empty") and "v" not in c:
             pending.setdefault(c["rel"], []).append(c)
-    verdict = verify(vault, pending, jobs=args.jobs) if pending and not args.no_verify else None
+    verdict = verify(vault, pending, jobs=args.jobs) if (pending and not args.no_verify and no_model is None) else None
     failed = set()
     for rel, cards in pending.items():
         for card, ok in zip(cards, (verdict or {}).get(rel, [])):

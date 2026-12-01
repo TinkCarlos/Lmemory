@@ -229,8 +229,8 @@ def test_distill_puts_decisions_on_top_and_keeps_them(env, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["import_sessions.py", "--distill"])
     assert imp.main() == 0
     page = next(iter(_pages(env).values()))
-    calls = len(sent)  # 每段一次，外加整段找改主意的一次
-    assert calls == 2 and not any(KEY in p for p in sent)  # 发出去的也是脱敏后的
+    calls = len(sent)  # 单次有状态提炼：每段一次
+    assert calls == 1 and not any(KEY in p for p in sent)  # 发出去的也是脱敏后的
     assert "## 定了什么、改了什么" in page and "- 发版只从 main 打 tag（10:05）" in page and "总结完毕" not in page
     digest = page.split("## 定了什么、改了什么", 1)[1].split("\n## ", 1)[0]
     assert digest.count("原来手动发 → 改成 CI 发") == 1  # 两遍都找到的同一次改主意只留一条
@@ -376,7 +376,7 @@ def test_a_session_that_grew_sends_only_its_new_turns(env, monkeypatch):
     def fake(prompt, vault=None):
         sent.append(prompt)
         reply["n"] += 1
-        return "- 发版只从 main 打 tag（09:05）" if reply["n"] <= 2 else "- 灰度先放 10%（11:05）"
+        return "- 发版只从 main 打 tag（09:05）" if reply["n"] == 1 else "- 灰度先放 10%（11:05）"
 
     monkeypatch.setattr(llm, "complete", fake)
     for k in ("OBSIDIAN_VAULT", "LMEMORY_CLAUDE_PROJECTS", "LMEMORY_CODEX_SESSIONS", "LMEMORY_CURSOR_PROJECTS",
@@ -390,14 +390,15 @@ def test_a_session_that_grew_sends_only_its_new_turns(env, monkeypatch):
                                                   (t[3], "就这样", "好。")])
     sent.clear()
     assert imp.main() == 0
-    segment_prompts, change_prompt = sent[:-1], sent[-1]
-    assert segment_prompts and all("发版流程怎么定" not in p for p in segment_prompts)  # old turns not re-sent
-    assert all("灰度放多少" in p for p in segment_prompts)
-    assert "这段会话前面已经记下" in change_prompt and "发版只从 main 打 tag" in change_prompt
+    assert len(sent) == 1
+    prompt = sent[0]
+    assert "发版流程怎么定" not in prompt  # old turns not re-sent
+    assert "灰度放多少" in prompt
+    assert "这段会话前面已经记下" in prompt and "发版只从 main 打 tag" in prompt
     page = next(iter(_pages(env).values()))
     assert "digest_turns: 4" in page
     assert "- 发版只从 main 打 tag（09:05）" in page and "- 灰度先放 10%（11:05）" in page  # both halves kept
-    assert first == 2 and path.exists()
+    assert first == 1 and path.exists()
 
 
 def test_read_claude_keeps_string_false_is_compact_summary_turn(tmp_path):
@@ -413,3 +414,163 @@ def test_read_claude_keeps_string_false_is_compact_summary_turn(tmp_path):
         encoding="utf-8",
     )
     assert len(imp.read_claude(f)["turns"]) == 1
+
+
+def test_long_session_over_40k_distills_to_final_turn_with_state(env, monkeypatch):
+    sys.path.insert(0, str(SCRIPTS))
+    import import_sessions as imp
+    import llm
+
+    turns = []
+    # >40k chars across 60 turns (exceeds both 24k DISTILL_MAX and 40k PAGE_MAX rendered markdown)
+    for i in range(59):
+        minute = i % 60
+        hour = 9 + i // 60
+        ts = _ts(1, hour).replace(":05:00", f":{minute:02d}:00")
+        ask = f"第 {i + 1} 轮背景说明：" + ("数据字段对齐记录 " * 45)
+        ans = f"第 {i + 1} 轮确认：" + ("收到并继续检查 " * 60)
+        turns.append((ts, ask, ans))
+    turns[0] = (turns[0][0], "数据库用什么？" + ("背景 " * 100), "先用 Postgres 16。")
+    final_ts = _ts(1, 14).replace(":05:00", ":30:00")
+    turns.append((final_ts, "最后一轮：三明致美导出缺什么？", "要求 DataOps 补齐 H1 Missing 并列出 3 个完整 URL。"))
+    _claude_turns(env["claude"], "long40k-0001", turns)
+
+    sent = []
+
+    def fake(prompt, vault=None):
+        sent.append(prompt)
+        if "Postgres 16" in prompt and "最后一轮" not in prompt:
+            return json.dumps({"decisions": [{"entity": "数据库", "val": "Postgres 16", "old": "", "ts": "09:00", "turn": "09:00"}],
+                               "lessons": []}, ensure_ascii=False)
+        if "最后一轮：三明致美导出缺什么" in prompt:
+            return json.dumps({"decisions": [
+                {"entity": "数据库", "val": "SQLite", "old": "Postgres 16", "ts": "14:30", "turn": "14:30"},
+                {"entity": "三明致美导出", "val": "要求 DataOps 补齐 H1 Missing 并列出 3 个完整 URL", "old": "", "ts": "14:30", "turn": "14:30"},
+            ], "lessons": []}, ensure_ascii=False)
+        return json.dumps({"decisions": [], "lessons": []}, ensure_ascii=False)
+
+    monkeypatch.setattr(llm, "complete", fake)
+    for k in ("OBSIDIAN_VAULT", "LMEMORY_CLAUDE_PROJECTS", "LMEMORY_CODEX_SESSIONS", "LMEMORY_CURSOR_PROJECTS",
+              "LMEMORY_STATE_DIR"):
+        monkeypatch.setenv(k, env["env"][k])
+    monkeypatch.setattr(sys, "argv", ["import_sessions.py", "--distill"])
+    assert imp.main() == 0
+    assert len(sent) > 2
+    assert any("最后一轮：三明致美导出缺什么" in p for p in sent)
+    assert any("这段会话前面已经记下" in p and "Postgres 16" in p for p in sent[1:])
+    page = next(iter(_pages(env).values()))
+    assert "digest_turns: 60" in page
+    assert "超出一页的摘录上限，未展开" in page
+    assert "要求 DataOps 补齐 H1 Missing 并列出 3 个完整 URL（14:30）" in page
+    assert "数据库原来 Postgres 16 → 改成 SQLite（14:30）" in page
+
+
+def test_merge_digest_prioritizes_arrow_and_suppresses_redundant_plain_b():
+    sys.path.insert(0, str(SCRIPTS))
+    import import_sessions as imp
+
+    lines = [
+        "- 数据库：Postgres 16（10:00）",
+        "- 发版只从 main 打 tag（10:05）",
+        "- 数据库：SQLite（14:00）",
+        "- 数据库原来 Postgres 16 → 改成 SQLite（14:00）",
+    ]
+    merged = imp.merge_digest(lines)
+    assert merged == [
+        "- 数据库原来 Postgres 16 → 改成 SQLite（14:00）",
+        "- 发版只从 main 打 tag（10:05）",
+    ]
+
+
+def test_partial_segment_checkpointing_on_host_cap_and_circuit_open(env, monkeypatch):
+    sys.path.insert(0, str(SCRIPTS))
+    import import_sessions as imp
+    import llm
+
+    turns = []
+    for i in range(12):
+        ts = _ts(1, 9 + i // 4).replace(":05:00", f":{(i % 4) * 10:02d}:00")
+        turns.append((ts, f"第 {i + 1} 轮问题：" + ("配置说明 " * 120), f"第 {i + 1} 轮决定：" + ("确定方案 " * 120)))
+    _claude_turns(env["claude"], "ckpt0000-0001", turns)
+
+    seen = []
+
+    def fake_cap(prompt, vault=None):
+        seen.append(prompt)
+        if len(seen) <= 2:
+            return json.dumps({"decisions": [{"entity": f"项{len(seen)}", "val": f"值{len(seen)}", "old": "",
+                                              "ts": "09:00", "turn": "09:00"}], "lessons": []}, ensure_ascii=False)
+        raise llm.HostCapReached("cap reached")
+
+    monkeypatch.setattr(llm, "complete", fake_cap)
+    for k in ("OBSIDIAN_VAULT", "LMEMORY_CLAUDE_PROJECTS", "LMEMORY_CODEX_SESSIONS", "LMEMORY_CURSOR_PROJECTS",
+              "LMEMORY_STATE_DIR"):
+        monkeypatch.setenv(k, env["env"][k])
+    monkeypatch.setattr(sys, "argv", ["import_sessions.py", "--consent", "--distill"])
+    assert imp.main() == 0
+    page = next(iter(_pages(env).values()))
+    meta = _meta(page)
+    covered = int(meta["digest_turns"])
+    assert 0 < covered < 12
+    assert "- 项1：值1（09:00）" in page and "- 项2：值2（09:00）" in page
+
+    # Quota recovers on next run: only remaining turns are sent, finishing up to 12
+    seen.clear()
+
+    def fake_resume(prompt, vault=None):
+        seen.append(prompt)
+        return json.dumps({"decisions": [{"entity": "末段项", "val": "最终值", "old": "", "ts": "11:30", "turn": "11:30"}],
+                           "lessons": []}, ensure_ascii=False)
+
+    monkeypatch.setattr(llm, "complete", fake_resume)
+    monkeypatch.setattr(sys, "argv", ["import_sessions.py", "--distill"])
+    assert imp.main() == 0
+    assert seen and "第 1 轮问题" not in seen[0]
+    page2 = next(iter(_pages(env).values()))
+    assert _meta(page2)["digest_turns"] == "12"
+    assert "- 项1：值1（09:00）" in page2 and "- 末段项：最终值（11:30）" in page2
+
+
+def test_antihallucination_gate_rejects_01a22763_readonly_confirm_and_foreign_fixture(env, monkeypatch):
+    sys.path.insert(0, str(SCRIPTS))
+    import import_sessions as imp
+    import llm
+
+    t1, t2, t3, t4 = [_ts(1, h) for h in (20, 21, 22, 23)]
+    rows = [
+        {"type": "session_meta", "timestamp": t1, "payload": {"id": "01a22763-test-0001", "cwd": "/Users/libo/projects/KRouter", "originator": "codex_cli_rs"}},
+        # Turn 1: prompt-rewrite confirmation request
+        {"type": "response_item", "timestamp": t1, "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "检查记忆提取"}]}},
+        {"type": "response_item", "timestamp": t1, "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "### 优化后的提示词\n\n> 核对范围。\n\n按这个范围检查吗？（确认 / 修改 / 使用原文）"}]}},
+        # Turn 2: read-only / no code or model execution
+        {"type": "response_item", "timestamp": t2, "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "确认"}]}},
+        {"type": "response_item", "timestamp": t2, "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "本轮只做核验，未运行模型或改动产品代码，仅核对需求和验收边界。"}]}},
+        # Turn 3: verification prompt mentioning foreign project PlanOps
+        {"type": "response_item", "timestamp": t3, "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "在 Lmemory 隔离副本修复并重测，确认 PlanOps 后来撤掉角标的决定能在新聊天里查回，把结果给我。"}]}},
+        {"type": "response_item", "timestamp": t3, "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已查回 PlanOps 两份对客报告最终都撤掉「新增」「修改」角标。"}]}},
+        # Turn 4: real decision on KRouter
+        {"type": "response_item", "timestamp": t4, "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "KRouter 的单测日志开关怎么定？"}]}},
+        {"type": "response_item", "timestamp": t4, "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "统一设置 KROUTER_NO_QUERY_LOG=1。"}]}},
+    ]
+    _jsonl(env["codex"] / "2026/11/29/rollout-2026-11-29T20-59-41-01a22763-test-0001.jsonl", rows)
+
+    def fake(prompt, vault=None):
+        return json.dumps({"decisions": [
+            {"entity": "检查范围", "val": "按优化后的提示词核对", "old": "", "ts": "20:05", "turn": "20:05"},
+            {"entity": "产品代码", "val": "已改动产品代码并完成发布", "old": "未改动", "ts": "21:05", "turn": "21:05"},
+            {"entity": "PlanOps", "val": "两份对客报告都撤掉「新增」「修改」角标", "old": "两份对客报告带有「新增」「修改」角标", "ts": "22:05", "turn": "22:05"},
+            {"entity": "KRouter", "val": "单测统一设置 KROUTER_NO_QUERY_LOG=1", "old": "", "ts": "23:05", "turn": "23:05"},
+        ], "lessons": []}, ensure_ascii=False)
+
+    monkeypatch.setattr(llm, "complete", fake)
+    for k in ("OBSIDIAN_VAULT", "LMEMORY_CLAUDE_PROJECTS", "LMEMORY_CODEX_SESSIONS", "LMEMORY_CURSOR_PROJECTS",
+              "LMEMORY_STATE_DIR"):
+        monkeypatch.setenv(k, env["env"][k])
+    monkeypatch.setattr(sys, "argv", ["import_sessions.py", "--distill", "--days", "7"])
+    assert imp.main() == 0
+    page = next(iter(_pages(env).values()))
+    digest = page.split("## 定了什么、改了什么", 1)[1].split("\n## ", 1)[0]
+    assert "按优化后的提示词核对" not in digest
+    assert "已改动产品代码" not in digest
+    assert "PlanOps" not in digest
+    assert "- 单测统一设置 KROUTER_NO_QUERY_LOG=1（23:05）" in digest

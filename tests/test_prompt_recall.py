@@ -246,9 +246,9 @@ def test_session_start_hands_over_the_index_only_when_on(box):
         return subprocess.run([sys.executable, str(HOOK), "start"], input=json.dumps({"cwd": str(box["tmp"])}), env=env,
                               capture_output=True, text=True, timeout=60).stdout
     env = {k: v for k, v in box["env"].items() if k not in ("LMEMORY_RECALL_PROMPT",)}
-    assert "下意识索引" in json.loads(start({**env, "LMEMORY_RECALL_INDEX": "1"}))["hookSpecificOutput"]["additionalContext"]
+    assert "下意识索引" in json.loads(start({**env, "LMEMORY_RECALL_INDEX": "1", "LMEMORY_FULL_START": "1"}))["hookSpecificOutput"]["additionalContext"]
     assert start({**env, "LMEMORY_RECALL_INDEX": "0"}) == ""
-    out = start({**env, "LMEMORY_RECALL_INDEX": "1"})
+    out = start({**env, "LMEMORY_RECALL_INDEX": "1", "LMEMORY_FULL_START": "1"})
     assert len(json.loads(out)["hookSpecificOutput"]["additionalContext"]) < 9400
 
 
@@ -473,3 +473,44 @@ def test_expired_nocapture_and_scan_survive_other_session_gc_and_compact_reset(b
     assert json.loads((box["state"] / "recalled.jsonl").read_text(encoding="utf-8").splitlines()[-1])["sentence"] == ""
     assert recollect._line_compaction_kind('{"isCompactSummary":"false"}', "claude") == ""
     assert recollect._line_compaction_kind('{"isCompactSummary":true}', "claude") == "summary"
+
+
+def test_prompt_hook_surfaces_matching_hot_experience_cards_on_demand(box):
+    import shutil
+    from datetime import date, timedelta
+    import experience
+
+    cards_dir = box["vault"] / experience.FOLDER
+    cards_dir.mkdir(parents=True, exist_ok=True)
+    today = date.today().isoformat()
+    old = (date.today() - timedelta(days=90)).isoformat()
+    # 2 hot cards + 1 cold card
+    (cards_dir / "经验｜等不到操作结果.md").write_text(
+        f"---\ntitle: \"经验｜等不到操作结果时先核对位置\"\ntype: {experience.TYPE}\nstatus: active\n"
+        f"card_id: Ehot1\nwhen: 等不到操作结果; 操作没有返回\ndate: {today}\n---\n\n"
+        "- 处境：等不到操作结果\n- 做法：先查结果实际出现的位置\n- 结果：定位到正确入口\n"
+        "- 通用说法：等不到操作结果时，先查结果实际出现的位置再核对\n",
+        encoding="utf-8",
+    )
+    (cards_dir / "经验｜异步回调超时.md").write_text(
+        f"---\ntitle: \"经验｜异步等待先超时\"\ntype: {experience.TYPE}\nstatus: active\n"
+        f"card_id: Ehot2\nwhen: 等不到操作结果; 等待先超时\ndate: {today}\n---\n\n"
+        "- 处境：等待先超时\n- 做法：到执行端核对\n- 结果：避免重复执行\n"
+        "- 通用说法：等待先超时时，到实际执行端确认结果再决定是否重做\n",
+        encoding="utf-8",
+    )
+    (cards_dir / "经验｜旧的超时经验.md").write_text(
+        f"---\ntitle: \"经验｜陈旧超时经验\"\ntype: {experience.TYPE}\nstatus: active\n"
+        f"card_id: Ecold\nwhen: 等不到操作结果; 等待先超时\ndate: {old}\n---\n\n"
+        "- 处境：等不到操作结果\n- 做法：旧办法\n- 结果：旧结果\n"
+        "- 通用说法：等不到操作结果时，用陈旧的办法重试\n",
+        encoding="utf-8",
+    )
+    # Matching message surfaces at most 2 hot cards, never the cold card
+    out = _note(_say(box, "刚才跑完还是等不到操作结果，是不是等待先超时了？", sid="exp-1"))
+    assert "Ehot1" in out and "Ehot2" in out and "Ecold" not in out
+    # Same session second prompt does not repeat the same cards
+    assert _say(box, "还是等不到操作结果，等待先超时了", sid="exp-1") == ""
+    # Unrelated / pasted-code messages stay quiet
+    assert _say(box, "帮我把这个函数改成异步的，顺便加个超时", sid="exp-2") == ""
+    assert _say(box, "```\n2026-11-10 12:00:01 ERROR 等不到操作结果 等待先超时\n```", sid="exp-3") == ""

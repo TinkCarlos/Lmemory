@@ -77,6 +77,7 @@ SINK_OFFERED = 2      # W 的一半；草稿被提出这么多次一次没被采
 MAX_DRAFTS = 3        # 一晚最多起草这么多份
 LIST_ACTIVE = 15      # 摘要里最多列这么多个转正的技能
 LIST_DRAFTS = 5       # 和这么多份草稿
+PROMPT_MAX = 24_000   # 单批起草提示词上限
 
 
 def on() -> bool:
@@ -298,6 +299,42 @@ def prompt(vault: Path, pool: list[dict], singles: list[dict], skills: list[dict
     text = template.format(singles=("、" if lang == "zh" else ", ").join(c["id"] for c in singles) or none,
                            cards="\n".join(_card_line(c, used, lang) for c in pool) or none, skills=sk or none)
     return redact(text), lang
+
+
+def prompt_batches(vault: Path, pool: list[dict], singles: list[dict], skills: list[dict], used: dict,
+                   max_chars: int = PROMPT_MAX) -> list[tuple[list[dict], str, str]]:
+    """Split `pool` into batches whose rendered drafting prompt is at most `max_chars` characters."""
+    for c in pool:
+        c.setdefault("path", vault / c["rel"])
+    full_text, lang = prompt(vault, pool, singles, skills, used)
+    if len(full_text) <= max_chars:
+        return [(pool, full_text, lang)]
+    single_ids = {c["id"] for c in singles}
+    base_len = len(prompt(vault, [], [], skills, used)[0])
+    batches: list[tuple[list[dict], str, str]] = []
+    cur: list[dict] = []
+    cur_len = base_len
+
+    def flush(chunk: list[dict]) -> None:
+        chunk_ids = {c["id"] for c in chunk}
+        chunk_singles = [c for c in singles if c["id"] in chunk_ids]
+        if not chunk_singles and len(chunk) < GROUP_MIN:
+            return
+        text, chunk_lang = prompt(vault, chunk, chunk_singles, skills, used)
+        batches.append((chunk, text, chunk_lang))
+
+    for card in pool:
+        clen = len(redact(_card_line(card, used, lang))) + 1 + (len(card["id"]) + 2 if card["id"] in single_ids else 0)
+        if cur and cur_len + clen > max_chars:
+            flush(cur)
+            cur = [card]
+            cur_len = base_len + clen
+        else:
+            cur.append(card)
+            cur_len += clen
+    if cur:
+        flush(cur)
+    return batches
 
 
 def _source_text(cards: list[dict]) -> str:
@@ -713,7 +750,7 @@ def _remember(vault: Path, sig: str) -> None:
 
 
 def draft_step(vault: Path, dry: bool = False, force: bool = False) -> dict:
-    """At most one model call: draft skills from the cards that could grow into one. Returns the nightly row's part."""
+    """Draft skills from the cards that could grow into one, batching prompts to stay within PROMPT_MAX."""
     cards = experience.load_cards(vault)
     for c in cards:
         c["path"] = vault / c["rel"]
@@ -726,31 +763,65 @@ def draft_step(vault: Path, dry: bool = False, force: bool = False) -> dict:
     sig = _signature(vault, pool, singles)
     if not force and _seen(vault).get(str(Path(vault).resolve())) == sig:
         return {"drafting": "unchanged since the last attempt", "drafted": [], "calls": 0}
-    text, _lang = prompt(vault, pool, singles, skills, used)
+    batches = prompt_batches(vault, pool, singles, skills, used)
+    if not batches:
+        return {"drafting": "nothing to draft", "drafted": [], "calls": 0}
     if dry:
-        return {"drafting": "dry-run", "chars": len(text), "writes": [FOLDER + "/…"], "drafted": [], "calls": 0}
+        return {"drafting": "dry-run", "chars": sum(len(t) for _, t, _ in batches), "batches": len(batches),
+                "writes": [FOLDER + "/…"], "drafted": [], "calls": 0}
     import llm
 
-    try:
-        reply = llm.complete(text, vault)
-    except llm.NoModel as exc:
-        return {"drafting": exc.state, "why": str(exc)[:160], "drafted": [], "calls": 0}
-    except Exception as exc:  # noqa: BLE001  模型调用失败：记下原因，下一晚再试
-        return {"drafting": "failed", "why": str(exc)[:200], "drafted": [], "calls": 1}
-    _remember(vault, sig)
-    by_id = {c["id"]: c for c in pool}
-    drafts, dropped = parse(reply, by_id, {c["id"] for c in singles}, cand["covered"])
     lane = ""
     try:
         steps = llm.plan(vault)
         lane = (f"cli {Path(steps[0][1]).name}" if steps[0][0] == "cli" else steps[0][0]) if steps else ""
     except Exception:  # noqa: BLE001
         pass
-    written = [write_draft(vault, d, cards, used, lane) for d in drafts]
+    single_ids = {c["id"] for c in singles}
+    taken = set(cand["covered"])
+    written: list[dict] = []
+    dropped: list[str] = []
+    calls = 0
+    total_chars = 0
+    stopped_exc: llm.NoModel | None = None
+    failed_exc: Exception | None = None
+    for chunk, text, _lang in batches:
+        if len(written) >= MAX_DRAFTS:
+            break
+        try:
+            reply = llm.complete(text, vault)
+        except llm.NoModel as exc:
+            stopped_exc = exc
+            break
+        except Exception as exc:  # noqa: BLE001  模型调用失败：记下原因，下一晚再试
+            calls += 1
+            failed_exc = exc
+            break
+        calls += 1
+        total_chars += len(text)
+        by_id = {c["id"]: c for c in chunk}
+        drafts, batch_dropped = parse(reply, by_id, single_ids & set(by_id), taken)
+        dropped.extend(batch_dropped)
+        room = MAX_DRAFTS - len(written)
+        if len(drafts) > room:
+            dropped.extend(["over the night's cap"] * (len(drafts) - room))
+            drafts = drafts[:room]
+        for d in drafts:
+            written.append(write_draft(vault, d, cards, used, lane))
+            taken |= set(d["cards"])
+    if stopped_exc is not None:
+        return {"drafting": stopped_exc.state, "why": str(stopped_exc)[:160], "drafted": written,
+                **({"dropped": dropped} if dropped else {}), "calls": calls,
+                **({"chars": total_chars} if total_chars else {})}
+    if failed_exc is not None:
+        return {"drafting": "failed", "why": str(failed_exc)[:200], "drafted": written,
+                **({"dropped": dropped} if dropped else {}), "calls": calls,
+                **({"chars": total_chars} if total_chars else {})}
+    _remember(vault, sig)
     # 模型看过的、没被起草的卡：下一晚卡没变就不再问（起草后剩下的这批卡也记下）
     rest = candidates(vault, cards, used)
     _remember(vault, _signature(vault, rest["pool"], rest["singles"]))
-    return {"drafting": "ran", "drafted": written, "dropped": dropped, "calls": 1, "chars": len(text)}
+    return {"drafting": "ran", "drafted": written, "dropped": dropped, "calls": calls, "chars": total_chars}
 
 
 def nightly(vault: Path, dry: bool = False, force: bool = False) -> dict:

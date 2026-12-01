@@ -43,6 +43,8 @@ KNOWN = re.compile(
     r"|hf_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,}"
     r"|csk-[A-Za-z0-9]{20,}|fw_[A-Za-z0-9]{16,})")
 BEARER = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}")
+BASIC_AUTH = re.compile(r"(?i)(?P<k>\bAuthorization\s*:\s*Basic\s+)(?P<v>[A-Za-z0-9+/=_-]{4,})")
+SLACK_WEBHOOK = re.compile(r"(?P<k>/services/T[A-Za-z0-9]{4,}/B[A-Za-z0-9]{4,}/)(?P<v>[A-Za-z0-9_-]{8,})")
 RUN = re.compile(r"(?<![A-Za-z0-9+/=_.~:-])[A-Za-z0-9+/=_.~:-]{16,}(?![A-Za-z0-9+/=_.~:-])")
 
 
@@ -90,8 +92,15 @@ def redact(text: str) -> str:
         text = QUERY.sub(lambda m: m.group("k") + (MARK if _value_is_secret(m.group("v")) else m.group("v")), text)
     if LABEL_HINT.search(text):
         text = ASSIGN.sub(lambda m: m.group("k") + (MARK if _value_is_secret(m.group("v")) else m.group("v")), text)
+    if "/services/" in text:
+        text = SLACK_WEBHOOK.sub(
+            lambda m: m.group("k") + (MARK if not PLACEHOLDER.match(m.group("v")) else m.group("v")), text
+        )
     text = KNOWN.sub(MARK, text)
     text = BEARER.sub(r"\1" + MARK, text)
+    text = BASIC_AUTH.sub(
+        lambda m: m.group("k") + (MARK if not PLACEHOLDER.match(m.group("v")) else m.group("v")), text
+    )
     return RUN.sub(lambda m: MARK if _high_entropy(m.group(0)) else m.group(0), text)
 
 
@@ -128,9 +137,13 @@ T3_WRAP = re.compile(
     r"<user_request>([\s\S]*)</user_request>"
     r"(?:\s*<(?:t3_code_instructions|runtime_info)\b[^>]*>[\s\S]*?</(?:t3_code_instructions|runtime_info)>)*\s*$"
 )
-HOOK_TEXT = re.compile(r"^\s*(?:Lmemory (?:memory note|standing index|tools|'s two write tools)|Lmemory 记忆提示|"
-                       r"Lmemory 下意识索引|Lmemory 工具|Lmemory 的两个写入工具|Lmemory: decisions recorded|Lmemory：这个仓库|"
-                       r"\[SYSTEM NOTIFICATION)", re.I)
+HOOK_TEXT = re.compile(
+    r"^\s*(?:(?:Lmemory|KRouter)(?:\s+(?:memory note|standing index|tools|experience tips|experience digest|skills|"
+    r"记忆提示|下意识索引|经验提示|经验摘要|技能|工具|的两个写入工具)|"
+    r"'s two write tools|:\s*decisions recorded|：这个仓库|(?:\s*\([^)\n]+\):|（[^）\n]+）：)\s*\n-\s)|"
+    r"\[SYSTEM NOTIFICATION)",
+    re.I,
+)
 
 
 def _unwrap_harness_prompt(text: str) -> str:

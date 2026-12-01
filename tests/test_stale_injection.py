@@ -139,3 +139,23 @@ def test_a_one_word_old_side(world):
     page("s2", 1, ["原来包管理用 npm → 改成 pnpm（16:00）"])
     ctx = inject()
     assert "改成 pnpm" in ctx and "- 包管理用 npm（09:00）" not in ctx
+
+
+def test_cross_page_same_value_different_subject_not_suppressed(world):
+    page, inject = world
+    page("s1", 9, ["生产环境数据库使用 SQLite（10:00）", "监控端口用 9090（12:00）"])
+    page("s2", 2, ["原来本地测试数据库用 Postgres → 改成 SQLite（14:00）", "原来 API 端口用 8080 → 改成 9090（11:00）"])
+    ctx = inject()
+    assert "生产环境数据库使用 SQLite" in ctx and "监控端口用 9090" in ctx
+
+
+def test_same_page_same_value_different_subject_not_suppressed(world):
+    page, inject = world
+    page("s2", 2, [
+        "生产环境数据库使用 SQLite（10:00）",
+        "原来 本地测试数据库用 Postgres → 改成 SQLite（14:00）",
+        "监控端口用 9090（10:00）",
+        "原来 API 端口用 8080 → 改成 9090（14:00）",
+    ])
+    ctx = inject()
+    assert "生产环境数据库使用 SQLite" in ctx and "监控端口用 9090" in ctx
