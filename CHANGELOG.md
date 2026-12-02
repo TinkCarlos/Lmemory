@@ -4,6 +4,13 @@
 
 Nothing yet.
 
+## 2.2.2 — 2026-12-02
+
+Automates npm publishing from GitHub Releases via OIDC Trusted Publishing and cleans up npm tarball exclusions.
+
+- **Automated GitHub Release → npm pipeline (`.github/workflows/release.yml`).** Adds the `publish-npm` job (`id-token: write`, `npm publish --provenance --access public`) triggered automatically on every published GitHub Release after `pack` passes.
+- **Clean npm packaging (`package.json`).** Normalizes `bin` and `repository.url` fields and excludes `__pycache__/`, `*.pyc`, and local benchmark scripts from the published tarball.
+
 ## 2.2.1 — 2026-12-02
 
 Adds a zero-dependency interactive `npx` setup CLI (`npx dsh-lmemory` / `npx github:TinkCarlos/Lmemory`) for multi-agent onboarding, vault initialization, and model strategy selection.
