@@ -1,0 +1,1235 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency interactive npx installer for Lmemory.
+ * Supports multi-selecting coding agents (Pi, Codex, Antigravity, Claude Code, Cursor),
+ * vault initialization, native Rust binary resolution/download with SHA-256 verification,
+ * non-destructive host config wiring with backups, full-history import, and model strategy setup.
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import readline from "node:readline/promises";
+import { fileURLToPath } from "node:url";
+
+const SELF_REAL = fs.realpathSync(fileURLToPath(import.meta.url));
+export const PKG_ROOT = path.resolve(path.dirname(SELF_REAL), "..");
+const REPO_SLUG = "TinkCarlos/Lmemory";
+
+const KNOWN_KEY_VARS = new Map([
+  ["deepseek", "DEEPSEEK_API_KEY"],
+  ["openai", "OPENAI_API_KEY"],
+  ["anthropic", "ANTHROPIC_API_KEY"],
+  ["claude", "ANTHROPIC_API_KEY"],
+  ["gemini", "GEMINI_API_KEY"],
+  ["google", "GEMINI_API_KEY"],
+  ["openrouter", "OPENROUTER_API_KEY"],
+  ["xai", "XAI_API_KEY"],
+  ["grok", "XAI_API_KEY"],
+  ["moonshot", "MOONSHOT_API_KEY"],
+  ["kimi", "MOONSHOT_API_KEY"],
+  ["qwen", "DASHSCOPE_API_KEY"],
+  ["dashscope", "DASHSCOPE_API_KEY"],
+  ["zhipu", "ZHIPUAI_API_KEY"],
+  ["glm", "ZHIPUAI_API_KEY"],
+]);
+
+const I18N = {
+  zh: {
+    banner: "Lmemory 交互式安装向导",
+    selectHostsTitle: "请选择要接入的 Agent 工具（↑/↓ 移动，空格勾选，a 全选，回车确认）",
+    selectHostsPipeHint: "请输入序号（逗号分隔，如 1,3，输入 all 全选，直接回车使用默认已检测项）：",
+    noHostsSelected: "未选择任何 Agent 工具，已取消操作。",
+    vaultPrompt: "请输入记忆库目录（多端共享同一记忆库）",
+    importTitle: "请选择历史对话初始化方式：",
+    importChoices: [
+      "全量导入所选工具的历史对话原文（推荐，纯本地几秒完成，0 模型消耗）",
+      "全量导入 + 调用大模型提炼最近历史会话",
+      "暂不导入历史对话，仅从现在起自动记录新对话",
+    ],
+    distillMaxPrompt: "本次最多提炼多少个最近会话（0 表示不限）",
+    modelTitle: "请选择提炼使用的大模型策略：",
+    modelChoices: [
+      "自动匹配各宿主自身模型 + 失败自动回退（默认推荐，分摊订阅额度）",
+      "指定单一宿主机 CLI 统一提炼",
+      "配置独立 API Key（写入 ~/.dsh-lmemory-keys.env，chmod 600）",
+    ],
+    cliSelectTitle: "请选择要固定使用的宿主机 CLI：",
+    apiKeyPrompt: "请输入 API Key（格式如 DEEPSEEK_API_KEY=sk-...，或直接粘贴 key 值）",
+    apiProviderPrompt: "无法从前缀自动识别服务商，请输入变量名（如 DEEPSEEK_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY）",
+    dryRunNote: "[dry-run] 预演模式：不会修改任何文件。",
+    doneTitle: "安装与初始化完成",
+  },
+  en: {
+    banner: "Lmemory Interactive Setup",
+    selectHostsTitle: "Select agent tools to connect (↑/↓ move, Space toggle, a all, Enter confirm)",
+    selectHostsPipeHint: "Enter numbers (comma-separated, e.g. 1,3, 'all', or Enter for detected defaults):",
+    noHostsSelected: "No agent tools selected; cancelled.",
+    vaultPrompt: "Memory vault directory (shared across all selected agents)",
+    importTitle: "How would you like to initialize conversation history?",
+    importChoices: [
+      "Import full history locally for selected tools (recommended, fast, 0 model calls)",
+      "Import full history + distill recent sessions with an LLM",
+      "Skip past history; record new conversations from now on",
+    ],
+    distillMaxPrompt: "Maximum recent sessions to distill in this initial run (0 = unlimited)",
+    modelTitle: "Choose model strategy for distillation:",
+    modelChoices: [
+      "Auto-match each host's own model + automatic fallback (recommended)",
+      "Pin a single host CLI for all sessions",
+      "Configure an API key (saved chmod 600 to ~/.dsh-lmemory-keys.env)",
+    ],
+    cliSelectTitle: "Choose the host CLI to pin:",
+    apiKeyPrompt: "Enter API key (e.g. DEEPSEEK_API_KEY=sk-... or raw key value)",
+    apiProviderPrompt: "Could not infer provider from prefix; enter env var name (e.g. DEEPSEEK_API_KEY)",
+    dryRunNote: "[dry-run] Preview mode: no files will be modified.",
+    doneTitle: "Setup & initialization complete",
+  },
+};
+
+function readPkgVersion() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8")).version || "2.2.0";
+  } catch {
+    return "2.2.0";
+  }
+}
+
+export function expandTilde(raw, env = process.env) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  if (s === "~") return home;
+  if (s.startsWith("~/") || s.startsWith("~\\")) return path.join(home, s.slice(2));
+  return s;
+}
+
+function getHome(env = process.env) {
+  return env.HOME || env.USERPROFILE || os.homedir();
+}
+
+function detectLang(explicitLang, env = process.env) {
+  if (explicitLang === "zh" || explicitLang === "en") return explicitLang;
+  const raw = (env.LC_ALL || env.LC_MESSAGES || env.LANG || "").trim().toLowerCase();
+  return raw.startsWith("zh") ? "zh" : "en";
+}
+
+function normalizeHostId(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "agy" || s === "antigravity") return "antigravity";
+  if (s === "claude" || s === "claude-code" || s === "claude_code") return "claude";
+  if (s === "codex" || s === "cursor" || s === "pi") return s;
+  return "";
+}
+
+export function parseArgs(argv) {
+  const opts = {
+    apps: null,
+    vault: "",
+    importMode: "",
+    distillMax: 10,
+    modelMode: "",
+    cli: "",
+    apiKey: "",
+    rustBin: "",
+    noDownload: false,
+    dryRun: false,
+    yes: false,
+    lang: "auto",
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    const next = () => (i + 1 < argv.length ? argv[++i] : "");
+    if (a === "-h" || a === "--help") opts.help = true;
+    else if (a === "-y" || a === "--yes") opts.yes = true;
+    else if (a === "--dry-run") opts.dryRun = true;
+    else if (a === "--no-download") opts.noDownload = true;
+    else if (a === "--apps" || a === "--agents") {
+      opts.apps = next()
+        .split(",")
+        .map(normalizeHostId)
+        .filter(Boolean);
+    } else if (a === "--vault") opts.vault = next();
+    else if (a === "--import") opts.importMode = next().toLowerCase();
+    else if (a === "--import-all") opts.importMode = "all";
+    else if (a === "--distill-max") {
+      const n = Number.parseInt(next(), 10);
+      opts.distillMax = Number.isFinite(n) && n >= 0 ? n : 10;
+    } else if (a === "--model-mode") opts.modelMode = next().toLowerCase();
+    else if (a === "--cli") opts.cli = next().trim();
+    else if (a === "--api-key") opts.apiKey = next().trim();
+    else if (a === "--rust-bin") opts.rustBin = next().trim();
+    else if (a === "--lang") opts.lang = next().toLowerCase();
+  }
+  return opts;
+}
+
+function whichSync(binName, env = process.env) {
+  const pathEnv = env.PATH || "";
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const full = path.join(dir, `${binName}${ext}`);
+      try {
+        fs.accessSync(full, fs.constants.X_OK);
+        if (fs.statSync(full).isFile()) return full;
+      } catch {
+        // continue
+      }
+    }
+  }
+  return null;
+}
+
+function readJsonSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const txt = fs.readFileSync(filePath, "utf8").trim();
+    if (!txt) return {};
+    const parsed = JSON.parse(txt);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function backupOnce(filePath, dryRun) {
+  if (dryRun || !fs.existsSync(filePath)) return;
+  const bak = `${filePath}.lmemory-bak`;
+  if (!fs.existsSync(bak)) {
+    fs.copyFileSync(filePath, bak);
+  }
+}
+
+function writeAtomic(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.tmp-${process.pid}`);
+  fs.writeFileSync(tmp, content, "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+function isOursMcpEntry(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  const dump = JSON.stringify(entry);
+  if (dump.includes("mcp_server.py")) return true;
+  const cmd = String(entry.command || "").trim().replace(/\\/g, "/");
+  const base = path.posix.basename(cmd).toLowerCase();
+  const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+  return (base === "lmemory" || base === "lmemory.exe") && args.includes("mcp");
+}
+
+function isOursHookCmd(cmd) {
+  const s = String(cmd || "");
+  return (
+    s.includes("lmemory_capture.py") ||
+    s.includes("lmemory-agy.py") ||
+    /\blmemory(?:\.exe)?\b[^\n]*\b(?:capture|agy-hook)\b/.test(s)
+  );
+}
+
+function hostPaths(home, env = process.env) {
+  const piDir = expandTilde(env.PI_CODING_AGENT_DIR || path.join(home, ".pi", "agent"), env);
+  const codexDir = expandTilde(env.CODEX_HOME || path.join(home, ".codex"), env);
+  const agyDir = path.join(home, ".gemini", "config");
+  const t3Dir = expandTilde(env.T3_DATA_DIR || path.join(home, ".t3"), env);
+  const cursorDir = path.join(home, ".cursor");
+  const claudeDir = path.join(home, ".claude");
+  const claudeJson = path.join(home, ".claude.json");
+  const skillHome = expandTilde(env.LMEMORY_SKILL_HOME || path.join(home, ".agents", "skills", "lmemory"), env);
+  const stateDir = expandTilde(env.LMEMORY_STATE_DIR || path.join(home, ".local", "state", "lmemory"), env);
+  const xdgCfg = expandTilde(env.XDG_CONFIG_HOME || path.join(home, ".config"), env);
+  const vaultFile = expandTilde(env.LMEMORY_VAULT_FILE || path.join(xdgCfg, "lmemory", "vault"), env);
+  const keysEnv = expandTilde(
+    env.LMEMORY_KEYS_ENV ||
+      (fs.existsSync(path.join(home, ".lmemory-keys.env"))
+        ? path.join(home, ".lmemory-keys.env")
+        : path.join(home, ".dsh-lmemory-keys.env")),
+    env
+  );
+  return {
+    piDir,
+    codexDir,
+    agyDir,
+    t3Dir,
+    cursorDir,
+    claudeDir,
+    claudeJson,
+    skillHome,
+    stateDir,
+    vaultFile,
+    keysEnv,
+  };
+}
+
+function codexDirLooksUsed(codexDir) {
+  try {
+    if (!fs.statSync(codexDir).isDirectory()) return false;
+    const entries = fs.readdirSync(codexDir).filter((n) => n !== ".DS_Store");
+    return entries.length > 0 && !(entries.length === 1 && entries[0] === "tmp");
+  } catch {
+    return false;
+  }
+}
+
+export function detectHosts(env = process.env) {
+  const home = getHome(env);
+  const p = hostPaths(home, env);
+  const hasAgy =
+    fs.existsSync(p.agyDir) ||
+    fs.existsSync(path.join(home, ".gemini", "antigravity")) ||
+    Boolean(whichSync("agy", env));
+  const hasPi = fs.existsSync(p.piDir) || Boolean(whichSync("pi", env));
+  const hasCodex = codexDirLooksUsed(p.codexDir) || Boolean(whichSync("codex", env));
+  const hasClaude =
+    fs.existsSync(p.claudeDir) || fs.existsSync(p.claudeJson) || Boolean(whichSync("claude", env));
+  const hasCursor =
+    fs.existsSync(p.cursorDir) ||
+    fs.existsSync(path.join(home, "Library", "Application Support", "Cursor")) ||
+    Boolean(whichSync("cursor-agent", env));
+
+  return [
+    {
+      id: "pi",
+      label: "Pi",
+      detected: hasPi,
+      wired: Boolean(readJsonSafe(path.join(p.piDir, "mcp.json"))?.mcpServers?.lmemory),
+    },
+    {
+      id: "codex",
+      label: "Codex",
+      detected: hasCodex,
+      wired: (() => {
+        try {
+          return fs.readFileSync(path.join(p.codexDir, "config.toml"), "utf8").includes("[mcp_servers.lmemory]");
+        } catch {
+          return false;
+        }
+      })(),
+    },
+    {
+      id: "antigravity",
+      label: "Antigravity",
+      detected: hasAgy,
+      wired: Boolean(readJsonSafe(path.join(p.agyDir, "mcp_config.json"))?.mcpServers?.lmemory),
+    },
+    {
+      id: "claude",
+      label: "Claude Code",
+      detected: hasClaude,
+      wired: Boolean(readJsonSafe(p.claudeJson)?.mcpServers?.lmemory),
+    },
+    {
+      id: "cursor",
+      label: "Cursor",
+      detected: hasCursor,
+      wired: Boolean(readJsonSafe(path.join(p.cursorDir, "mcp.json"))?.mcpServers?.lmemory),
+    },
+  ];
+}
+
+export function detectModelLanes(env = process.env) {
+  const cliChecks = [
+    { id: "pi", label: "pi", bin: whichSync("pi", env) },
+    { id: "agy", label: "agy (Antigravity)", bin: whichSync("agy", env) },
+    { id: "codex", label: "codex", bin: whichSync("codex", env) },
+    { id: "claude", label: "claude", bin: whichSync("claude", env) },
+  ];
+  return cliChecks.filter((c) => Boolean(c.bin));
+}
+
+export function defaultVaultPath(lang, env = process.env) {
+  const home = getHome(env);
+  const p = hostPaths(home, env);
+  if (env.LMEMORY_VAULT) return path.resolve(expandTilde(env.LMEMORY_VAULT, env));
+  if (env.OBSIDIAN_VAULT) return path.resolve(expandTilde(env.OBSIDIAN_VAULT, env));
+  try {
+    if (fs.existsSync(p.vaultFile)) {
+      const first = fs.readFileSync(p.vaultFile, "utf8").split(/\r?\n/)[0]?.trim();
+      if (first) return path.resolve(expandTilde(first, env));
+    }
+  } catch {
+    // ignore
+  }
+  return path.join(home, "Documents", lang === "zh" ? "第二大脑" : "Second Brain");
+}
+
+function copyDirMissingOnly(src, dst) {
+  const added = [];
+  fs.mkdirSync(dst, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (entry.name === ".obsidian" || entry.name === ".DS_Store") continue;
+    const s = path.join(src, entry.name);
+    const d = path.join(dst, entry.name);
+    if (entry.isDirectory()) {
+      added.push(...copyDirMissingOnly(s, d));
+    } else if (!fs.existsSync(d)) {
+      fs.mkdirSync(path.dirname(d), { recursive: true });
+      fs.copyFileSync(s, d);
+      added.push(d);
+    }
+  }
+  return added;
+}
+
+function copyDirOverwriteKeepingAliases(src, dst) {
+  const kept = new Map();
+  const keepNames = ["canonical_sources.psv", "canonical_alias_ledger.jsonl"];
+  const scriptsDst = path.join(dst, "scripts");
+  if (fs.existsSync(scriptsDst)) {
+    for (const f of fs.readdirSync(scriptsDst)) {
+      if (keepNames.includes(f) || /^canonical_sources\..+\.json$/.test(f)) {
+        const fp = path.join(scriptsDst, f);
+        try {
+          if (fs.lstatSync(fp).isFile()) kept.set(f, fs.readFileSync(fp));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  fs.rmSync(dst, { recursive: true, force: true });
+  const copyRec = (from, to) => {
+    fs.mkdirSync(to, { recursive: true });
+    for (const ent of fs.readdirSync(from, { withFileTypes: true })) {
+      if (ent.name === "__pycache__" || ent.name === ".DS_Store") continue;
+      const a = path.join(from, ent.name);
+      const b = path.join(to, ent.name);
+      if (ent.isDirectory()) copyRec(a, b);
+      else {
+        fs.copyFileSync(a, b);
+        if (ent.name.endsWith(".sh") || ent.name.endsWith(".py")) {
+          try {
+            fs.chmodSync(b, 0o755);
+          } catch {
+            // ignore on Windows
+          }
+        }
+      }
+    }
+  };
+  copyRec(src, dst);
+  for (const [name, buf] of kept.entries()) {
+    fs.writeFileSync(path.join(dst, "scripts", name), buf);
+  }
+}
+
+export function initVault(vaultDir, lang, env = process.env, dryRun = false) {
+  const home = getHome(env);
+  const p = hostPaths(home, env);
+  const tmpl = path.join(PKG_ROOT, lang === "zh" ? "template-zh" : "template");
+  const added = [];
+  if (!dryRun) {
+    const srcTmpl = fs.existsSync(tmpl) ? tmpl : path.join(PKG_ROOT, "template");
+    if (fs.existsSync(srcTmpl)) {
+      added.push(...copyDirMissingOnly(srcTmpl, vaultDir));
+    } else {
+      fs.mkdirSync(vaultDir, { recursive: true });
+    }
+    const zonesCfg = path.join(vaultDir, "lmemory-zones.psv");
+    if (!fs.existsSync(zonesCfg) && lang === "en") {
+      const enZones = path.join(PKG_ROOT, "skill", "lmemory", "scripts", "zones_en.psv");
+      if (fs.existsSync(enZones)) fs.copyFileSync(enZones, zonesCfg);
+    }
+    if (!fs.existsSync(p.vaultFile)) {
+      writeAtomic(p.vaultFile, `${vaultDir}\n`);
+    }
+  }
+  return { vaultDir, addedCount: added.length, vaultFile: p.vaultFile };
+}
+
+function releaseAssetName() {
+  if (process.platform === "darwin" && process.arch === "arm64") {
+    return `lmemory-v${readPkgVersion()}-darwin-arm64.tar.gz`;
+  }
+  return "";
+}
+
+async function tryDownloadRustBinary(destBin, env = process.env) {
+  const asset = releaseAssetName();
+  if (!asset) return null;
+  const ver = readPkgVersion();
+  const base = `https://github.com/${REPO_SLUG}/releases/download/v${ver}`;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-dl-"));
+  try {
+    const sumsRes = await fetch(`${base}/SHA256SUMS`);
+    if (!sumsRes.ok) return null;
+    const sumsText = await sumsRes.text();
+    const expectedLine = sumsText
+      .split(/\r?\n/)
+      .find((l) => l.trim().endsWith(` ${asset}`) || l.trim().endsWith(` *${asset}`));
+    const expectedHash = expectedLine ? expectedLine.trim().split(/\s+/)[0].toLowerCase() : "";
+    if (!/^[a-f0-9]{64}$/.test(expectedHash)) return null;
+
+    const binRes = await fetch(`${base}/${asset}`);
+    if (!binRes.ok) return null;
+    const buf = Buffer.from(await binRes.arrayBuffer());
+    const actualHash = crypto.createHash("sha256").update(buf).digest("hex").toLowerCase();
+    if (actualHash !== expectedHash) {
+      throw new Error(`SHA-256 mismatch for ${asset}: expected ${expectedHash}, got ${actualHash}`);
+    }
+
+    const tgzPath = path.join(tmpDir, asset);
+    fs.writeFileSync(tgzPath, buf);
+    const untar = spawnSync("tar", ["-xzf", tgzPath, "-C", tmpDir], { encoding: "utf8" });
+    const extracted = path.join(tmpDir, process.platform === "win32" ? "lmemory.exe" : "lmemory");
+    if (untar.status !== 0 || !fs.existsSync(extracted)) return null;
+    fs.mkdirSync(path.dirname(destBin), { recursive: true });
+    const tmpDest = `${destBin}.tmp-${process.pid}`;
+    fs.copyFileSync(extracted, tmpDest);
+    fs.chmodSync(tmpDest, 0o755);
+    fs.renameSync(tmpDest, destBin);
+    return destBin;
+  } catch {
+    return null;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export async function ensureBinary(opts, env = process.env) {
+  const home = getHome(env);
+  const exeName = process.platform === "win32" ? "lmemory.exe" : "lmemory";
+  const localBin = path.join(home, ".local", "bin", exeName);
+  const directCandidates = [
+    opts.rustBin ? expandTilde(opts.rustBin, env) : "",
+    env.LMEMORY_RUST_BIN ? expandTilde(env.LMEMORY_RUST_BIN, env) : "",
+    path.join(PKG_ROOT, "target", "release", exeName),
+    localBin,
+  ].filter(Boolean);
+
+  for (const cand of directCandidates) {
+    try {
+      if (fs.statSync(cand).isFile()) {
+        fs.accessSync(cand, fs.constants.X_OK);
+        if (cand !== localBin && !opts.dryRun) {
+          fs.mkdirSync(path.dirname(localBin), { recursive: true });
+          const tmp = `${localBin}.tmp-${process.pid}`;
+          fs.copyFileSync(cand, tmp);
+          fs.chmodSync(tmp, 0o755);
+          fs.renameSync(tmp, localBin);
+          return { mode: "rust", bin: localBin, source: cand };
+        }
+        return { mode: "rust", bin: cand, source: cand };
+      }
+    } catch {
+      // continue
+    }
+  }
+
+  if (!opts.noDownload && !opts.dryRun) {
+    const dl = await tryDownloadRustBinary(localBin, env);
+    if (dl) return { mode: "rust", bin: dl, source: "github-release" };
+  }
+
+  const py = whichSync("python3", env) || whichSync("python", env) || "python3";
+  return { mode: "python", bin: py, source: "python-fallback" };
+}
+
+function upsertJsonMcp(cfgPath, vaultDir, engine, stateDir, dryRun) {
+  const parsed = readJsonSafe(cfgPath);
+  if (parsed === null) {
+    return { status: "skipped-invalid-json", file: cfgPath };
+  }
+  const servers = parsed.mcpServers;
+  if (servers !== undefined && (typeof servers !== "object" || Array.isArray(servers))) {
+    return { status: "skipped-invalid-schema", file: cfgPath };
+  }
+  const nextServers = { ...(servers || {}) };
+  if (nextServers.lmemory !== undefined && !isOursMcpEntry(nextServers.lmemory)) {
+    return { status: "skipped-foreign-entry", file: cfgPath };
+  }
+  const existingEnv =
+    nextServers.lmemory && typeof nextServers.lmemory.env === "object" ? nextServers.lmemory.env : {};
+  const mcpEntry =
+    engine.mode === "rust"
+      ? {
+          command: engine.bin,
+          args: ["--vault", vaultDir, "mcp"],
+          env: { ...existingEnv, LMEMORY_STATE_DIR: stateDir },
+        }
+      : {
+          command: engine.bin,
+          args: [engine.mcpScript, "--vault", vaultDir],
+          env: { ...existingEnv, LMEMORY_STATE_DIR: stateDir },
+        };
+  // Preserve exposure/toolExposure if user had them (e.g. Pi)
+  if (nextServers.lmemory?.exposure !== undefined) mcpEntry.exposure = nextServers.lmemory.exposure;
+  if (nextServers.lmemory?.toolExposure !== undefined) {
+    mcpEntry.toolExposure = nextServers.lmemory.toolExposure;
+  }
+
+  if (!dryRun) {
+    backupOnce(cfgPath, dryRun);
+    nextServers.lmemory = mcpEntry;
+    parsed.mcpServers = nextServers;
+    writeAtomic(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`);
+  }
+  return { status: "ok", file: cfgPath };
+}
+
+function upsertCodexToml(cfgPath, vaultDir, engine, stateDir, dryRun) {
+  let raw = "";
+  try {
+    if (fs.existsSync(cfgPath)) raw = fs.readFileSync(cfgPath, "utf8");
+  } catch {
+    return { status: "skipped-read-error", file: cfgPath };
+  }
+  const lines = raw.split(/\r?\n/);
+  const kept = [];
+  let skipping = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const hdr = trimmed.match(/^\[([^\]]+)\]$/);
+    if (hdr) {
+      const name = hdr[1].trim();
+      skipping = name === "mcp_servers.lmemory" || name.startsWith("mcp_servers.lmemory.");
+    }
+    if (!skipping) kept.push(line);
+  }
+  const cmd = engine.bin;
+  const argsArr =
+    engine.mode === "rust"
+      ? ["--vault", vaultDir, "mcp"]
+      : [engine.mcpScript, "--vault", vaultDir];
+  const block = [
+    "[mcp_servers.lmemory]",
+    `command = ${JSON.stringify(cmd)}`,
+    `args = [${argsArr.map((a) => JSON.stringify(a)).join(", ")}]`,
+    "",
+    "[mcp_servers.lmemory.env]",
+    `LMEMORY_STATE_DIR = ${JSON.stringify(stateDir)}`,
+  ].join("\n");
+  const body = kept.join("\n").trimEnd();
+  const nextRaw = body ? `${body}\n\n${block}\n` : `${block}\n`;
+  if (!dryRun) {
+    backupOnce(cfgPath, dryRun);
+    writeAtomic(cfgPath, nextRaw);
+  }
+  return { status: "ok", file: cfgPath };
+}
+
+function upsertCodexOrCursorHooks(appId, cfgPath, engine, dryRun) {
+  const parsed = readJsonSafe(cfgPath);
+  if (parsed === null) return { status: "skipped-invalid-json", file: cfgPath };
+  if (parsed.hooks !== undefined && (typeof parsed.hooks !== "object" || Array.isArray(parsed.hooks))) {
+    return { status: "skipped-invalid-schema", file: cfgPath };
+  }
+  if (appId === "codex") {
+    const extraKeys = Object.keys(parsed).filter((k) => k !== "hooks" && k !== "description");
+    if (extraKeys.length > 0) return { status: "skipped-incompatible-codex-shape", file: cfgPath };
+  } else {
+    parsed.version = parsed.version || 1;
+  }
+
+  const hooks = { ...(parsed.hooks || {}) };
+  for (const ev of Object.keys(hooks)) {
+    const arr = hooks[ev];
+    if (!Array.isArray(arr)) continue;
+    const filtered = [];
+    for (const item of arr) {
+      if (appId === "codex" && item && typeof item === "object" && Array.isArray(item.hooks)) {
+        const inner = item.hooks.filter((h) => !isOursHookCmd(h?.command));
+        if (inner.length > 0) filtered.push({ ...item, hooks: inner });
+      } else if (!isOursHookCmd(item?.command)) {
+        filtered.push(item);
+      }
+    }
+    if (filtered.length > 0) hooks[ev] = filtered;
+    else delete hooks[ev];
+  }
+
+  const events =
+    appId === "codex"
+      ? [
+          ["SessionStart", "start", 10],
+          ["UserPromptSubmit", "prompt", 10],
+          ["Stop", "turn", 5],
+          ["SessionEnd", "end", 3],
+        ]
+      : [
+          ["sessionStart", "start", 10],
+          ["beforeSubmitPrompt", "prompt", 10],
+          ["stop", "turn", 5],
+          ["sessionEnd", "end", 5],
+        ];
+  const quoteArg = (a) => (/[^A-Za-z0-9_./:-]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
+  for (const [ev, sub, timeout] of events) {
+    const cmd =
+      engine.mode === "rust"
+        ? [engine.bin, "capture", sub, "--agent", appId].map(quoteArg).join(" ")
+        : [engine.bin, engine.captureScript, sub, "--agent", appId].map(quoteArg).join(" ");
+    const entry = appId === "codex" ? { hooks: [{ type: "command", command: cmd, timeout }] } : { command: cmd, timeout };
+    hooks[ev] = [...(Array.isArray(hooks[ev]) ? hooks[ev] : []), entry];
+  }
+
+  if (!dryRun) {
+    backupOnce(cfgPath, dryRun);
+    parsed.hooks = hooks;
+    writeAtomic(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`);
+  }
+  return { status: "ok", file: cfgPath };
+}
+
+function upsertAntigravityHooks(cfgPath, engine, agyAdapterDst, dryRun) {
+  const parsed = readJsonSafe(cfgPath);
+  if (parsed === null) return { status: "skipped-invalid-json", file: cfgPath };
+  const quoteArg = (a) => (/[^A-Za-z0-9_./:-]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
+  const mkCmd = (sub) =>
+    engine.mode === "rust"
+      ? [engine.bin, "agy-hook", sub].map(quoteArg).join(" ")
+      : [engine.bin, agyAdapterDst, sub].map(quoteArg).join(" ");
+  const entry = {
+    SessionStart: [{ type: "command", command: mkCmd("start"), timeout: 10 }],
+    PreInvocation: [{ type: "command", command: mkCmd("prompt"), timeout: 10 }],
+    Stop: [{ type: "command", command: mkCmd("stop"), timeout: 5 }],
+  };
+  if (!dryRun) {
+    backupOnce(cfgPath, dryRun);
+    parsed.lmemory = entry;
+    writeAtomic(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`);
+  }
+  return { status: "ok", file: cfgPath };
+}
+
+function syncSymlinkOrCopySkill(srcSkillDir, dstSkillDir, dryRun) {
+  if (dryRun) return;
+  fs.mkdirSync(path.dirname(dstSkillDir), { recursive: true });
+  try {
+    const st = fs.lstatSync(dstSkillDir);
+    if (st.isSymbolicLink() && fs.readlinkSync(dstSkillDir) === srcSkillDir) return;
+    fs.rmSync(dstSkillDir, { recursive: true, force: true });
+  } catch {
+    // not present
+  }
+  try {
+    fs.symlinkSync(srcSkillDir, dstSkillDir);
+  } catch {
+    copyDirOverwriteKeepingAliases(srcSkillDir, dstSkillDir);
+  }
+}
+
+export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = false) {
+  const home = getHome(env);
+  const p = hostPaths(home, env);
+  const notes = [];
+
+  if (hostId === "pi") {
+    const r = upsertJsonMcp(path.join(p.piDir, "mcp.json"), vaultDir, engine, p.stateDir, dryRun);
+    notes.push(r.status);
+    syncSymlinkOrCopySkill(p.skillHome, path.join(p.piDir, "skills", "lmemory"), dryRun);
+    return { host: hostId, ...r, details: notes };
+  }
+
+  if (hostId === "antigravity") {
+    const mcpR = upsertJsonMcp(path.join(p.agyDir, "mcp_config.json"), vaultDir, engine, p.stateDir, dryRun);
+    const adapterSrc = path.join(PKG_ROOT, "extras", "antigravity", "lmemory-agy.py");
+    const adapterDst = path.join(p.agyDir, "hooks", "lmemory-agy.py");
+    if (!dryRun && fs.existsSync(adapterSrc)) {
+      fs.mkdirSync(path.dirname(adapterDst), { recursive: true });
+      fs.copyFileSync(adapterSrc, adapterDst);
+      try {
+        fs.chmodSync(adapterDst, 0o755);
+      } catch {
+        // ignore
+      }
+    }
+    const hooksR = upsertAntigravityHooks(path.join(p.agyDir, "hooks.json"), engine, adapterDst, dryRun);
+    const skillSrc = path.join(PKG_ROOT, "plugin", "skills", "lmemory", "SKILL.md");
+    const skillDst = path.join(p.agyDir, "skills", "lmemory", "SKILL.md");
+    if (!dryRun && fs.existsSync(skillSrc)) {
+      writeAtomic(skillDst, fs.readFileSync(skillSrc, "utf8"));
+    }
+    // Also wire T3 Code Antigravity provider dirs if present
+    const t3Agy = path.join(p.t3Dir, "userdata", "providers", "antigravity");
+    if (fs.existsSync(t3Agy)) {
+      for (const ent of fs.readdirSync(t3Agy, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        const cfgDir = path.join(t3Agy, ent.name, "config");
+        if (fs.existsSync(cfgDir)) {
+          upsertJsonMcp(path.join(cfgDir, "mcp_config.json"), vaultDir, engine, p.stateDir, dryRun);
+          upsertAntigravityHooks(path.join(cfgDir, "hooks.json"), engine, adapterDst, dryRun);
+        }
+      }
+    }
+    return { host: hostId, status: mcpR.status, hooks: hooksR.status, file: mcpR.file };
+  }
+
+  if (hostId === "codex") {
+    const mcpR = upsertCodexToml(path.join(p.codexDir, "config.toml"), vaultDir, engine, p.stateDir, dryRun);
+    const hooksR = upsertCodexOrCursorHooks("codex", path.join(p.codexDir, "hooks.json"), engine, dryRun);
+    return { host: hostId, status: mcpR.status, hooks: hooksR.status, file: mcpR.file };
+  }
+
+  if (hostId === "claude") {
+    const mcpR = upsertJsonMcp(p.claudeJson, vaultDir, engine, p.stateDir, dryRun);
+    return { host: hostId, ...mcpR };
+  }
+
+  if (hostId === "cursor") {
+    const mcpR = upsertJsonMcp(path.join(p.cursorDir, "mcp.json"), vaultDir, engine, p.stateDir, dryRun);
+    const hooksR = upsertCodexOrCursorHooks("cursor", path.join(p.cursorDir, "hooks.json"), engine, dryRun);
+    const ruleSrc = path.join(PKG_ROOT, "extras", "cursor", "lmemory.mdc");
+    const askSrc = path.join(PKG_ROOT, "extras", "cursor", "lmemory-ask-product.mdc");
+    const ruleDst = expandTilde(env.LMEMORY_CURSOR_RULE || path.join(p.cursorDir, "rules", "lmemory.mdc"), env);
+    const askDst = expandTilde(
+      env.LMEMORY_ASK_RULE || path.join(p.cursorDir, "rules", "lmemory-ask-product.mdc"),
+      env
+    );
+    if (!dryRun) {
+      if (fs.existsSync(ruleSrc)) writeAtomic(ruleDst, fs.readFileSync(ruleSrc, "utf8"));
+      if (fs.existsSync(askSrc)) writeAtomic(askDst, fs.readFileSync(askSrc, "utf8"));
+    }
+    return { host: hostId, status: mcpR.status, hooks: hooksR.status, file: mcpR.file };
+  }
+
+  return { host: hostId, status: "unknown" };
+}
+
+export function inferKeyPair(rawInput, providerHint = "") {
+  const s = String(rawInput || "").trim();
+  if (!s) return null;
+  const eq = s.indexOf("=");
+  if (eq > 0) {
+    const k = s.slice(0, eq).trim().replace(/^export\s+/i, "").toUpperCase();
+    const v = s.slice(eq + 1).trim().replace(/^['"]|['"]$/g, "");
+    if (/^[A-Z][A-Z0-9_]+$/.test(k) && v) return [k, v];
+  }
+  if (s.startsWith("sk-ant-")) return ["ANTHROPIC_API_KEY", s];
+  if (s.startsWith("sk-or-")) return ["OPENROUTER_API_KEY", s];
+  if (s.startsWith("AIza")) return ["GEMINI_API_KEY", s];
+  if (s.startsWith("xai-")) return ["XAI_API_KEY", s];
+  if (s.startsWith("gsk_")) return ["GROQ_API_KEY", s];
+  if (s.startsWith("sk-proj-")) return ["OPENAI_API_KEY", s];
+  const hint = KNOWN_KEY_VARS.get(String(providerHint || "").trim().toLowerCase()) || providerHint.trim().toUpperCase();
+  if (/^[A-Z][A-Z0-9_]+$/.test(hint)) return [hint, s];
+  return null;
+}
+
+export function mergeKeysEnv(keysFilePath, updates, dryRun = false) {
+  if (!updates || Object.keys(updates).length === 0) return;
+  if (dryRun) return;
+  let existingLines = [];
+  if (fs.existsSync(keysFilePath)) {
+    existingLines = fs.readFileSync(keysFilePath, "utf8").split(/\r?\n/);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const line of existingLines) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]+)\s*=/);
+    if (m && Object.prototype.hasOwnProperty.call(updates, m[1])) {
+      const k = m[1];
+      if (!seen.has(k)) {
+        out.push(`${k}=${updates[k]}`);
+        seen.add(k);
+      }
+    } else if (line !== "" || out.length > 0) {
+      out.push(line);
+    }
+  }
+  for (const [k, v] of Object.entries(updates)) {
+    if (!seen.has(k)) out.push(`${k}=${v}`);
+  }
+  const body = `${out.join("\n").replace(/\n+$/, "")}\n`;
+  fs.mkdirSync(path.dirname(keysFilePath), { recursive: true });
+  const tmp = path.join(path.dirname(keysFilePath), `.${path.basename(keysFilePath)}.tmp-${process.pid}`);
+  fs.writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, keysFilePath);
+  fs.chmodSync(keysFilePath, 0o600);
+}
+
+function createLineReader(isTty) {
+  if (isTty) {
+    return {
+      async ask(prompt) {
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        try {
+          return (await rl.question(prompt)).trim();
+        } finally {
+          rl.close();
+        }
+      },
+      close() {},
+    };
+  }
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const queue = [];
+  const waiters = [];
+  let closed = false;
+  rl.on("line", (line) => {
+    if (waiters.length > 0) waiters.shift()(line.trim());
+    else queue.push(line.trim());
+  });
+  rl.on("close", () => {
+    closed = true;
+    while (waiters.length > 0) waiters.shift()("");
+  });
+  return {
+    ask(prompt) {
+      process.stdout.write(prompt);
+      if (queue.length > 0) return Promise.resolve(queue.shift());
+      if (closed) return Promise.resolve("");
+      return new Promise((resolve) => waiters.push(resolve));
+    },
+    close() {
+      rl.close();
+    },
+  };
+}
+
+async function promptMultiSelect(title, pipeHint, items, isTty, reader) {
+  if (!isTty) {
+    console.log(`\n${title}`);
+    items.forEach((it, idx) => {
+      const tag = it.detected ? " [detected*]" : "";
+      console.log(`  ${idx + 1}. ${it.label}${tag}`);
+    });
+    const ans = await reader.ask(`${pipeHint} `);
+    if (!ans) return items.filter((it) => it.selected).map((it) => it.id);
+    if (ans.toLowerCase() === "all") return items.map((it) => it.id);
+    const picked = new Set();
+    for (const tok of ans.split(/[,\s]+/)) {
+      const n = Number.parseInt(tok, 10);
+      if (n >= 1 && n <= items.length) picked.add(items[n - 1].id);
+      else {
+        const norm = normalizeHostId(tok);
+        if (norm) picked.add(norm);
+      }
+    }
+    return [...picked];
+  }
+
+  return new Promise((resolve) => {
+    let cursor = 0;
+    const state = items.map((it) => ({ ...it }));
+    const render = (first = false) => {
+      if (!first) process.stdout.write(`\x1b[${state.length + 1}A`);
+      process.stdout.write(`\x1b[2K${title}\n`);
+      state.forEach((it, idx) => {
+        const ptr = idx === cursor ? ">" : " ";
+        const box = it.selected ? "[x]" : "[ ]";
+        const tag = it.detected ? " (detected)" : "";
+        process.stdout.write(`\x1b[2K${ptr} ${box} ${it.label}${tag}\n`);
+      });
+    };
+    render(true);
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.setEncoding("utf8");
+    const onData = (key) => {
+      if (key === "\u0003") {
+        process.stdin.setRawMode(false);
+        process.stdin.pause();
+        process.stdin.removeListener("data", onData);
+        process.exit(130);
+      } else if (key === "\r" || key === "\n") {
+        process.stdin.setRawMode(false);
+        process.stdin.pause();
+        process.stdin.removeListener("data", onData);
+        resolve(state.filter((it) => it.selected).map((it) => it.id));
+      } else if (key === "\x1b[A" || key === "k") {
+        cursor = (cursor - 1 + state.length) % state.length;
+        render(false);
+      } else if (key === "\x1b[B" || key === "j") {
+        cursor = (cursor + 1) % state.length;
+        render(false);
+      } else if (key === " ") {
+        state[cursor].selected = !state[cursor].selected;
+        render(false);
+      } else if (key === "a" || key === "A") {
+        const allOn = state.every((it) => it.selected);
+        state.forEach((it) => {
+          it.selected = !allOn;
+        });
+        render(false);
+      }
+    };
+    process.stdin.on("data", onData);
+  });
+}
+
+async function promptSingleSelect(title, choices, defaultIdx = 0, reader) {
+  console.log(`\n${title}`);
+  choices.forEach((c, idx) => {
+    const defMark = idx === defaultIdx ? " *" : "";
+    console.log(`  ${idx + 1}. ${c}${defMark}`);
+  });
+  const ans = await reader.ask(`[1-${choices.length}, default ${defaultIdx + 1}]: `);
+  const n = Number.parseInt(ans, 10);
+  if (n >= 1 && n <= choices.length) return n - 1;
+  return defaultIdx;
+}
+
+async function promptText(question, defaultVal = "", reader) {
+  const suffix = defaultVal ? ` [${defaultVal}]` : "";
+  const ans = await reader.ask(`${question}${suffix}: `);
+  return ans || defaultVal;
+}
+
+export async function runInstaller(opts, env = process.env) {
+  const lang = detectLang(opts.lang, env);
+  const t = I18N[lang];
+  const home = getHome(env);
+  const p = hostPaths(home, env);
+  const isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  const reader = opts.yes ? null : createLineReader(isTty);
+
+  try {
+    console.log(`\n=== ${t.banner} (v${readPkgVersion()}) ===`);
+    if (opts.dryRun) console.log(t.dryRunNote);
+
+    const detected = detectHosts(env);
+    let selectedHosts = opts.apps;
+    if (!selectedHosts) {
+      const anyDetected = detected.some((d) => d.detected);
+      const items = detected.map((d) => ({
+        ...d,
+        selected: anyDetected ? d.detected : ["pi", "codex", "antigravity"].includes(d.id),
+      }));
+      if (opts.yes) {
+        selectedHosts = items.filter((it) => it.selected).map((it) => it.id);
+      } else {
+        selectedHosts = await promptMultiSelect(t.selectHostsTitle, t.selectHostsPipeHint, items, isTty, reader);
+      }
+    }
+    if (!selectedHosts || selectedHosts.length === 0) {
+      console.log(t.noHostsSelected);
+      return { status: "cancelled", hosts: [] };
+    }
+
+    const defVault = defaultVaultPath(lang, env);
+    const vaultDir = path.resolve(
+      expandTilde(opts.vault || (opts.yes ? defVault : await promptText(t.vaultPrompt, defVault, reader)), env)
+    );
+
+    let importMode = opts.importMode;
+    if (!importMode) {
+      if (opts.yes) {
+        importMode = "all";
+      } else {
+        const idx = await promptSingleSelect(t.importTitle, t.importChoices, 0, reader);
+        importMode = idx === 0 ? "all" : idx === 1 ? "distill" : "none";
+      }
+    }
+
+    let distillMax = opts.distillMax;
+    let modelMode = opts.modelMode || "auto";
+    let pinnedCli = opts.cli || "";
+    let keyUpdate = {};
+
+    if (importMode === "distill") {
+      if (!opts.yes && !opts.importMode) {
+        const rawMax = await promptText(t.distillMaxPrompt, String(distillMax), reader);
+        const n = Number.parseInt(rawMax, 10);
+        if (Number.isFinite(n) && n >= 0) distillMax = n;
+      }
+      const lanes = detectModelLanes(env);
+      if (!opts.modelMode && !opts.yes && !opts.cli && !opts.apiKey) {
+        const mIdx = await promptSingleSelect(t.modelTitle, t.modelChoices, 0, reader);
+        modelMode = mIdx === 0 ? "auto" : mIdx === 1 ? "cli" : "api";
+      } else if (opts.cli) {
+        modelMode = "cli";
+      } else if (opts.apiKey) {
+        modelMode = "api";
+      }
+
+      if (modelMode === "cli") {
+        if (!pinnedCli && lanes.length > 0 && !opts.yes) {
+          const cIdx = await promptSingleSelect(
+            t.cliSelectTitle,
+            lanes.map((l) => l.label),
+            0,
+            reader
+          );
+          pinnedCli = lanes[cIdx]?.id || lanes[0].id;
+        } else if (!pinnedCli && lanes.length > 0) {
+          pinnedCli = lanes[0].id;
+        }
+        if (pinnedCli) keyUpdate.LMEMORY_LEARN_CLI = pinnedCli;
+      } else if (modelMode === "api") {
+        let rawKey = opts.apiKey;
+        if (!rawKey && !opts.yes) {
+          rawKey = await promptText(t.apiKeyPrompt, "", reader);
+        }
+        let pair = inferKeyPair(rawKey);
+        if (!pair && rawKey && !opts.yes) {
+          const prov = await promptText(t.apiProviderPrompt, "DEEPSEEK_API_KEY", reader);
+          pair = inferKeyPair(rawKey, prov);
+        }
+        if (pair) {
+          keyUpdate[pair[0]] = pair[1];
+        }
+      }
+    }
+    reader?.close();
+
+    // Install persistent skill files first (never point configs to ephemeral _npx cache)
+    if (!opts.dryRun) {
+      const skillSrc = path.join(PKG_ROOT, "skill", "lmemory");
+      if (fs.existsSync(skillSrc)) {
+        copyDirOverwriteKeepingAliases(skillSrc, p.skillHome);
+      }
+    }
+
+    const engine = await ensureBinary(opts, env);
+    if (engine.mode === "python") {
+      engine.mcpScript = path.join(p.skillHome, "scripts", "mcp_server.py");
+      engine.captureScript = path.join(p.skillHome, "scripts", "lmemory_capture.py");
+    }
+
+    const vaultRes = initVault(vaultDir, lang, env, opts.dryRun);
+    mergeKeysEnv(p.keysEnv, keyUpdate, opts.dryRun);
+
+    const wired = selectedHosts.map((h) => wireHost(h, vaultDir, engine, env, opts.dryRun));
+
+    let importResult = { import: opts.dryRun ? "dry-run" : "skipped" };
+    let doctorOutput = "";
+
+    if (!opts.dryRun) {
+      const childEnv = {
+        ...env,
+        HOME: home,
+        LMEMORY_VAULT: vaultDir,
+        OBSIDIAN_VAULT: vaultDir,
+        LMEMORY_STATE_DIR: p.stateDir,
+        LMEMORY_KEYS_ENV: p.keysEnv,
+        LMEMORY_VAULT_FILE: p.vaultFile,
+        LMEMORY_SKILL_HOME: p.skillHome,
+      };
+
+      if (engine.mode === "rust") {
+        const baseImportArgs = ["--vault", vaultDir, "import"];
+        if (importMode === "none") {
+          const stateImportPath = path.join(p.stateDir, "import.json");
+          let st = readJsonSafe(stateImportPath) || {};
+          st = {
+            ...st,
+            consent: true,
+            distill: false,
+            overlap: st.overlap || "link",
+            at: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+          };
+          writeAtomic(stateImportPath, `${JSON.stringify(st, null, 2)}\n`);
+          importResult = { import: "consent-only", pages: 0 };
+        } else {
+          baseImportArgs.push("--all", "--agents", selectedHosts.join(","), "--consent");
+          if (importMode === "distill") {
+            baseImportArgs.push("--distill", "--distill-max", String(distillMax));
+            if (modelMode === "cli" && pinnedCli) baseImportArgs.push("--cli", pinnedCli);
+          } else {
+            baseImportArgs.push("--local");
+          }
+          const imp = spawnSync(engine.bin, baseImportArgs, {
+            env: childEnv,
+            encoding: "utf8",
+            timeout: 600_000,
+          });
+          const lastLine = (imp.stdout || "").trim().split(/\r?\n/).pop() || "{}";
+          try {
+            importResult = JSON.parse(lastLine);
+          } catch {
+            importResult = { import: imp.status === 0 ? "done" : "error", raw: lastLine };
+          }
+        }
+
+        spawnSync(engine.bin, ["--vault", vaultDir, "recall", "--rebuild"], {
+          env: { ...childEnv, LMEMORY_NO_QUERY_LOG: "1" },
+          encoding: "utf8",
+          timeout: 120_000,
+        });
+
+        const doc = spawnSync(engine.bin, ["--vault", vaultDir, "doctor"], {
+          env: { ...childEnv, LMEMORY_NO_QUERY_LOG: "1" },
+          encoding: "utf8",
+          timeout: 60_000,
+        });
+        doctorOutput = (doc.stdout || "").trim();
+      } else {
+        const importPy = path.join(p.skillHome, "scripts", "import_sessions.py");
+        if (importMode !== "none" && fs.existsSync(importPy)) {
+          const pyArgs = [importPy, "--vault", vaultDir, "--consent"];
+          if (importMode === "distill") pyArgs.push("--distill", "--distill-max", String(distillMax));
+          else pyArgs.push("--local");
+          const imp = spawnSync(engine.bin, pyArgs, { env: childEnv, encoding: "utf8", timeout: 600_000 });
+          const lastLine = (imp.stdout || "").trim().split(/\r?\n/).pop() || "{}";
+          try {
+            importResult = JSON.parse(lastLine);
+          } catch {
+            importResult = { import: imp.status === 0 ? "done" : "error" };
+          }
+        }
+      }
+    }
+
+    const summary = {
+      status: opts.dryRun ? "dry-run" : "done",
+      engine: { mode: engine.mode, bin: engine.bin },
+      vault: vaultDir,
+      vaultAdded: vaultRes.addedCount,
+      hosts: wired,
+      importMode,
+      modelMode,
+      pinnedCli: pinnedCli || null,
+      importResult,
+    };
+
+    console.log(`\n=== ${t.doneTitle} ===`);
+    console.log(JSON.stringify(summary, null, 2));
+    if (doctorOutput) console.log(`\n${doctorOutput}`);
+    return summary;
+  } finally {
+    reader?.close();
+  }
+}
+
+function printHelp() {
+  console.log(`dsh-lmemory v${readPkgVersion()} — Interactive Lmemory installer
+
+USAGE:
+  npx dsh-lmemory [OPTIONS]
+  npx github:${REPO_SLUG} [OPTIONS]
+
+OPTIONS:
+  --apps <list>        Comma-separated agents: pi,codex,antigravity,claude,cursor
+  --vault <path>       Memory vault path (default: ~/Documents/第二大脑 or ~/Documents/Second Brain)
+  --import <mode>      all | distill | none (default: interactive prompt, or 'all' with --yes)
+  --distill-max <N>    Max recent sessions to distill on init (0 = unlimited, default: 10)
+  --model-mode <mode>  auto | cli | api (default: auto per-host matching + fallback)
+  --cli <name>         Pin a single host CLI when --model-mode cli (pi, agy, codex, claude)
+  --api-key <K=V>      API key pair for --model-mode api (saved chmod 600, never echoed)
+  --rust-bin <path>    Use a specific native lmemory binary
+  --no-download        Skip GitHub Release binary download if local binary missing
+  --lang <zh|en>       Prompt & template language (default: auto)
+  --dry-run            Preview actions without writing files
+  -y, --yes            Non-interactive mode using detected hosts & defaults
+  -h, --help           Show this help message`);
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+  await runInstaller(opts, process.env);
+}
+
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(path.resolve(process.argv[1])) === SELF_REAL;
+  } catch {
+    return false;
+  }
+})();
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error(err?.message || String(err));
+    process.exit(1);
+  });
+}

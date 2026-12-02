@@ -1,6 +1,7 @@
 # Lmemory 接口文档（CLI / MCP / HTTP / Hooks）
 
 ## 版本记录
+- `v2.2.4-dev / 20261202-npx-interactive-installer` → `2026-12-02 12:36 +08:00` → 新增零依赖 Node ESM 交互式 `npx` 安装入口 `bin/lmemory-install.mjs`（`package.json` 注册 `dsh-lmemory` / `lmemory-install`），支持 Pi/Codex/Antigravity/Claude/Cursor 探测多选、记忆库初始化、Rust 二进制复用/下载校验/Python 回退、全量导入及提炼模型策略（`auto` / `cli` / `api`） → `npx dsh-lmemory` → 基于本仓库
 - `v2.2.3-rust / 20261202-pi-codex-agy-full-import-distill` → `2026-12-02 11:15 +08:00` → 补齐 `lmemory import` 全量历史参数（`--all`/`--all-history`/`--days 0`、`--agent`/`--agents`、`--distill-max 0`）与 `pi-backfill` 统一管道，打通 `pi`/`codex`/`agy`（Antigravity）宿主机 CLI 探活、无工具/只读调用、防污染注入、错误输出识别及多通道自动回退 → `import` / `pi-backfill` / `llm` / `doctor` → 基于本仓库
 - `v2.2.2-rust / 20261202-recall-4-tweaks-retest13` → `2026-12-02 09:45 +08:00` → 为 MCP `lmemory_ask` 增加 `question` 参数别名（兼容客户端无 `required:["query"]` 前置拦截及 HTTP `q_sha256` 日志哈希，保持紧凑 Schema 全组合 `<=1500` 字节）并同步 `recall_note` 泛词过滤说明 → `mcp` / `recall` → 用户确认实施 4 项检索与 MCP 微调 → 基于本仓库
 - `v2.2.1-rust / 20261201-cross-tool-eval-fixes` → `2026-12-01 20:25 +08:00` → 同步紧凑回执 `open_page` 回读指引、紧凑 MCP Schema 提示与钩子防污染环境变量门禁 → `route` / `mcp` / `capture` / `agy-hook` → 用户确认修复跨工具 2,000 题实测发现的全部问题 → 基于本仓库

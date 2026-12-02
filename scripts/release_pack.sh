@@ -37,7 +37,8 @@ for doc in "$ROOT/README.md" "$ROOT/README.zh.md" "$ROOT"/docs/*.md; do
 done
 # 发布包里要有一行安装真正会跑的东西
 LIST=$(python3 -c 'import sys, tarfile; print("\n".join(tarfile.open(sys.argv[1]).getnames()))' "dsh-lmemory-$VER.tgz")  # bsdtar 会转义中文名
-for need in package/scripts/bootstrap.py package/scripts/install.sh package/scripts/uninstall.sh package/scripts/lmemory package/scripts/lmemory_run.py \
+for need in package/bin/lmemory-install.mjs package/scripts/bootstrap.py package/scripts/install.sh package/scripts/uninstall.sh package/scripts/lmemory package/scripts/lmemory_run.py \
+            package/extras/antigravity/lmemory-agy.py \
             package/skill/lmemory/scripts/route_knowledge.sh package/skill/lmemory/scripts/mcp_server.py \
             package/skill/lmemory/scripts/zones_en.psv package/sdk/lmemory/cli.py package/sdk/lmemory/doctor.py \
             package/skill/lmemory/scripts/associate.py package/skill/lmemory/scripts/cocite.py \

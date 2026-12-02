@@ -1,6 +1,7 @@
 # Lmemory 现有功能与回归清单
 
 ## 版本记录
+- `v2.2.4-dev / 20261202-npx-interactive-installer` → `2026-12-02 12:36 +08:00` → 新增 `REG-17`（零依赖 `npx` 安装器 `bin/lmemory-install.mjs`，覆盖 `realpath` 软链入口、5 端探测多选与 `.lmemory-bak` 备份、管道/TTY 交互输入、`chmod 600` 密钥合并与隔离 `HOME` 实测） → 基于本仓库
 - `v2.2.3-rust / 20261202-pi-codex-agy-full-import-distill` → `2026-12-02 11:15 +08:00` → 新增 `REG-15`–`REG-16`（Pi v3 tree JSONL 解析与 `--all`/`--agents` 全量导入及 `pi`/`codex`/`agy` 无工具只读探活、402/ConnectionRefused 错误拦截与自动回退；补全 `read_antigravity_transcript` 末尾 turn 先 flush 再检 `is_eval_prompt_text`） → 基于本仓库
 - `v2.2.2-rust / 20261202-recall-4-tweaks-retest13` → `2026-12-02 09:45 +08:00` → 新增 `REG-11`–`REG-14`（`strong_count>=6` 口语追问 Stage C 救援、显式历史日期对齐与 `supersedes` 软降权、`recall_note` 泛时间/疑问词及跨词桥接伪双字过滤、`lmemory_ask` `question` 参数别名）及 `Q0326` 题库终稿对齐 → 基于本仓库
 - `v2.2.1-rust / 20261201-cross-tool-eval-fixes` → `2026-12-01 20:25 +08:00` → 新增跨工具实测暴露的 `REG-07`–`REG-10`（并发连接锁、无头评测防污染、多轮回答技术锚点加权、紧凑回执 `open_page` 指引）修复与回归记录 → 基于本仓库
@@ -44,3 +45,4 @@
 | `REG-14` | 懒加载 MCP 客户端传 `{"question": "..."}` 调用 `lmemory_ask` 报 `query is required` | `lmemory_ask` 仅读取 `query` 且 Schema 强绑 `required:["query"]` | `lmemory_ask_accepts_question_alias_and_rejects_blank` 通过，HTTP `q_sha256` 同步兼容且紧凑预算 `<=1500` |
 | `REG-15` | Rust `pi-backfill` 无法解析 Pi v3 tree JSONL 且 `import` 不含 Pi、缺全量历史参数 | 按顶层 `role` 读取且 `discover_all_transcript_files` 漏 Pi、`days<=0` 退化为仅当天 | `test_read_pi_transcript_v3_tree_and_filters` 与 `test_cli_import_all_history_pi_and_agents_filter` 通过，临时库实测导入 374 页/1366 轮 |
 | `REG-16` | `pi`/`agy` CLI 探活错用 `login status`、缺只读/无工具限制且 402/`ConnectionRefused` 退出码 0 导致提炼静默跳过 | `pi`/`antigravity` 被判 `unconfined`、未检 CLI 报错输出、单轮失效未预置备用通道 | `test_pi_and_agy_probe_and_confinement`、`test_pi_models_parser_and_error_detector` 通过；隔离实测 `pi` 402 自动切换、Codex 熔断回退 `pi` 与 `agy` 提炼均零失败 |
+| `REG-17` | 缺少一条 `npx` 命令的多端交互安装与历史初始化入口；Node 多段 `readline` 管道读取会丢失后续交互行 | `package.json` 未注册 `bin` 与 `optional` `peerDependenciesMeta`；每题新建并关闭 `readline` 耗尽管道缓冲区 | `node --test tests/test_npx_installer.mjs` 4/4 全绿，`npx --yes --package . dsh-lmemory --yes --dry-run` 与 `scripts/release_pack.sh` 通过 |

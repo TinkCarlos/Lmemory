@@ -4,6 +4,14 @@
 
 Nothing yet.
 
+## 2.2.1 — 2026-12-02
+
+Adds a zero-dependency interactive `npx` setup CLI (`npx dsh-lmemory` / `npx github:TinkCarlos/Lmemory`) for multi-agent onboarding, vault initialization, and model strategy selection.
+
+- **Interactive `npx` installer (`bin/lmemory-install.mjs`).** Auto-detects and lets users multi-select Pi, Codex, Antigravity, Claude Code, and Cursor (TTY arrow/space UI + piped-stdin fallback, plus `--apps` / `--yes` / `--dry-run`), initializes a shared vault non-destructively, backs up modified host configs (`*.lmemory-bak`), and always writes persistent paths (never ephemeral `_npx` cache paths).
+- **Binary resolution & model strategy choices.** Reuses or downloads & SHA-256 verifies the native Rust `lmemory` binary (falling back smoothly to Python when unavailable), offers full local history import or LLM-distilled initialization (`auto` per-host matching + fallback, pinned `LMEMORY_LEARN_CLI`, or `chmod 600` API key), and finishes with `recall --rebuild` and `doctor`.
+- **npm compatibility.** Registers `bin` (`dsh-lmemory`, `lmemory-install`) in `package.json`, marks `@deepseek-ai/*` `peerDependencies` as optional via `peerDependenciesMeta`, and includes `bin/` and `extras/antigravity/` in `release_pack.sh` checks.
+
 ## 2.2.0 — 2026-12-02
 
 Rewrites the core engine in pure Rust (`src/`), upgrades multi-granularity FTS5/turn retrieval and compact MCP schemas, and delivers full-history session import & host-matched LLM distillation across Pi, Codex, and Antigravity.

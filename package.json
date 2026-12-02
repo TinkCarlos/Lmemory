@@ -1,13 +1,18 @@
 {
   "name": "dsh-lmemory",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Zero-maintenance second brain for coding agents: one-line install, a plain-Markdown vault (Obsidian optional) distilled every night, exact lock + ranked recall that refuses instead of guessing. Chinese and English; macOS, Linux, Windows. Cursor, Codex, Claude Code, DeepSeek Harness. No vector store.",
   "type": "module",
   "main": "extras/dsh/lib/index.js",
+  "bin": {
+    "dsh-lmemory": "./bin/lmemory-install.mjs",
+    "lmemory-install": "./bin/lmemory-install.mjs"
+  },
   "exports": {
     ".": "./extras/dsh/lib/index.js"
   },
   "files": [
+    "bin",
     "extras/dsh/lib",
     "extras/dsh/cordis.patch.yml",
     "extras/dsh/README.md",
@@ -16,6 +21,7 @@
     "scripts",
     "template",
     "template-zh",
+    "extras/antigravity",
     "extras/cursor",
     "extras/codex",
     "extras/claude-code",
@@ -35,6 +41,11 @@
     "@deepseek-ai/cordis": "*",
     "@deepseek-ai/dsh-tools": "*",
     "@deepseek-ai/schemastery": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/dsh-tools": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
   },
   "keywords": [
     "dsh",
