@@ -57,6 +57,39 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" dsh-lmemory-*.tgz bootstrap.sh bootstrap.ps1 Lmemory.mcpb SHA256SUMS --clobber
 
+  publish-npm:
+    # Publish to npmjs automatically after Release assets pass pack checks.
+    # Uses OIDC Trusted Publishing when NPM_TOKEN is unset, or NODE_AUTH_TOKEN when NPM_TOKEN secret is provided.
+    needs: pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Upgrade npm for Trusted Publishing
+        run: npm install -g npm@latest
+      - name: Publish dsh-lmemory to npmjs
+        env:
+          NPM_TOKEN_SECRET: ${{ secrets.NPM_TOKEN }}
+        run: |
+          VER=$(node -p 'require("./package.json").version')
+          if npm view "dsh-lmemory@${VER}" version >/dev/null 2>&1; then
+            echo "dsh-lmemory@${VER} already published on npmjs; skipping."
+            exit 0
+          fi
+          if [ -n "${NPM_TOKEN_SECRET}" ]; then
+            NODE_AUTH_TOKEN="${NPM_TOKEN_SECRET}" npm publish --access public
+          else
+            npm publish --provenance --access public
+          fi
+
   smoke:
     # 发出去之后，照 README 两种语言里的每条安装命令去真实地址取一遍：任何一条取不到、跑不起来就失败
     needs: pack
