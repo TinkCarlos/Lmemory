@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
@@ -63,6 +63,13 @@ const I18N = {
     apiProviderPrompt: "无法从前缀自动识别服务商，请输入变量名（如 DEEPSEEK_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY）",
     dryRunNote: "[dry-run] 预演模式：不会修改任何文件。",
     doneTitle: "安装与初始化完成",
+    stepSkill: "同步本地技能文件",
+    stepEngine: "解析运行引擎",
+    stepVault: "初始化记忆库与跨端软链",
+    stepHosts: "写入宿主 MCP / Hooks 配置",
+    stepImport: "导入并处理历史对话",
+    stepRebuild: "重建本地检索索引",
+    stepDoctor: "运行环境自检",
   },
   en: {
     banner: "Lmemory Interactive Setup",
@@ -90,6 +97,13 @@ const I18N = {
     apiProviderPrompt: "Could not infer provider from prefix; enter env var name (e.g. DEEPSEEK_API_KEY)",
     dryRunNote: "[dry-run] Preview mode: no files will be modified.",
     doneTitle: "Setup & initialization complete",
+    stepSkill: "Syncing local skill files",
+    stepEngine: "Resolving runtime engine",
+    stepVault: "Initializing memory vault & links",
+    stepHosts: "Writing host MCP / Hooks configs",
+    stepImport: "Importing & processing history",
+    stepRebuild: "Rebuilding recall index",
+    stepDoctor: "Running health check",
   },
 };
 
@@ -585,25 +599,30 @@ function releaseAssetName() {
   return "";
 }
 
-async function tryDownloadRustBinary(destBin, env = process.env) {
+async function tryDownloadRustBinary(destBin, _env = process.env, onStatus = null) {
   const asset = releaseAssetName();
-  if (!asset) return null;
+  if (!asset) return { bin: null, reason: "unsupported-platform" };
   const ver = readPkgVersion();
   const base = `https://github.com/${REPO_SLUG}/releases/download/v${ver}`;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-dl-"));
   try {
-    const sumsRes = await fetch(`${base}/SHA256SUMS`);
-    if (!sumsRes.ok) return null;
+    onStatus?.(`checking ${ver} release checksums...`);
+    const sumsRes = await fetch(`${base}/SHA256SUMS`, { signal: AbortSignal.timeout(15_000) });
+    if (!sumsRes.ok) return { bin: null, reason: `SHA256SUMS HTTP ${sumsRes.status}` };
     const sumsText = await sumsRes.text();
     const expectedLine = sumsText
       .split(/\r?\n/)
       .find((l) => l.trim().endsWith(` ${asset}`) || l.trim().endsWith(` *${asset}`));
     const expectedHash = expectedLine ? expectedLine.trim().split(/\s+/)[0].toLowerCase() : "";
-    if (!/^[a-f0-9]{64}$/.test(expectedHash)) return null;
+    if (!/^[a-f0-9]{64}$/.test(expectedHash)) {
+      return { bin: null, reason: `${asset} not in release assets` };
+    }
 
-    const binRes = await fetch(`${base}/${asset}`);
-    if (!binRes.ok) return null;
+    onStatus?.(`downloading ${asset}...`);
+    const binRes = await fetch(`${base}/${asset}`, { signal: AbortSignal.timeout(60_000) });
+    if (!binRes.ok) return { bin: null, reason: `${asset} HTTP ${binRes.status}` };
     const buf = Buffer.from(await binRes.arrayBuffer());
+    onStatus?.(`verifying SHA-256 (${buf.length} bytes)...`);
     const actualHash = crypto.createHash("sha256").update(buf).digest("hex").toLowerCase();
     if (actualHash !== expectedHash) {
       throw new Error(`SHA-256 mismatch for ${asset}: expected ${expectedHash}, got ${actualHash}`);
@@ -613,21 +632,24 @@ async function tryDownloadRustBinary(destBin, env = process.env) {
     fs.writeFileSync(tgzPath, buf);
     const untar = spawnSync("tar", ["-xzf", tgzPath, "-C", tmpDir], { encoding: "utf8" });
     const extracted = path.join(tmpDir, process.platform === "win32" ? "lmemory.exe" : "lmemory");
-    if (untar.status !== 0 || !fs.existsSync(extracted)) return null;
+    if (untar.status !== 0 || !fs.existsSync(extracted)) {
+      return { bin: null, reason: "extract failed" };
+    }
     fs.mkdirSync(path.dirname(destBin), { recursive: true });
     const tmpDest = `${destBin}.tmp-${process.pid}`;
     fs.copyFileSync(extracted, tmpDest);
     fs.chmodSync(tmpDest, 0o755);
     fs.renameSync(tmpDest, destBin);
-    return destBin;
-  } catch {
-    return null;
+    return { bin: destBin, reason: "downloaded" };
+  } catch (err) {
+    const msg = err?.name === "TimeoutError" ? "download timed out" : err?.message || "download error";
+    return { bin: null, reason: msg };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-export async function ensureBinary(opts, env = process.env) {
+export async function ensureBinary(opts, env = process.env, onStatus = null) {
   const home = getHome(env);
   const exeName = process.platform === "win32" ? "lmemory.exe" : "lmemory";
   const localBin = path.join(home, ".local", "bin", exeName);
@@ -658,8 +680,9 @@ export async function ensureBinary(opts, env = process.env) {
   }
 
   if (!opts.noDownload && !opts.dryRun) {
-    const dl = await tryDownloadRustBinary(localBin, env);
-    if (dl) return { mode: "rust", bin: dl, source: "github-release" };
+    const dl = await tryDownloadRustBinary(localBin, env, onStatus);
+    if (dl.bin) return { mode: "rust", bin: dl.bin, source: "github-release" };
+    if (dl.reason) onStatus?.(`using python fallback (${dl.reason})`);
   }
 
   const py = whichSync("python3", env) || whichSync("python", env) || "python3";
@@ -1110,6 +1133,230 @@ async function promptText(question, defaultVal = "", reader) {
   return ans || defaultVal;
 }
 
+export function formatElapsed(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 60) return `${(ms / 1000).toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}m${String(secs).padStart(2, "0")}s`;
+}
+
+/**
+ * Renders live step progress: a single-line animated spinner when stdout is a TTY,
+ * and clean plain text lines with elapsed time when piped/non-TTY.
+ */
+export function createProgressReporter(isTty = Boolean(process.stdout.isTTY)) {
+  const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+  let timer = null;
+  let active = null;
+  let frameIdx = 0;
+  let lastLoggedSub = "";
+
+  const clearTtyLine = () => {
+    if (isTty && active) process.stdout.write("\r\x1b[2K");
+  };
+
+  const renderTty = () => {
+    if (!isTty || !active) return;
+    const f = frames[frameIdx % frames.length];
+    frameIdx += 1;
+    const sub = active.sub ? ` — ${active.sub}` : "";
+    const elapsed = formatElapsed(Date.now() - active.startedAt);
+    process.stdout.write(`\r\x1b[2K${f} [${active.idx}/${active.total}] ${active.label}${sub} (${elapsed})`);
+  };
+
+  const stopTimer = () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  return {
+    start(idx, total, label) {
+      stopTimer();
+      clearTtyLine();
+      active = { idx, total, label, sub: "", startedAt: Date.now() };
+      lastLoggedSub = "";
+      if (isTty) {
+        renderTty();
+        timer = setInterval(renderTty, 250);
+        timer.unref?.();
+      } else {
+        console.log(`[${idx}/${total}] ${label}...`);
+      }
+    },
+    detail(text, persistent = false) {
+      const msg = String(text || "").trim();
+      if (!msg) return;
+      if (active) active.sub = msg;
+      if (isTty) {
+        if (persistent) {
+          clearTtyLine();
+          console.log(`    ${msg}`);
+        }
+        renderTty();
+      } else if (persistent || msg !== lastLoggedSub) {
+        lastLoggedSub = msg;
+        console.log(`    ${msg}`);
+      }
+    },
+    done(idx, total, label, detail = "") {
+      const elapsed = formatElapsed(Date.now() - (active?.startedAt || Date.now()));
+      stopTimer();
+      clearTtyLine();
+      active = null;
+      console.log(`✓ [${idx}/${total}] ${label}${detail ? ` — ${detail}` : ""} (${elapsed})`);
+    },
+    warn(idx, total, label, detail = "") {
+      const elapsed = formatElapsed(Date.now() - (active?.startedAt || Date.now()));
+      stopTimer();
+      clearTtyLine();
+      active = null;
+      console.log(`! [${idx}/${total}] ${label}${detail ? ` — ${detail}` : ""} (${elapsed})`);
+    },
+    stop() {
+      stopTimer();
+      clearTtyLine();
+      active = null;
+    },
+  };
+}
+
+/**
+ * Execute a child CLI asynchronously while streaming `[progress]` lines and raw stderr
+ * diagnostics in real time without truncating UTF-8 chunks or leaving orphan processes.
+ */
+export function runCommandStreaming(cmd, args, opts = {}) {
+  const {
+    env = process.env,
+    timeoutMs = 600_000,
+    idleTimeoutMs = 0,
+    onProgress = null,
+    onStderr = null,
+  } = opts;
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    const stderrLines = [];
+    let stderrBuf = "";
+    let timedOut = false;
+    let hardTimer = null;
+    let idleTimer = null;
+    let killTimer = null;
+
+    const terminate = () => {
+      if (timedOut) return;
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }, 2000);
+      killTimer.unref?.();
+    };
+
+    const bumpIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (idleTimeoutMs > 0) {
+        idleTimer = setTimeout(terminate, idleTimeoutMs);
+        idleTimer.unref?.();
+      }
+    };
+
+    const handleStderrLine = (raw) => {
+      const line = raw.trim();
+      if (!line) return;
+      if (line.startsWith("[progress] ")) {
+        onProgress?.(line.slice("[progress] ".length).trim());
+      } else {
+        stderrLines.push(line);
+        onStderr?.(line);
+      }
+    };
+
+    if (timeoutMs > 0) {
+      hardTimer = setTimeout(terminate, timeoutMs);
+      hardTimer.unref?.();
+    }
+    bumpIdle();
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+      bumpIdle();
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      bumpIdle();
+      stderrBuf += chunk;
+      const parts = stderrBuf.split(/\r?\n/);
+      stderrBuf = parts.pop() || "";
+      for (const ln of parts) handleStderrLine(ln);
+    });
+
+    child.on("error", (err) => {
+      if (hardTimer) clearTimeout(hardTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve({ status: 1, stdout, stderr: err.message, timedOut: false });
+    });
+
+    child.on("close", (code) => {
+      if (hardTimer) clearTimeout(hardTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (stderrBuf) handleStderrLine(stderrBuf);
+      resolve({
+        status: code ?? (timedOut ? 124 : 1),
+        stdout,
+        stderr: stderrLines.join("\n"),
+        timedOut,
+      });
+    });
+  });
+}
+
+function saveConsentOnlyState(stateDir) {
+  const stateImportPath = path.join(stateDir, "import.json");
+  let st = readJsonSafe(stateImportPath) || {};
+  st = {
+    ...st,
+    consent: true,
+    distill: false,
+    overlap: st.overlap || "link",
+    at: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+  };
+  writeAtomic(stateImportPath, `${JSON.stringify(st, null, 2)}\n`);
+  return { import: "consent-only", pages: 0 };
+}
+
+function finishImportStep(imp, stepIdx, totalSteps, label, progress) {
+  const lastLine = (imp.stdout || "").trim().split(/\r?\n/).pop() || "{}";
+  let result;
+  try {
+    result = JSON.parse(lastLine);
+  } catch {
+    result = {
+      import: imp.status === 0 ? "done" : "error",
+      timedOut: imp.timedOut || undefined,
+      raw: lastLine || imp.stderr,
+    };
+  }
+  const summary = `pages: ${result.pages ?? 0}, distilled: ${result.distilled ?? 0}`;
+  if (imp.status === 0) progress.done(stepIdx, totalSteps, label, summary);
+  else progress.warn(stepIdx, totalSteps, label, imp.timedOut ? "timed out" : summary);
+  return result;
+}
+
 export async function runInstaller(opts, env = process.env) {
   const lang = detectLang(opts.lang, env);
   const t = I18N[lang];
@@ -1208,125 +1455,162 @@ export async function runInstaller(opts, env = process.env) {
     }
     reader?.close();
 
-    // Install persistent skill files first (never point configs to ephemeral _npx cache)
-    if (!opts.dryRun) {
-      const skillSrc = path.join(PKG_ROOT, "skill", "lmemory");
-      if (fs.existsSync(skillSrc)) {
-        copyDirOverwriteKeepingAliases(skillSrc, p.skillHome);
+    const outIsTty = Boolean(process.stdout.isTTY);
+    const progress = createProgressReporter(outIsTty);
+    const totalSteps = opts.dryRun ? 4 : 7;
+
+    try {
+      // [1] Skill files
+      progress.start(1, totalSteps, t.stepSkill);
+      if (!opts.dryRun) {
+        const skillSrc = path.join(PKG_ROOT, "skill", "lmemory");
+        if (fs.existsSync(skillSrc)) {
+          copyDirOverwriteKeepingAliases(skillSrc, p.skillHome);
+        }
       }
-    }
+      progress.done(1, totalSteps, t.stepSkill, opts.dryRun ? "dry-run" : p.skillHome);
 
-    const engine = await ensureBinary(opts, env);
-    if (engine.mode === "python") {
-      engine.mcpScript = path.join(p.skillHome, "scripts", "mcp_server.py");
-      engine.captureScript = path.join(p.skillHome, "scripts", "lmemory_capture.py");
-    }
+      // [2] Runtime engine resolution / download
+      progress.start(2, totalSteps, t.stepEngine);
+      const engine = await ensureBinary(opts, env, (msg) => progress.detail(msg));
+      if (engine.mode === "python") {
+        engine.mcpScript = path.join(p.skillHome, "scripts", "mcp_server.py");
+        engine.captureScript = path.join(p.skillHome, "scripts", "lmemory_capture.py");
+        engine.recallScript = path.join(p.skillHome, "scripts", "recall_index.py");
+      }
+      progress.done(2, totalSteps, t.stepEngine, `${engine.mode} (${engine.source})`);
 
-    const vaultRes = initVault(vaultDir, lang, env, opts.dryRun, !vaultPlan.reused);
-    const vaultLinks = vaultPlan.linkTargets.map((it) => ({
-      host: it.host,
-      ...ensureVaultLink(vaultDir, it.path, opts.dryRun),
-    }));
-    mergeKeysEnv(p.keysEnv, keyUpdate, opts.dryRun);
+      // [3] Vault & shared symlinks
+      progress.start(3, totalSteps, t.stepVault);
+      const vaultRes = initVault(vaultDir, lang, env, opts.dryRun, !vaultPlan.reused);
+      const vaultLinks = vaultPlan.linkTargets.map((it) => ({
+        host: it.host,
+        ...ensureVaultLink(vaultDir, it.path, opts.dryRun),
+      }));
+      progress.done(
+        3,
+        totalSteps,
+        t.stepVault,
+        vaultLinks.length > 0 ? `${vaultLinks.length} links` : path.basename(vaultDir)
+      );
 
-    const wired = selectedHosts.map((h) => wireHost(h, vaultDir, engine, env, opts.dryRun));
+      // [4] Host configs & keys (never print secret values)
+      progress.start(4, totalSteps, t.stepHosts);
+      mergeKeysEnv(p.keysEnv, keyUpdate, opts.dryRun);
+      const wired = selectedHosts.map((h) => wireHost(h, vaultDir, engine, env, opts.dryRun));
+      progress.done(4, totalSteps, t.stepHosts, wired.map((w) => `${w.host}:${w.status}`).join(", "));
 
-    let importResult = { import: opts.dryRun ? "dry-run" : "skipped" };
-    let doctorOutput = "";
+      let importResult = { import: opts.dryRun ? "dry-run" : "skipped" };
+      let doctorOutput = "";
 
-    if (!opts.dryRun) {
-      const childEnv = {
-        ...env,
-        HOME: home,
-        LMEMORY_VAULT: vaultDir,
-        OBSIDIAN_VAULT: vaultDir,
-        LMEMORY_STATE_DIR: p.stateDir,
-        LMEMORY_KEYS_ENV: p.keysEnv,
-        LMEMORY_VAULT_FILE: p.vaultFile,
-        LMEMORY_SKILL_HOME: p.skillHome,
+      if (!opts.dryRun) {
+        const childEnv = {
+          ...env,
+          HOME: home,
+          LMEMORY_VAULT: vaultDir,
+          OBSIDIAN_VAULT: vaultDir,
+          LMEMORY_STATE_DIR: p.stateDir,
+          LMEMORY_KEYS_ENV: p.keysEnv,
+          LMEMORY_VAULT_FILE: p.vaultFile,
+          LMEMORY_SKILL_HOME: p.skillHome,
+          LMEMORY_PROGRESS: "1",
+          PYTHONUNBUFFERED: "1",
+        };
+        const importHardTimeoutMs =
+          importMode === "distill"
+            ? distillMax === 0
+              ? 3_600_000
+              : Math.max(600_000, Math.min(3_600_000, distillMax * 30_000))
+            : 600_000;
+        const importIdleTimeoutMs = importMode === "distill" ? 300_000 : 120_000;
+
+        const importPy = path.join(p.skillHome, "scripts", "import_sessions.py");
+        const isRust = engine.mode === "rust";
+
+        // [5] History import / distill
+        progress.start(5, totalSteps, t.stepImport);
+        if (importMode === "none") {
+          importResult = saveConsentOnlyState(p.stateDir);
+          progress.done(5, totalSteps, t.stepImport, "consent-only");
+        } else if (!isRust && !fs.existsSync(importPy)) {
+          progress.warn(5, totalSteps, t.stepImport, "import_sessions.py missing");
+        } else {
+          const impArgs = isRust
+            ? ["--vault", vaultDir, "import", "--all", "--agents", selectedHosts.join(","), "--consent"]
+            : [importPy, "--vault", vaultDir, "--all", "--consent"];
+          if (importMode === "distill") {
+            impArgs.push("--distill", "--distill-max", String(distillMax));
+            if (modelMode === "cli" && pinnedCli) impArgs.push("--cli", pinnedCli);
+          } else {
+            impArgs.push("--local");
+          }
+          const imp = await runCommandStreaming(engine.bin, impArgs, {
+            env: childEnv,
+            timeoutMs: importHardTimeoutMs,
+            idleTimeoutMs: importIdleTimeoutMs,
+            onProgress: (msg) => progress.detail(msg),
+            onStderr: (line) => progress.detail(line, true),
+          });
+          importResult = finishImportStep(imp, 5, totalSteps, t.stepImport, progress);
+        }
+
+        // [6] Index rebuild
+        progress.start(6, totalSteps, t.stepRebuild);
+        const rebArgs = isRust
+          ? ["--vault", vaultDir, "recall", "--rebuild"]
+          : fs.existsSync(engine.recallScript)
+            ? [engine.recallScript, "--vault", vaultDir, "--rebuild"]
+            : null;
+        if (!rebArgs) {
+          progress.warn(6, totalSteps, t.stepRebuild, "skipped (recall_index.py missing)");
+        } else {
+          const reb = await runCommandStreaming(engine.bin, rebArgs, {
+            env: { ...childEnv, LMEMORY_NO_QUERY_LOG: "1" },
+            timeoutMs: isRust ? 120_000 : 180_000,
+            onProgress: (msg) => progress.detail(msg),
+            onStderr: (line) => progress.detail(line, true),
+          });
+          if (reb.status === 0) progress.done(6, totalSteps, t.stepRebuild);
+          else progress.warn(6, totalSteps, t.stepRebuild, `exit ${reb.status}`);
+        }
+
+        // [7] Doctor health check
+        progress.start(7, totalSteps, t.stepDoctor);
+        if (isRust) {
+          const doc = await runCommandStreaming(engine.bin, ["--vault", vaultDir, "doctor"], {
+            env: { ...childEnv, LMEMORY_NO_QUERY_LOG: "1" },
+            timeoutMs: 60_000,
+            onProgress: (msg) => progress.detail(msg),
+          });
+          doctorOutput = (doc.stdout || "").trim();
+          progress.done(7, totalSteps, t.stepDoctor);
+        } else {
+          progress.warn(7, totalSteps, t.stepDoctor, "skipped (python fallback)");
+        }
+      }
+
+      progress.stop();
+
+      const summary = {
+        status: opts.dryRun ? "dry-run" : "done",
+        engine: { mode: engine.mode, bin: engine.bin },
+        vault: vaultDir,
+        vaultAdded: vaultRes.addedCount,
+        vaultLinks,
+        hosts: wired,
+        importMode,
+        modelMode,
+        pinnedCli: pinnedCli || null,
+        importResult,
       };
 
-      if (engine.mode === "rust") {
-        const baseImportArgs = ["--vault", vaultDir, "import"];
-        if (importMode === "none") {
-          const stateImportPath = path.join(p.stateDir, "import.json");
-          let st = readJsonSafe(stateImportPath) || {};
-          st = {
-            ...st,
-            consent: true,
-            distill: false,
-            overlap: st.overlap || "link",
-            at: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
-          };
-          writeAtomic(stateImportPath, `${JSON.stringify(st, null, 2)}\n`);
-          importResult = { import: "consent-only", pages: 0 };
-        } else {
-          baseImportArgs.push("--all", "--agents", selectedHosts.join(","), "--consent");
-          if (importMode === "distill") {
-            baseImportArgs.push("--distill", "--distill-max", String(distillMax));
-            if (modelMode === "cli" && pinnedCli) baseImportArgs.push("--cli", pinnedCli);
-          } else {
-            baseImportArgs.push("--local");
-          }
-          const imp = spawnSync(engine.bin, baseImportArgs, {
-            env: childEnv,
-            encoding: "utf8",
-            timeout: 600_000,
-          });
-          const lastLine = (imp.stdout || "").trim().split(/\r?\n/).pop() || "{}";
-          try {
-            importResult = JSON.parse(lastLine);
-          } catch {
-            importResult = { import: imp.status === 0 ? "done" : "error", raw: lastLine };
-          }
-        }
-
-        spawnSync(engine.bin, ["--vault", vaultDir, "recall", "--rebuild"], {
-          env: { ...childEnv, LMEMORY_NO_QUERY_LOG: "1" },
-          encoding: "utf8",
-          timeout: 120_000,
-        });
-
-        const doc = spawnSync(engine.bin, ["--vault", vaultDir, "doctor"], {
-          env: { ...childEnv, LMEMORY_NO_QUERY_LOG: "1" },
-          encoding: "utf8",
-          timeout: 60_000,
-        });
-        doctorOutput = (doc.stdout || "").trim();
-      } else {
-        const importPy = path.join(p.skillHome, "scripts", "import_sessions.py");
-        if (importMode !== "none" && fs.existsSync(importPy)) {
-          const pyArgs = [importPy, "--vault", vaultDir, "--consent"];
-          if (importMode === "distill") pyArgs.push("--distill", "--distill-max", String(distillMax));
-          else pyArgs.push("--local");
-          const imp = spawnSync(engine.bin, pyArgs, { env: childEnv, encoding: "utf8", timeout: 600_000 });
-          const lastLine = (imp.stdout || "").trim().split(/\r?\n/).pop() || "{}";
-          try {
-            importResult = JSON.parse(lastLine);
-          } catch {
-            importResult = { import: imp.status === 0 ? "done" : "error" };
-          }
-        }
-      }
+      console.log(`\n=== ${t.doneTitle} ===`);
+      console.log(JSON.stringify(summary, null, 2));
+      if (doctorOutput) console.log(`\n${doctorOutput}`);
+      return summary;
+    } finally {
+      progress.stop();
     }
-
-    const summary = {
-      status: opts.dryRun ? "dry-run" : "done",
-      engine: { mode: engine.mode, bin: engine.bin },
-      vault: vaultDir,
-      vaultAdded: vaultRes.addedCount,
-      vaultLinks,
-      hosts: wired,
-      importMode,
-      modelMode,
-      pinnedCli: pinnedCli || null,
-      importResult,
-    };
-
-    console.log(`\n=== ${t.doneTitle} ===`);
-    console.log(JSON.stringify(summary, null, 2));
-    if (doctorOutput) console.log(`\n${doctorOutput}`);
-    return summary;
   } finally {
     reader?.close();
   }

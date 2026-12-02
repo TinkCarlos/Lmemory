@@ -4,6 +4,13 @@
 
 Nothing yet.
 
+## 2.2.5 — 2026-12-02
+
+Adds real-time stage and streaming import/distill progress to `npx dsh-lmemory` and brings Python fallback options in line with the Rust importer.
+
+- **Live installer progress (`bin/lmemory-install.mjs`).** Displays 7-stage progress with elapsed timers (single-line TTY spinner / clean plain text when piped), switches long-running child steps to async `spawn` streaming with UTF-8 line buffering, non-`[progress]` stderr passthrough, download `AbortSignal.timeout`, and dynamic distill timeouts (`SIGTERM -> SIGKILL`).
+- **Streaming import/distill progress (`src/import.rs`, `skill/lmemory/scripts/import_sessions.py`).** Under `LMEMORY_PROGRESS=1`, emits `[progress]` updates to `stderr` for transcript scanning, exact pending distill counts, per-session distillation, and import progress while keeping single-line JSON on `stdout`; adds `--all` and `--distill-max 0` (unlimited) plus `--cli` passthrough and `recall_index.py --rebuild` to the Python fallback path.
+
 ## 2.2.4 — 2026-12-02
 
 - **Reinstall keeps your vault.** Running `npx dsh-lmemory` again on a machine that already has a vault reuses it (no new empty vault, no host-root links, no template files seeded into it); only a fresh install auto-creates `<first-tool-root>/lmemory`. Priority: `--vault` > `LMEMORY_VAULT` > existing non-empty vault > automatic creation.

@@ -8,13 +8,16 @@ import { fileURLToPath } from "node:url";
 
 import {
   PKG_ROOT,
+  createProgressReporter,
   detectHosts,
   ensureVaultLink,
+  formatElapsed,
   hostVaultPath,
   inferKeyPair,
   mergeKeysEnv,
   parseArgs,
   resolveVaultPlan,
+  runCommandStreaming,
 } from "../bin/lmemory-install.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -201,8 +204,12 @@ test("non-interactive --yes auto-creates primary host vault, symlinks other host
       { env, encoding: "utf8", timeout: 60_000 }
     );
     assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.ok(res.stdout.includes("[1/7] 同步本地技能文件..."), res.stdout);
+    assert.ok(res.stdout.includes("✓ [5/7] 导入并处理历史对话"), res.stdout);
+    assert.ok(res.stdout.includes("✓ [7/7] 运行环境自检"), res.stdout);
     assert.ok(res.stdout.includes('"status": "done"'), res.stdout);
     assert.ok(res.stdout.includes('"pages": 1'), res.stdout);
+    assert.ok(!res.stdout.includes("\x1b[2K"), "piped non-TTY mode must not emit ANSI clear codes");
     assert.ok(!res.stdout.includes("请输入记忆库目录") && !res.stdout.includes("Memory vault directory"));
 
     const primaryVault = path.join(home, ".pi", "agent", "lmemory");
@@ -455,6 +462,66 @@ test("symlink npx invocation, --yes --dry-run preview, and API key 0o600 save wo
     } finally {
       fs.rmSync(pipeApiHome, { recursive: true, force: true });
     }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("streaming runner handles UTF-8 chunks, error passthrough, timeouts, and Python import progress", async () => {
+  const home = mkRealTemp("lmemory-npx-stream-");
+  try {
+    // 1. UTF-8 multi-byte chunk splitting + [progress] vs diagnostic stderr separation
+    const progressMsgs = [];
+    const rawErrors = [];
+    const pyCode = [
+      "import sys, time",
+      "b = '[progress] 正在提炼会话 1/2 中文\\n'.encode('utf-8')",
+      "sys.stderr.buffer.write(b[:20]); sys.stderr.buffer.flush()",
+      "time.sleep(0.02)",
+      "sys.stderr.buffer.write(b[20:]); sys.stderr.buffer.flush()",
+      "sys.stderr.write('distill warning: retry fallback\\n'); sys.stderr.flush()",
+      "print('{\"ok\": true}')",
+    ].join("; ");
+    const streamRes = await runCommandStreaming("python3", ["-c", pyCode], {
+      onProgress: (m) => progressMsgs.push(m),
+      onStderr: (line) => rawErrors.push(line),
+    });
+    assert.equal(streamRes.status, 0);
+    assert.deepEqual(progressMsgs, ["正在提炼会话 1/2 中文"]);
+    assert.deepEqual(rawErrors, ["distill warning: retry fallback"]);
+    assert.deepEqual(JSON.parse(streamRes.stdout.trim()), { ok: true });
+
+    // 2. Timeout terminates hung child cleanly via SIGTERM
+    const timed = await runCommandStreaming("python3", ["-c", "import time; time.sleep(10)"], {
+      timeoutMs: 120,
+    });
+    assert.equal(timed.timedOut, true);
+    assert.notEqual(timed.status, 0);
+
+    // 3. Python import_sessions.py emits [progress] lines on stderr with LMEMORY_PROGRESS=1 while keeping JSON stdout clean
+    const vault = path.join(home, "vault");
+    fs.mkdirSync(vault, { recursive: true });
+    const importPy = path.join(PKG_ROOT, "skill", "lmemory", "scripts", "import_sessions.py");
+    const impProg = [];
+    const impRes = await runCommandStreaming(
+      "python3",
+      [importPy, "--vault", vault, "--all", "--local", "--consent", "--dry-run"],
+      {
+        env: isolatedEnv(home, { LMEMORY_PROGRESS: "1", PYTHONUNBUFFERED: "1" }),
+        onProgress: (m) => impProg.push(m),
+      }
+    );
+    assert.equal(impRes.status, 0, impRes.stderr);
+    assert.ok(impProg.some((m) => m.includes("scanning transcripts")), `missing scanning progress: ${impProg}`);
+    assert.ok(impProg.some((m) => m.includes("importing ")), `missing summary progress: ${impProg}`);
+    const parsedImp = JSON.parse(impRes.stdout.trim().split(/\r?\n/).pop());
+    assert.equal(parsedImp.import, "dry-run");
+    assert.equal(parsedImp.from, "1970-01-01");
+
+    // 4. formatElapsed sanity
+    assert.equal(formatElapsed(500), "0.5s");
+    assert.equal(formatElapsed(65_000), "1m05s");
+    assert.equal(typeof createProgressReporter(false).stop, "function");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

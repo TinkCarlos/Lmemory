@@ -1,6 +1,6 @@
 [package]
 name = "lmemory"
-version = "2.2.4"
+version = "2.2.5"
 edition = "2021"
 description = "Plain-Markdown local AI memory engine with multi-granularity FTS5/turn retrieval, MCP server, session import, hooks, and nightly upkeep."
 license = "MIT"

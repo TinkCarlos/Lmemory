@@ -1293,10 +1293,17 @@ def hold_lock() -> None:
     fcntl.flock(_LOCK, fcntl.LOCK_EX)
 
 
+def _progress(msg: str) -> None:
+    if os.environ.get("LMEMORY_PROGRESS") == "1":
+        print(f"[progress] {msg}", file=sys.stderr, flush=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--vault", default=vault_path())
     ap.add_argument("--days", type=int, default=7, help="how many days back, today included (default 7)")
+    ap.add_argument("--all", "--all-history", action="store_true", dest="all_history",
+                    help="import all available session history")
     ap.add_argument("--yesterday", action="store_true", help="only yesterday (what the nightly job runs)")
     ap.add_argument("--distill", action="store_true", help="also ask the model lane what each session decided")
     ap.add_argument("--dry-run", action="store_true", help="write nothing, send nothing: say what would happen")
@@ -1316,7 +1323,8 @@ def main() -> int:
                     "90 系统文件/自动化/记忆变更记录.md)")
     ap.add_argument("--exclude-root", action="append", default=[], help="never import sessions under this project "
                     "root; repeatable, saved with --consent")
-    ap.add_argument("--distill-max", type=int, default=DISTILL_SESSIONS, help="distill at most this many sessions, newest first")
+    ap.add_argument("--distill-max", type=int, default=DISTILL_SESSIONS,
+                    help="distill at most this many sessions, newest first (0 = unlimited)")
     ap.add_argument("--cli", default="", help=argparse.SUPPRESS)
     ap.add_argument("--model", default="", help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -1357,6 +1365,8 @@ def main() -> int:
         since = until = today - timedelta(days=1)
     elif args.intraday:
         since, until = today - timedelta(days=1), today
+    elif args.all_history or args.days <= 0:
+        since, until = date(1970, 1, 1), today
     else:
         since, until = today - timedelta(days=max(args.days, 1) - 1), today
     files = [Path(f).expanduser() for f in args.file if Path(f).expanduser().is_file()]
@@ -1367,7 +1377,9 @@ def main() -> int:
             return 0
     roots_out = [str(Path(r).expanduser().resolve()) for r in args.exclude_root] or list(st.get("exclude_roots") or [])
     dropped: dict[str, str] = {}
+    _progress("scanning transcripts...")
     entries = collect(since, until, files or None, roots_out, dropped)
+    _progress(f"found {len(entries)} session entries, deduplicating...")
     folder = zones.path(vault, FOLDER)
     global PAGE_LANG
     PAGE_LANG = zones.lang(vault)
@@ -1396,8 +1408,21 @@ def main() -> int:
         skipped_covered = sum(1 for e in entries if e["covered_by"])
         entries = [e for e in entries if not e["covered_by"]]
     removed = [path for (sid, _day), path in have.items() if sid in dropped]
-    to_distill = {id(e) for e in sorted((e for e in entries if len(e["turns"]) >= DISTILL_MIN_TURNS),
-                                        key=lambda e: e["turns"][-1]["ts"], reverse=True)[:max(args.distill_max, 0)]}
+    distill_candidates = sorted(
+        (
+            e for e in entries
+            if len(e["turns"]) >= DISTILL_MIN_TURNS
+            and not old_digest(have.get((e["id"], e["day"].isoformat())), len(e["turns"]))
+        ),
+        key=lambda e: e["turns"][-1]["ts"],
+        reverse=True,
+    )
+    if args.distill_max > 0:
+        distill_candidates = distill_candidates[:args.distill_max]
+    to_distill = {id(e) for e in distill_candidates}
+    distill_target = len(to_distill) if distill_on and not args.dry_run else 0
+    total_entries = len(entries)
+    _progress(f"importing {total_entries} sessions (pending distill: {distill_target})")
     import capture_ledger
 
     rid = capture_ledger.run_id()
@@ -1405,11 +1430,12 @@ def main() -> int:
     verdicts: list[dict] = []
     touched: list[Path] = []          # 这一轮写过或删过的文件，进同一个提交
     written, kept, sent, calls, failed, incremental = [], [], 0, 0, 0, 0
+    distill_attempt = 0
     blocked = {"deferred": 0, "skipped": 0}
     exp_cards = exp_failed = exp_uses = 0
     import experience
     uses_on = experience.digest_on() and not args.dry_run
-    for e in entries:
+    for idx, e in enumerate(entries, 1):
         if uses_on:
             # 经验卡被提出、被采纳（回复里带了卡号、下一句说照做了）：只读记录，不调模型，摘要按它排序
             try:
@@ -1429,7 +1455,11 @@ def main() -> int:
         digest = old_digest(before, len(e["turns"]))
         covers = len(e["turns"])
         fresh = False
+        attempted_distill = False
         if not digest and distill_on and id(e) in to_distill:
+            attempted_distill = True
+            distill_attempt += 1
+            _progress(f"distilling {distill_attempt}/{distill_target} ({e['agent']} {e['day'].isoformat()})...")
             prior, done = prior_digest(before, e)
             incremental += bool(done)
             state: dict = {}
@@ -1528,6 +1558,8 @@ def main() -> int:
                 touched.append(before)
             touched.append(target)
         written.append(zones.canon(vault, str(target.relative_to(vault)).replace(os.sep, "/")))
+        if attempted_distill or idx % 25 == 0 or idx == total_entries:
+            _progress(f"imported {idx}/{total_entries} sessions (distilled: {calls}, failed: {failed})")
     if not args.dry_run:
         gone = []
         for path in forked_pages + removed:  # 整段都在另一个会话里的旧页；标了不记的会话以前写过的页

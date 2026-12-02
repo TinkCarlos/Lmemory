@@ -38,6 +38,37 @@ pub fn has_no_capture_marker(text: &str) -> bool {
     NO_CAPTURE_RE.is_match(text)
 }
 
+fn progress_enabled() -> bool {
+    env::var("LMEMORY_PROGRESS").ok().as_deref() == Some("1")
+}
+
+fn emit_progress(msg: &str) {
+    if progress_enabled() {
+        eprintln!("[progress] {msg}");
+    }
+}
+
+fn slice_needs_distill(
+    sess: &RawSession,
+    day: NaiveDate,
+    dturns: &[RawTurn],
+    existing: &HashMap<(String, String), Vec<PathBuf>>,
+) -> bool {
+    if dturns.len() < 2 {
+        return false;
+    }
+    let day_str = day.format("%Y-%m-%d").to_string();
+    let sid_tag = short_sid_tag(&sess.agent, &sess.session_id);
+    let prior = existing
+        .get(&(sess.session_id.clone(), day_str.clone()))
+        .or_else(|| existing.get(&(sid_tag, day_str)));
+    let digest_covers = prior
+        .and_then(|ps| ps.first())
+        .map(|p| extract_existing_digest_and_supplements(p).1)
+        .unwrap_or(0);
+    digest_covers < dturns.len()
+}
+
 pub fn capture_disabled_by_env() -> bool {
     for key in ["LMEMORY_NO_QUERY_LOG", "LMEMORY_NO_CAPTURE", "ZEROGROK_CHILD_RUN"] {
         if env::var(key).ok().as_deref().map(str::trim) == Some("1") {
@@ -2024,6 +2055,7 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         (start, today)
     };
 
+    emit_progress("scanning transcript files...");
     let candidates: Vec<(&'static str, PathBuf)> = discover_all_transcript_files()
         .into_iter()
         .filter(|(kind, _)| agent_filters.is_empty() || agent_filters.iter().any(|f| f == kind))
@@ -2038,6 +2070,11 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             _ => read_claude_transcript(p),
         })
         .collect();
+    emit_progress(&format!(
+        "scanned {} transcript files, parsed {} sessions",
+        candidates.len(),
+        raw_sessions.len()
+    ));
 
     let folder = zones::path(&v, FOLDER_DEFAULT);
     let existing = index_existing_imported_pages(&folder);
@@ -2173,12 +2210,29 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let mut turns_total = 0usize;
     let mut distilled_cnt = 0usize;
     let mut distill_failed_cnt = 0usize;
+    let mut distill_attempt = 0usize;
     let mut agent_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let total_slices = deduped_slices.len();
+    let needs_distill: Vec<bool> = deduped_slices
+        .iter()
+        .map(|(sess, day, dturns)| distill && !dry_run && slice_needs_distill(sess, *day, dturns, &existing))
+        .collect();
+    let pending_distill = needs_distill.iter().filter(|&&b| b).count().min(distill_max);
+    emit_progress(&format!(
+        "importing {total_slices} sessions (pending distill: {pending_distill})"
+    ));
 
-    for (sess, day, dturns) in &deduped_slices {
+    for (idx, (sess, day, dturns)) in deduped_slices.iter().enumerate() {
         turns_total += dturns.len();
         *agent_counts.entry(sess.agent.clone()).or_insert(0) += 1;
-        let allow_distill = distill && distilled_cnt < distill_max;
+        let allow_distill = distill && distilled_cnt < distill_max && needs_distill[idx];
+        if allow_distill {
+            distill_attempt += 1;
+            emit_progress(&format!(
+                "distilling {distill_attempt}/{pending_distill} ({} {})...",
+                sess.agent, day
+            ));
+        }
         let (pw, dist_ok, dist_err) = write_session_day_pages(
             &v,
             &folder,
@@ -2198,6 +2252,16 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         }
         if dist_err {
             distill_failed_cnt += 1;
+        }
+        if allow_distill || (idx + 1) % 25 == 0 || idx + 1 == total_slices {
+            emit_progress(&format!(
+                "imported {}/{} sessions (pages: {}, distilled: {}, failed: {})",
+                idx + 1,
+                total_slices,
+                pages_written,
+                distilled_cnt,
+                distill_failed_cnt
+            ));
         }
     }
 
