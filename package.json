@@ -5,8 +5,8 @@
   "type": "module",
   "main": "extras/dsh/lib/index.js",
   "bin": {
-    "dsh-lmemory": "./bin/lmemory-install.mjs",
-    "lmemory-install": "./bin/lmemory-install.mjs"
+    "dsh-lmemory": "bin/lmemory-install.mjs",
+    "lmemory-install": "bin/lmemory-install.mjs"
   },
   "exports": {
     ".": "./extras/dsh/lib/index.js"
@@ -30,7 +30,15 @@
     "sdk/lmemory",
     ".claude-plugin",
     "hooks",
-    "plugin"
+    "plugin",
+    "!**/__pycache__/**",
+    "!**/*.pyc",
+    "!scripts/*2000q*",
+    "!scripts/eval_*",
+    "!scripts/judge_*",
+    "!scripts/rerun_*",
+    "!scripts/rewrite_*",
+    "!scripts/run_cross_tool_eval.py"
   ],
   "dsh": {
     "bundle": {
@@ -64,6 +72,6 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/TinkCarlos/Lmemory.git"
+    "url": "git+https://github.com/TinkCarlos/Lmemory.git"
   }
 }
