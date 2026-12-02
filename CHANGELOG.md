@@ -4,6 +4,13 @@
 
 Nothing yet.
 
+## 2.2.3 — 2026-12-02
+
+Improves the `npx dsh-lmemory` onboarding flow by removing manual vault directory selection and automatically creating a cross-host shared `lmemory` vault under selected tool roots.
+
+- **Automatic host-root vault creation (`bin/lmemory-install.mjs`).** Removes the interactive memory vault directory prompt; creates the real `lmemory` vault inside the first selected agent's root (`~/.pi/agent/lmemory`, `~/.codex/lmemory`, `~/.gemini/lmemory`, `~/.claude/lmemory`, `~/.cursor/lmemory`) and links remaining selected tool roots via directory symlinks (`junction` on Windows) while protecting existing non-empty directories and preventing symlink cycles.
+- **Explicit override & config consistency.** Only `--vault` or `LMEMORY_VAULT` overrides the automatic host-root path (without creating host-root symlinks), ignoring legacy `OBSIDIAN_VAULT` / `~/.config/lmemory/vault` fallbacks, while backing up (`*.lmemory-bak`) and syncing `~/.config/lmemory/vault` on real runs.
+
 ## 2.2.2 — 2026-12-02
 
 Automates npm publishing from GitHub Releases via OIDC Trusted Publishing and cleans up npm tarball exclusions.

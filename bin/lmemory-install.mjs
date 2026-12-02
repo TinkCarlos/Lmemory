@@ -42,7 +42,8 @@ const I18N = {
     selectHostsTitle: "请选择要接入的 Agent 工具（↑/↓ 移动，空格勾选，a 全选，回车确认）",
     selectHostsPipeHint: "请输入序号（逗号分隔，如 1,3，输入 all 全选，直接回车使用默认已检测项）：",
     noHostsSelected: "未选择任何 Agent 工具，已取消操作。",
-    vaultPrompt: "请输入记忆库目录（多端共享同一记忆库）",
+    vaultAutoNote: "记忆库目录（自动创建）",
+    vaultExplicitNote: "记忆库目录（已指定）",
     importTitle: "请选择历史对话初始化方式：",
     importChoices: [
       "全量导入所选工具的历史对话原文（推荐，纯本地几秒完成，0 模型消耗）",
@@ -67,7 +68,8 @@ const I18N = {
     selectHostsTitle: "Select agent tools to connect (↑/↓ move, Space toggle, a all, Enter confirm)",
     selectHostsPipeHint: "Enter numbers (comma-separated, e.g. 1,3, 'all', or Enter for detected defaults):",
     noHostsSelected: "No agent tools selected; cancelled.",
-    vaultPrompt: "Memory vault directory (shared across all selected agents)",
+    vaultAutoNote: "Memory vault (auto-created)",
+    vaultExplicitNote: "Memory vault (specified)",
     importTitle: "How would you like to initialize conversation history?",
     importChoices: [
       "Import full history locally for selected tools (recommended, fast, 0 model calls)",
@@ -148,11 +150,15 @@ export function parseArgs(argv) {
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--no-download") opts.noDownload = true;
     else if (a === "--apps" || a === "--agents") {
-      opts.apps = next()
-        .split(",")
-        .map(normalizeHostId)
-        .filter(Boolean);
-    } else if (a === "--vault") opts.vault = next();
+      opts.apps = [
+        ...new Set(
+          next()
+            .split(",")
+            .map(normalizeHostId)
+            .filter(Boolean)
+        ),
+      ];
+    } else if (a === "--vault") opts.vault = next().trim();
     else if (a === "--import") opts.importMode = next().toLowerCase();
     else if (a === "--import-all") opts.importMode = "all";
     else if (a === "--distill-max") {
@@ -234,7 +240,8 @@ function isOursHookCmd(cmd) {
 function hostPaths(home, env = process.env) {
   const piDir = expandTilde(env.PI_CODING_AGENT_DIR || path.join(home, ".pi", "agent"), env);
   const codexDir = expandTilde(env.CODEX_HOME || path.join(home, ".codex"), env);
-  const agyDir = path.join(home, ".gemini", "config");
+  const agyRootDir = path.join(home, ".gemini");
+  const agyDir = path.join(agyRootDir, "config");
   const t3Dir = expandTilde(env.T3_DATA_DIR || path.join(home, ".t3"), env);
   const cursorDir = path.join(home, ".cursor");
   const claudeDir = path.join(home, ".claude");
@@ -253,6 +260,7 @@ function hostPaths(home, env = process.env) {
   return {
     piDir,
     codexDir,
+    agyRootDir,
     agyDir,
     t3Dir,
     cursorDir,
@@ -341,20 +349,118 @@ export function detectModelLanes(env = process.env) {
   return cliChecks.filter((c) => Boolean(c.bin));
 }
 
-export function defaultVaultPath(lang, env = process.env) {
+export function hostVaultPath(hostId, env = process.env) {
   const home = getHome(env);
   const p = hostPaths(home, env);
-  if (env.LMEMORY_VAULT) return path.resolve(expandTilde(env.LMEMORY_VAULT, env));
-  if (env.OBSIDIAN_VAULT) return path.resolve(expandTilde(env.OBSIDIAN_VAULT, env));
+  const rootMap = {
+    pi: p.piDir,
+    codex: p.codexDir,
+    antigravity: p.agyRootDir,
+    claude: p.claudeDir,
+    cursor: p.cursorDir,
+  };
+  const root = rootMap[normalizeHostId(hostId)];
+  return root ? path.resolve(root, "lmemory") : path.resolve(home, ".lmemory");
+}
+
+/**
+ * Determine the primary vault path and any secondary host-root symlinks.
+ * Automatic mode puts the real vault in the first selected tool's root and
+ * shares it with remaining selected tools via symlinks; only --vault or
+ * LMEMORY_VAULT overrides this.
+ */
+export function resolveVaultPlan(selectedHosts, opts = {}, env = process.env) {
+  const hosts = [...new Set((selectedHosts || []).map(normalizeHostId).filter(Boolean))];
+  const explicitRaw = String(opts.vault || "").trim() || String(env.LMEMORY_VAULT || "").trim();
+  if (explicitRaw) {
+    return {
+      vaultDir: path.resolve(expandTilde(explicitRaw, env)),
+      explicit: true,
+      primaryHost: hosts[0] || "",
+      linkTargets: [],
+    };
+  }
+  const primaryHost = hosts[0] || "pi";
+  const vaultDir = hostVaultPath(primaryHost, env);
+  const seenPaths = new Set([vaultDir]);
+  const linkTargets = [];
+  for (const host of hosts.slice(1)) {
+    const linkPath = hostVaultPath(host, env);
+    if (!seenPaths.has(linkPath)) {
+      seenPaths.add(linkPath);
+      linkTargets.push({ host, path: linkPath });
+    }
+  }
+  return { vaultDir, explicit: false, primaryHost, linkTargets };
+}
+
+/**
+ * Create a cross-host directory symlink from linkPath -> targetVault without
+ * ever deleting non-empty user directories or creating symlink cycles.
+ */
+export function ensureVaultLink(targetVault, linkPath, dryRun = false) {
+  const resolvedTarget = path.resolve(targetVault);
+  const resolvedLink = path.resolve(linkPath);
+  if (resolvedLink === resolvedTarget) {
+    return { path: resolvedLink, target: resolvedTarget, status: "primary" };
+  }
   try {
-    if (fs.existsSync(p.vaultFile)) {
-      const first = fs.readFileSync(p.vaultFile, "utf8").split(/\r?\n/)[0]?.trim();
-      if (first) return path.resolve(expandTilde(first, env));
+    if (fs.existsSync(resolvedLink) && fs.existsSync(resolvedTarget) && fs.realpathSync(resolvedLink) === fs.realpathSync(resolvedTarget)) {
+      return { path: resolvedLink, target: resolvedTarget, status: "linked" };
+    }
+  } catch {
+    // inspect via lstat below
+  }
+
+  let lstat = null;
+  try {
+    lstat = fs.lstatSync(resolvedLink);
+  } catch {
+    lstat = null;
+  }
+
+  if (lstat) {
+    if (lstat.isSymbolicLink()) {
+      try {
+        if (fs.existsSync(resolvedTarget) && fs.realpathSync(resolvedLink) === fs.realpathSync(resolvedTarget)) {
+          return { path: resolvedLink, target: resolvedTarget, status: "linked" };
+        }
+      } catch {
+        // Re-link below when symlink target differs or is broken
+      }
+      if (dryRun) return { path: resolvedLink, target: resolvedTarget, status: "would-link" };
+      fs.unlinkSync(resolvedLink);
+    } else if (lstat.isDirectory()) {
+      const entries = fs.readdirSync(resolvedLink).filter((n) => n !== ".DS_Store");
+      if (entries.length > 0) {
+        return { path: resolvedLink, target: resolvedTarget, status: "skipped-existing-dir" };
+      }
+      if (dryRun) return { path: resolvedLink, target: resolvedTarget, status: "would-link" };
+      fs.rmSync(resolvedLink, { recursive: true, force: true });
+    } else {
+      return { path: resolvedLink, target: resolvedTarget, status: "skipped-existing-file" };
+    }
+  } else if (dryRun) {
+    return { path: resolvedLink, target: resolvedTarget, status: "would-link" };
+  }
+
+  // Prevent reverse circular symlink if targetVault itself points to resolvedLink
+  try {
+    const tStat = fs.lstatSync(resolvedTarget);
+    if (tStat.isSymbolicLink() && path.resolve(path.dirname(resolvedTarget), fs.readlinkSync(resolvedTarget)) === resolvedLink) {
+      return { path: resolvedLink, target: resolvedTarget, status: "skipped-circular-link" };
     }
   } catch {
     // ignore
   }
-  return path.join(home, "Documents", lang === "zh" ? "第二大脑" : "Second Brain");
+
+  try {
+    fs.mkdirSync(path.dirname(resolvedLink), { recursive: true });
+    fs.symlinkSync(resolvedTarget, resolvedLink, process.platform === "win32" ? "junction" : "dir");
+    return { path: resolvedLink, target: resolvedTarget, status: "linked" };
+  } catch {
+    return { path: resolvedLink, target: resolvedTarget, status: "fallback-shared-path" };
+  }
 }
 
 function copyDirMissingOnly(src, dst) {
@@ -423,6 +529,14 @@ export function initVault(vaultDir, lang, env = process.env, dryRun = false) {
   const tmpl = path.join(PKG_ROOT, lang === "zh" ? "template-zh" : "template");
   const added = [];
   if (!dryRun) {
+    try {
+      const st = fs.lstatSync(vaultDir);
+      if (st.isSymbolicLink() && !fs.existsSync(vaultDir)) {
+        fs.unlinkSync(vaultDir);
+      }
+    } catch {
+      // missing
+    }
     const srcTmpl = fs.existsSync(tmpl) ? tmpl : path.join(PKG_ROOT, "template");
     if (fs.existsSync(srcTmpl)) {
       added.push(...copyDirMissingOnly(srcTmpl, vaultDir));
@@ -434,7 +548,16 @@ export function initVault(vaultDir, lang, env = process.env, dryRun = false) {
       const enZones = path.join(PKG_ROOT, "skill", "lmemory", "scripts", "zones_en.psv");
       if (fs.existsSync(enZones)) fs.copyFileSync(enZones, zonesCfg);
     }
-    if (!fs.existsSync(p.vaultFile)) {
+    let currentVault = "";
+    try {
+      if (fs.existsSync(p.vaultFile)) {
+        currentVault = fs.readFileSync(p.vaultFile, "utf8").split(/\r?\n/)[0]?.trim() || "";
+      }
+    } catch {
+      currentVault = "";
+    }
+    if (currentVault !== vaultDir) {
+      backupOnce(p.vaultFile, dryRun);
       writeAtomic(p.vaultFile, `${vaultDir}\n`);
     }
   }
@@ -996,15 +1119,15 @@ export async function runInstaller(opts, env = process.env) {
         selectedHosts = await promptMultiSelect(t.selectHostsTitle, t.selectHostsPipeHint, items, isTty, reader);
       }
     }
-    if (!selectedHosts || selectedHosts.length === 0) {
+    selectedHosts = [...new Set((selectedHosts || []).map(normalizeHostId).filter(Boolean))];
+    if (selectedHosts.length === 0) {
       console.log(t.noHostsSelected);
       return { status: "cancelled", hosts: [] };
     }
 
-    const defVault = defaultVaultPath(lang, env);
-    const vaultDir = path.resolve(
-      expandTilde(opts.vault || (opts.yes ? defVault : await promptText(t.vaultPrompt, defVault, reader)), env)
-    );
+    const vaultPlan = resolveVaultPlan(selectedHosts, opts, env);
+    const vaultDir = vaultPlan.vaultDir;
+    console.log(`\n${vaultPlan.explicit ? t.vaultExplicitNote : t.vaultAutoNote}: ${vaultDir}`);
 
     let importMode = opts.importMode;
     if (!importMode) {
@@ -1082,6 +1205,10 @@ export async function runInstaller(opts, env = process.env) {
     }
 
     const vaultRes = initVault(vaultDir, lang, env, opts.dryRun);
+    const vaultLinks = vaultPlan.linkTargets.map((it) => ({
+      host: it.host,
+      ...ensureVaultLink(vaultDir, it.path, opts.dryRun),
+    }));
     mergeKeysEnv(p.keysEnv, keyUpdate, opts.dryRun);
 
     const wired = selectedHosts.map((h) => wireHost(h, vaultDir, engine, env, opts.dryRun));
@@ -1170,6 +1297,7 @@ export async function runInstaller(opts, env = process.env) {
       engine: { mode: engine.mode, bin: engine.bin },
       vault: vaultDir,
       vaultAdded: vaultRes.addedCount,
+      vaultLinks,
       hosts: wired,
       importMode,
       modelMode,
@@ -1195,7 +1323,7 @@ USAGE:
 
 OPTIONS:
   --apps <list>        Comma-separated agents: pi,codex,antigravity,claude,cursor
-  --vault <path>       Memory vault path (default: ~/Documents/第二大脑 or ~/Documents/Second Brain)
+  --vault <path>       Override memory vault path (default: <first-tool-root>/lmemory, symlinked across selected tools)
   --import <mode>      all | distill | none (default: interactive prompt, or 'all' with --yes)
   --distill-max <N>    Max recent sessions to distill on init (0 = unlimited, default: 10)
   --model-mode <mode>  auto | cli | api (default: auto per-host matching + fallback)

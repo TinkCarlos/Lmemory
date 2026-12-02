@@ -6,7 +6,16 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PKG_ROOT, detectHosts, inferKeyPair, mergeKeysEnv, parseArgs } from "../bin/lmemory-install.mjs";
+import {
+  PKG_ROOT,
+  detectHosts,
+  ensureVaultLink,
+  hostVaultPath,
+  inferKeyPair,
+  mergeKeysEnv,
+  parseArgs,
+  resolveVaultPlan,
+} from "../bin/lmemory-install.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(HERE, "..", "bin", "lmemory-install.mjs");
@@ -96,106 +105,218 @@ function seedHostDirs(home) {
   fs.writeFileSync(path.join(piSessDir, "demo.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
 }
 
-test("parseArgs and inferKeyPair handle flags and key formats", () => {
-  const opts = parseArgs(["--apps", "pi,agy,claude-code", "--import", "distill", "--distill-max", "5", "--yes"]);
+test("parseArgs, hostVaultPath, resolveVaultPlan and inferKeyPair handle flags, overrides and key formats", () => {
+  const opts = parseArgs(["--apps", "pi,agy,claude-code,pi", "--import", "distill", "--distill-max", "5", "--yes", "--vault", "   "]);
   assert.deepEqual(opts.apps, ["pi", "antigravity", "claude"]);
+  assert.equal(opts.vault, "");
   assert.equal(opts.importMode, "distill");
   assert.equal(opts.distillMax, 5);
   assert.equal(opts.yes, true);
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-plan-"));
+  try {
+    // Seed legacy ~/.config/lmemory/vault and OBSIDIAN_VAULT to ensure automatic host-root creation ignores them
+    const cfgVaultFile = path.join(home, ".config", "lmemory", "vault");
+    fs.mkdirSync(path.dirname(cfgVaultFile), { recursive: true });
+    fs.writeFileSync(cfgVaultFile, path.join(home, "Documents", "legacy-brain") + "\n");
+    const env = isolatedEnv(home, { OBSIDIAN_VAULT: path.join(home, "obsidian-ignored") });
+
+    assert.equal(hostVaultPath("pi", env), path.join(home, ".pi", "agent", "lmemory"));
+    assert.equal(hostVaultPath("codex", env), path.join(home, ".codex", "lmemory"));
+    assert.equal(hostVaultPath("antigravity", env), path.join(home, ".gemini", "lmemory"));
+    assert.equal(hostVaultPath("claude", env), path.join(home, ".claude", "lmemory"));
+    assert.equal(hostVaultPath("cursor", env), path.join(home, ".cursor", "lmemory"));
+
+    const autoPlan = resolveVaultPlan(["pi", "codex", "antigravity"], {}, env);
+    assert.equal(autoPlan.explicit, false);
+    assert.equal(autoPlan.vaultDir, path.join(home, ".pi", "agent", "lmemory"));
+    assert.deepEqual(
+      autoPlan.linkTargets.map((x) => [x.host, x.path]),
+      [
+        ["codex", path.join(home, ".codex", "lmemory")],
+        ["antigravity", path.join(home, ".gemini", "lmemory")],
+      ]
+    );
+
+    const cliOverride = resolveVaultPlan(["pi", "codex"], { vault: path.join(home, "explicit-cli") }, env);
+    assert.equal(cliOverride.explicit, true);
+    assert.equal(cliOverride.vaultDir, path.join(home, "explicit-cli"));
+    assert.deepEqual(cliOverride.linkTargets, []);
+
+    const envOverride = resolveVaultPlan(["pi", "codex"], {}, { ...env, LMEMORY_VAULT: path.join(home, "explicit-env") });
+    assert.equal(envOverride.explicit, true);
+    assert.equal(envOverride.vaultDir, path.join(home, "explicit-env"));
+    assert.deepEqual(envOverride.linkTargets, []);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 
   assert.deepEqual(inferKeyPair("DEEPSEEK_API_KEY=sk-abc"), ["DEEPSEEK_API_KEY", "sk-abc"]);
   assert.deepEqual(inferKeyPair("sk-ant-api03-xyz"), ["ANTHROPIC_API_KEY", "sk-ant-api03-xyz"]);
   assert.deepEqual(inferKeyPair("AIzaSyTest123"), ["GEMINI_API_KEY", "AIzaSyTest123"]);
 });
 
-test("non-interactive --yes installs all 5 hosts, backs up configs, initializes vault, and imports Pi history", () => {
+test("non-interactive --yes auto-creates primary host vault, symlinks other hosts, backs up configs, and supports --vault override", () => {
   assert.ok(fs.existsSync(RUST_BIN), "target/release/lmemory must exist for E2E test");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-yes-"));
   try {
     seedHostDirs(home);
-    const vault = path.join(home, "vault");
+    // Seed old vault file to verify backup + update
+    const vaultFile = path.join(home, ".config", "lmemory", "vault");
+    fs.mkdirSync(path.dirname(vaultFile), { recursive: true });
+    fs.writeFileSync(vaultFile, path.join(home, "Documents", "old-brain") + "\n");
+
     const env = isolatedEnv(home);
     const detected = detectHosts(env);
     assert.equal(detected.filter((d) => d.detected).length, 5);
 
     const res = spawnSync(
       process.execPath,
-      [CLI_PATH, "--yes", "--apps", "pi,codex,antigravity,claude,cursor", "--vault", vault, "--import", "all", "--rust-bin", RUST_BIN, "--lang", "zh"],
+      [CLI_PATH, "--yes", "--apps", "pi,codex,antigravity,claude,cursor", "--import", "all", "--rust-bin", RUST_BIN, "--lang", "zh"],
       { env, encoding: "utf8", timeout: 60_000 }
     );
     assert.equal(res.status, 0, res.stderr || res.stdout);
     assert.ok(res.stdout.includes('"status": "done"'), res.stdout);
     assert.ok(res.stdout.includes('"pages": 1'), res.stdout);
+    assert.ok(!res.stdout.includes("请输入记忆库目录") && !res.stdout.includes("Memory vault directory"));
 
-    // Backups created & unrelated entries preserved
+    const primaryVault = path.join(home, ".pi", "agent", "lmemory");
+    assert.ok(!fs.lstatSync(primaryVault).isSymbolicLink());
+    assert.ok(fs.existsSync(path.join(primaryVault, "Agent第二大脑.md")));
+    const excerpts = fs.readdirSync(path.join(primaryVault, "05 时间日志", "会话摘录"));
+    assert.equal(excerpts.length, 1);
+    assert.ok(excerpts[0].startsWith("2026-08-06｜"));
+
+    // Secondary hosts have directory symlinks resolving to primaryVault
+    for (const sec of [
+      path.join(home, ".codex", "lmemory"),
+      path.join(home, ".gemini", "lmemory"),
+      path.join(home, ".claude", "lmemory"),
+      path.join(home, ".cursor", "lmemory"),
+    ]) {
+      assert.ok(fs.lstatSync(sec).isSymbolicLink(), `${sec} must be a symlink`);
+      assert.equal(fs.realpathSync(sec), fs.realpathSync(primaryVault));
+    }
+
+    // Backups created, vaultFile updated, and all 5 hosts point to primaryVault
+    assert.equal(fs.readFileSync(vaultFile, "utf8").trim(), primaryVault);
+    assert.ok(fs.existsSync(`${vaultFile}.lmemory-bak`));
+
     const piMcp = JSON.parse(fs.readFileSync(path.join(home, ".pi", "agent", "mcp.json"), "utf8"));
     assert.ok(piMcp.mcpServers.other && piMcp.mcpServers.lmemory);
+    assert.deepEqual(piMcp.mcpServers.lmemory.args, ["--vault", primaryVault, "mcp"]);
     assert.ok(fs.existsSync(path.join(home, ".pi", "agent", "mcp.json.lmemory-bak")));
 
     const codexToml = fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8");
     assert.ok(codexToml.includes("[mcp_servers.other]") && codexToml.includes("[mcp_servers.lmemory]"));
+    assert.ok(codexToml.includes(JSON.stringify(primaryVault)));
     const codexHooks = JSON.parse(fs.readFileSync(path.join(home, ".codex", "hooks.json"), "utf8"));
     assert.ok(codexHooks.hooks?.SessionStart && codexHooks.hooks?.Stop);
 
     const agyMcp = JSON.parse(fs.readFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), "utf8"));
     assert.ok(agyMcp.mcpServers.codegraph && agyMcp.mcpServers.lmemory);
+    assert.deepEqual(agyMcp.mcpServers.lmemory.args, ["--vault", primaryVault, "mcp"]);
     const agyHooks = JSON.parse(fs.readFileSync(path.join(home, ".gemini", "config", "hooks.json"), "utf8"));
     assert.ok(agyHooks.lmemory?.SessionStart && agyHooks.lmemory?.PreInvocation && agyHooks.lmemory?.Stop);
     assert.ok(!JSON.stringify(agyHooks).includes("_npx"));
 
     const claudeJson = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8"));
     assert.ok(claudeJson.mcpServers.other && claudeJson.mcpServers.lmemory);
+    assert.deepEqual(claudeJson.mcpServers.lmemory.args, ["--vault", primaryVault, "mcp"]);
 
     const cursorHooks = JSON.parse(fs.readFileSync(path.join(home, ".cursor", "hooks.json"), "utf8"));
     assert.equal(cursorHooks.version, 1);
     assert.ok(cursorHooks.hooks?.sessionStart && cursorHooks.hooks?.stop);
     assert.ok(fs.existsSync(path.join(home, ".cursor", "rules", "lmemory.mdc")));
 
-    // Vault & Pi excerpt check
-    assert.ok(fs.existsSync(path.join(vault, "Agent第二大脑.md")));
-    const excerpts = fs.readdirSync(path.join(vault, "05 时间日志", "会话摘录"));
-    assert.equal(excerpts.length, 1);
-    assert.ok(excerpts[0].startsWith("2026-08-06｜"));
-
-    // Doctor check in output
     assert.ok(res.stdout.includes("Antigravity") && res.stdout.includes("Pi"), res.stdout);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+
+  // Explicit --vault override must not create host-root symlinks
+  const ovHome = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-ov-"));
+  try {
+    seedHostDirs(ovHome);
+    const customVault = path.join(ovHome, "custom-explicit-vault");
+    const ovRes = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--yes", "--apps", "pi,codex", "--vault", customVault, "--import", "none", "--rust-bin", RUST_BIN, "--lang", "zh"],
+      { env: isolatedEnv(ovHome), encoding: "utf8", timeout: 30_000 }
+    );
+    assert.equal(ovRes.status, 0, ovRes.stderr || ovRes.stdout);
+    assert.ok(fs.existsSync(path.join(customVault, "Agent第二大脑.md")));
+    assert.equal(fs.existsSync(path.join(ovHome, ".pi", "agent", "lmemory")), false);
+    assert.equal(fs.existsSync(path.join(ovHome, ".codex", "lmemory")), false);
+  } finally {
+    fs.rmSync(ovHome, { recursive: true, force: true });
+  }
 });
 
-test("interactive piped-stdin flow wires only chosen subset and custom vault", () => {
+test("interactive piped-stdin flow skips vault prompt, auto-creates host-root vault, and protects non-empty secondary dirs", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-pipe-"));
   try {
     seedHostDirs(home);
-    const customVault = path.join(home, "custom-brain");
     const env = isolatedEnv(home);
-    // Prompts: 1) hosts "1,3" (pi, antigravity), 2) vault path, 3) import mode "1" (all local)
-    const stdinInput = `1,3\n${customVault}\n1\n`;
+    // Prompts (no vault prompt!): 1) hosts "1,3" (pi, antigravity), 2) import mode "1" (all local)
+    const stdinInput = "1,3\n1\n";
     const res = spawnSync(
       process.execPath,
       [CLI_PATH, "--rust-bin", RUST_BIN, "--lang", "zh"],
       { env, input: stdinInput, encoding: "utf8", timeout: 60_000 }
     );
     assert.equal(res.status, 0, res.stderr || res.stdout);
-    assert.ok(fs.existsSync(path.join(customVault, "Agent第二大脑.md")));
-    assert.equal(fs.readdirSync(path.join(customVault, "05 时间日志", "会话摘录")).length, 1);
+    assert.ok(!res.stdout.includes("请输入记忆库目录"), "must never prompt for vault directory");
+    assert.ok(!res.stdout.includes("Memory vault directory"), "must never prompt for vault directory");
+
+    const piVault = path.join(home, ".pi", "agent", "lmemory");
+    const agyVaultLink = path.join(home, ".gemini", "lmemory");
+    assert.ok(fs.existsSync(path.join(piVault, "Agent第二大脑.md")));
+    assert.equal(fs.readdirSync(path.join(piVault, "05 时间日志", "会话摘录")).length, 1);
+    assert.ok(fs.lstatSync(agyVaultLink).isSymbolicLink());
+    assert.equal(fs.realpathSync(agyVaultLink), fs.realpathSync(piVault));
 
     // Only pi and antigravity wired; cursor & claude untouched
     const piMcp = JSON.parse(fs.readFileSync(path.join(home, ".pi", "agent", "mcp.json"), "utf8"));
-    assert.ok(piMcp.mcpServers.lmemory);
+    assert.deepEqual(piMcp.mcpServers.lmemory.args, ["--vault", piVault, "mcp"]);
     const agyMcp = JSON.parse(fs.readFileSync(path.join(home, ".gemini", "config", "mcp_config.json"), "utf8"));
-    assert.ok(agyMcp.mcpServers.lmemory);
+    assert.deepEqual(agyMcp.mcpServers.lmemory.args, ["--vault", piVault, "mcp"]);
     const claudeJson = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8"));
     assert.equal(claudeJson.mcpServers.lmemory, undefined);
     const cursorMcp = JSON.parse(fs.readFileSync(path.join(home, ".cursor", "mcp.json"), "utf8"));
     assert.equal(cursorMcp.mcpServers.lmemory, undefined);
+
+    // Pre-existing non-empty secondary dir must be preserved and safely skipped
+    const guardHome = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-guard-"));
+    try {
+      seedHostDirs(guardHome);
+      const keepFile = path.join(guardHome, ".gemini", "lmemory", "keep.md");
+      fs.mkdirSync(path.dirname(keepFile), { recursive: true });
+      fs.writeFileSync(keepFile, "user data\n");
+      const gRes = spawnSync(
+        process.execPath,
+        [CLI_PATH, "--yes", "--apps", "pi,antigravity", "--import", "none", "--rust-bin", RUST_BIN, "--lang", "zh"],
+        { env: isolatedEnv(guardHome), encoding: "utf8", timeout: 30_000 }
+      );
+      assert.equal(gRes.status, 0, gRes.stderr || gRes.stdout);
+      assert.equal(fs.readFileSync(keepFile, "utf8"), "user data\n");
+      assert.ok(gRes.stdout.includes('"status": "skipped-existing-dir"'), gRes.stdout);
+      const gAgyMcp = JSON.parse(fs.readFileSync(path.join(guardHome, ".gemini", "config", "mcp_config.json"), "utf8"));
+      assert.deepEqual(gAgyMcp.mcpServers.lmemory.args, ["--vault", path.join(guardHome, ".pi", "agent", "lmemory"), "mcp"]);
+      // ensureVaultLink helper guard on dangling symlink at secondary path
+      const brokenLink = path.join(guardHome, ".codex", "lmemory");
+      fs.symlinkSync("/nonexistent-target-12345", brokenLink);
+      const linkOut = ensureVaultLink(path.join(guardHome, ".pi", "agent", "lmemory"), brokenLink, false);
+      assert.equal(linkOut.status, "linked");
+    } finally {
+      fs.rmSync(guardHome, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
-test("symlink npx invocation works and mergeKeysEnv preserves existing keys with 0o600", () => {
+test("symlink npx invocation, --yes --dry-run preview, and API key 0o600 save work without vault prompt", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-link-"));
   try {
     seedHostDirs(home);
@@ -205,14 +326,18 @@ test("symlink npx invocation works and mergeKeysEnv preserves existing keys with
     fs.symlinkSync(CLI_PATH, link);
 
     const env = isolatedEnv(home);
-    const dry = spawnSync(link, ["--yes", "--dry-run", "--apps", "pi", "--no-download"], {
+    const dry = spawnSync(link, ["--yes", "--dry-run", "--apps", "pi,codex", "--no-download"], {
       env,
       encoding: "utf8",
       timeout: 30_000,
     });
     assert.equal(dry.status, 0, dry.stderr || dry.stdout);
     assert.ok(dry.stdout.includes('"status": "dry-run"'), dry.stdout);
-    // Dry-run must not write vault or mcp.json
+    assert.ok(dry.stdout.includes(path.join(home, ".pi", "agent", "lmemory")), dry.stdout);
+    assert.ok(dry.stdout.includes('"status": "would-link"'), dry.stdout);
+    // Dry-run must not write vault, symlinks, or mcp.json
+    assert.equal(fs.existsSync(path.join(home, ".pi", "agent", "lmemory")), false);
+    assert.equal(fs.existsSync(path.join(home, ".codex", "lmemory")), false);
     const piMcp = JSON.parse(fs.readFileSync(path.join(home, ".pi", "agent", "mcp.json"), "utf8"));
     assert.equal(piMcp.mcpServers.lmemory, undefined);
 
@@ -228,21 +353,22 @@ test("symlink npx invocation works and mergeKeysEnv preserves existing keys with
     assert.ok(txt.includes("LMEMORY_LEARN_CLI=pi"));
     assert.ok(PKG_ROOT.endsWith("Lmemory"));
 
-    // Interactive piped distill + API key strategy must save 0o600 key without echoing secret
+    // Interactive piped distill + API key strategy (no vault prompt line!)
     const pipeApiHome = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-api-"));
     try {
       seedHostDirs(pipeApiHome);
-      const apiVault = path.join(pipeApiHome, "vault");
       const apiEnv = isolatedEnv(pipeApiHome);
-      // 1) hosts: "1" (pi), 2) vault: apiVault, 3) import: "2" (distill), 4) max: "0", 5) model: "3" (api), 6) key
-      const stdinApi = `1\n${apiVault}\n2\n0\n3\nDEEPSEEK_API_KEY=sk-secret-never-echo-999\n`;
+      // 1) hosts: "1" (pi), 2) import: "2" (distill), 3) max: "0", 4) model: "3" (api), 5) key
+      const stdinApi = "1\n2\n0\n3\nDEEPSEEK_API_KEY=sk-secret-never-echo-999\n";
       const apiRes = spawnSync(
         process.execPath,
         [CLI_PATH, "--rust-bin", RUST_BIN, "--lang", "zh"],
         { env: apiEnv, input: stdinApi, encoding: "utf8", timeout: 60_000 }
       );
       assert.equal(apiRes.status, 0, apiRes.stderr || apiRes.stdout);
+      assert.ok(!apiRes.stdout.includes("请输入记忆库目录"));
       assert.ok(!apiRes.stdout.includes("sk-secret-never-echo-999"), "API key must never be echoed");
+      assert.ok(fs.existsSync(path.join(pipeApiHome, ".pi", "agent", "lmemory", "Agent第二大脑.md")));
       const savedKeys = path.join(pipeApiHome, ".dsh-lmemory-keys.env");
       assert.equal(fs.statSync(savedKeys).mode & 0o777, 0o600);
       assert.ok(fs.readFileSync(savedKeys, "utf8").includes("DEEPSEEK_API_KEY=sk-secret-never-echo-999"));
