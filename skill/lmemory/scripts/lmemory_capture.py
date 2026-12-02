@@ -82,7 +82,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import zones  # noqa: E402
-from lmemory_home import project_root, vault_path  # noqa: E402
+from lmemory_home import hook_args, project_root, vault_path  # noqa: E402
 from lmemory_redact import human_words, redact  # noqa: E402
 
 DAYS = 30
@@ -874,5 +874,6 @@ def _exec_rust_bin(subcmd: str, argv: list[str]) -> None:
 
 
 if __name__ == "__main__":
+    sys.argv[1:] = hook_args(sys.argv[1:])
     _exec_rust_bin("capture", sys.argv[1:])
     raise SystemExit(main())

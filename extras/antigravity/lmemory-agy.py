@@ -12,11 +12,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-import lmemory
+# npm installs this adapter beside the router scripts. Standalone installs use the Python package.
+if not Path(__file__).with_name("lmemory_home.py").is_file():
+    import lmemory
 
-ROUTER_DIR = Path(lmemory.__file__).resolve().parent.parent / "lmemory_router"
-if str(ROUTER_DIR) not in sys.path:
-    sys.path.insert(0, str(ROUTER_DIR))
+    sys.path.insert(0, str(Path(lmemory.__file__).resolve().parent.parent / "lmemory_router"))
 
 import import_sessions  # noqa: E402
 import lmemory_capture  # noqa: E402
@@ -661,4 +661,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--vault"]:
+        sys.argv[1:] = lmemory_home.hook_args(sys.argv[1:])
     raise SystemExit(main())

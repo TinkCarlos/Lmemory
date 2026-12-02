@@ -24,6 +24,15 @@ def adopt_env() -> None:
 adopt_env()
 
 
+def hook_args(argv: list[str]) -> list[str]:
+    """Pin a generated hook and its children to the same vault as its MCP server."""
+    if argv[:1] == ["--vault"] and len(argv) >= 2:
+        os.environ["LMEMORY_VAULT"] = argv[1]
+        adopt_env()
+        return argv[2:]
+    return argv
+
+
 def vault_file() -> Path:
     raw = os.environ.get("LMEMORY_VAULT_FILE", "")
     if raw:

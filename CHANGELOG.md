@@ -4,6 +4,13 @@
 
 Nothing yet.
 
+## 2.2.4 — 2026-12-02
+
+- **Reinstall keeps your vault.** Running `npx dsh-lmemory` again on a machine that already has a vault reuses it (no new empty vault, no host-root links, no template files seeded into it); only a fresh install auto-creates `<first-tool-root>/lmemory`. Priority: `--vault` > `LMEMORY_VAULT` > existing non-empty vault > automatic creation.
+
+- Generated Codex, Cursor and Antigravity capture hooks use the same vault as MCP queries, including background imports when the host has an older vault environment variable.
+- The installer reports the physical vault path and preserves offline vault links. Shared links skip nested paths and non-empty directories. Replacing an existing link keeps the original if the operation fails.
+
 ## 2.2.3 — 2026-12-02
 
 Improves the `npx dsh-lmemory` onboarding flow by removing manual vault directory selection and automatically creating a cross-host shared `lmemory` vault under selected tool roots.

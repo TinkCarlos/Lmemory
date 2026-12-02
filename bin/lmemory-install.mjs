@@ -44,6 +44,7 @@ const I18N = {
     noHostsSelected: "未选择任何 Agent 工具，已取消操作。",
     vaultAutoNote: "记忆库目录（自动创建）",
     vaultExplicitNote: "记忆库目录（已指定）",
+    vaultReusedNote: "记忆库目录（沿用已有）",
     importTitle: "请选择历史对话初始化方式：",
     importChoices: [
       "全量导入所选工具的历史对话原文（推荐，纯本地几秒完成，0 模型消耗）",
@@ -70,6 +71,7 @@ const I18N = {
     noHostsSelected: "No agent tools selected; cancelled.",
     vaultAutoNote: "Memory vault (auto-created)",
     vaultExplicitNote: "Memory vault (specified)",
+    vaultReusedNote: "Memory vault (existing, reused)",
     importTitle: "How would you like to initialize conversation history?",
     importChoices: [
       "Import full history locally for selected tools (recommended, fast, 0 model calls)",
@@ -363,25 +365,59 @@ export function hostVaultPath(hostId, env = process.env) {
   return root ? path.resolve(root, "lmemory") : path.resolve(home, ".lmemory");
 }
 
+// Resolve the existing prefix too, so dry-runs see directory aliases before new folders exist.
+function physicalPath(dir) {
+  try {
+    return fs.realpathSync(dir);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`Cannot access the target of the vault symlink: ${dir}`, { cause: error });
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) throw error;
+    return path.join(physicalPath(parent), path.basename(dir));
+  }
+}
+
+/** The vault this machine already uses (recorded in the vault file), or "" when absent or stale. */
+function existingVaultPath(env = process.env) {
+  const p = hostPaths(getHome(env), env);
+  try {
+    if (!fs.existsSync(p.vaultFile)) return "";
+    const first = fs.readFileSync(p.vaultFile, "utf8").split(/\r?\n/)[0]?.trim();
+    if (!first) return "";
+    const dir = path.resolve(expandTilde(first, env));
+    return fs.statSync(dir).isDirectory() && fs.readdirSync(dir).some((n) => n !== ".DS_Store") ? fs.realpathSync(dir) : "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Determine the primary vault path and any secondary host-root symlinks.
- * Automatic mode puts the real vault in the first selected tool's root and
- * shares it with remaining selected tools via symlinks; only --vault or
- * LMEMORY_VAULT overrides this.
+ * Priority: --vault > LMEMORY_VAULT > the vault this machine already uses (reinstall/upgrade keeps
+ * it, no new empty vault) > a fresh install, which puts the real vault in the first selected tool's
+ * root and shares it with the remaining selected tools via symlinks.
  */
 export function resolveVaultPlan(selectedHosts, opts = {}, env = process.env) {
   const hosts = [...new Set((selectedHosts || []).map(normalizeHostId).filter(Boolean))];
   const explicitRaw = String(opts.vault || "").trim() || String(env.LMEMORY_VAULT || "").trim();
   if (explicitRaw) {
     return {
-      vaultDir: path.resolve(expandTilde(explicitRaw, env)),
+      vaultDir: physicalPath(path.resolve(expandTilde(explicitRaw, env))),
       explicit: true,
+      reused: false,
       primaryHost: hosts[0] || "",
       linkTargets: [],
     };
   }
+  const existing = existingVaultPath(env);
+  if (existing) {
+    return { vaultDir: existing, explicit: false, reused: true, primaryHost: hosts[0] || "", linkTargets: [] };
+  }
   const primaryHost = hosts[0] || "pi";
-  const vaultDir = hostVaultPath(primaryHost, env);
+  const vaultDir = physicalPath(hostVaultPath(primaryHost, env));
   const seenPaths = new Set([vaultDir]);
   const linkTargets = [];
   for (const host of hosts.slice(1)) {
@@ -391,7 +427,7 @@ export function resolveVaultPlan(selectedHosts, opts = {}, env = process.env) {
       linkTargets.push({ host, path: linkPath });
     }
   }
-  return { vaultDir, explicit: false, primaryHost, linkTargets };
+  return { vaultDir, explicit: false, reused: false, primaryHost, linkTargets };
 }
 
 /**
@@ -399,67 +435,50 @@ export function resolveVaultPlan(selectedHosts, opts = {}, env = process.env) {
  * ever deleting non-empty user directories or creating symlink cycles.
  */
 export function ensureVaultLink(targetVault, linkPath, dryRun = false) {
-  const resolvedTarget = path.resolve(targetVault);
-  const resolvedLink = path.resolve(linkPath);
-  if (resolvedLink === resolvedTarget) {
-    return { path: resolvedLink, target: resolvedTarget, status: "primary" };
-  }
+  const target = physicalPath(path.resolve(targetVault));
+  const link = path.resolve(linkPath);
+  const result = (status) => ({ path: link, target, status });
+  const type = process.platform === "win32" ? "junction" : "dir";
   try {
-    if (fs.existsSync(resolvedLink) && fs.existsSync(resolvedTarget) && fs.realpathSync(resolvedLink) === fs.realpathSync(resolvedTarget)) {
-      return { path: resolvedLink, target: resolvedTarget, status: "linked" };
-    }
-  } catch {
-    // inspect via lstat below
-  }
+    // Resolve the parent, not the last component: the entry itself is what we may replace.
+    const entry = path.join(physicalPath(path.dirname(link)), path.basename(link));
+    const relative = path.relative(target, entry);
+    if (!relative) return result("primary");
+    const inside = (rel) => rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    if (inside(relative) || inside(path.relative(entry, target))) return result("skipped-circular-link");
 
-  let lstat = null;
-  try {
-    lstat = fs.lstatSync(resolvedLink);
-  } catch {
-    lstat = null;
-  }
+    const st = fs.lstatSync(link, { throwIfNoEntry: false });
+    if (st?.isSymbolicLink()) {
+      if (fs.existsSync(link) && fs.realpathSync(link) === target) return result("linked");
+      if (dryRun) return result("would-link");
 
-  if (lstat) {
-    if (lstat.isSymbolicLink()) {
+      // Rename commits the replacement in one operation. A failed replacement leaves the old link.
+      const tmp = path.join(path.dirname(link), `.lmemory-link-${crypto.randomUUID()}`);
+      fs.symlinkSync(target, tmp, type);
       try {
-        if (fs.existsSync(resolvedTarget) && fs.realpathSync(resolvedLink) === fs.realpathSync(resolvedTarget)) {
-          return { path: resolvedLink, target: resolvedTarget, status: "linked" };
-        }
-      } catch {
-        // Re-link below when symlink target differs or is broken
+        fs.renameSync(tmp, link);
+      } catch (error) {
+        fs.unlinkSync(tmp);
+        throw error;
       }
-      if (dryRun) return { path: resolvedLink, target: resolvedTarget, status: "would-link" };
-      fs.unlinkSync(resolvedLink);
-    } else if (lstat.isDirectory()) {
-      const entries = fs.readdirSync(resolvedLink).filter((n) => n !== ".DS_Store");
-      if (entries.length > 0) {
-        return { path: resolvedLink, target: resolvedTarget, status: "skipped-existing-dir" };
+      return result("linked");
+    }
+    if (st && !st.isDirectory()) return result("skipped-existing-file");
+    if (dryRun) return result(st && fs.readdirSync(link).length ? "skipped-existing-dir" : "would-link");
+    if (st) {
+      // Let the filesystem check emptiness at removal, including files arriving during installation.
+      try {
+        fs.rmdirSync(link);
+      } catch (error) {
+        if (error.code === "ENOTEMPTY" || error.code === "EEXIST") return result("skipped-existing-dir");
+        throw error;
       }
-      if (dryRun) return { path: resolvedLink, target: resolvedTarget, status: "would-link" };
-      fs.rmSync(resolvedLink, { recursive: true, force: true });
-    } else {
-      return { path: resolvedLink, target: resolvedTarget, status: "skipped-existing-file" };
     }
-  } else if (dryRun) {
-    return { path: resolvedLink, target: resolvedTarget, status: "would-link" };
-  }
-
-  // Prevent reverse circular symlink if targetVault itself points to resolvedLink
-  try {
-    const tStat = fs.lstatSync(resolvedTarget);
-    if (tStat.isSymbolicLink() && path.resolve(path.dirname(resolvedTarget), fs.readlinkSync(resolvedTarget)) === resolvedLink) {
-      return { path: resolvedLink, target: resolvedTarget, status: "skipped-circular-link" };
-    }
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(target, link, type);
+    return result("linked");
   } catch {
-    // ignore
-  }
-
-  try {
-    fs.mkdirSync(path.dirname(resolvedLink), { recursive: true });
-    fs.symlinkSync(resolvedTarget, resolvedLink, process.platform === "win32" ? "junction" : "dir");
-    return { path: resolvedLink, target: resolvedTarget, status: "linked" };
-  } catch {
-    return { path: resolvedLink, target: resolvedTarget, status: "fallback-shared-path" };
+    return result("fallback-shared-path");
   }
 }
 
@@ -523,28 +542,23 @@ function copyDirOverwriteKeepingAliases(src, dst) {
   }
 }
 
-export function initVault(vaultDir, lang, env = process.env, dryRun = false) {
+export function initVault(vaultDir, lang, env = process.env, dryRun = false, seedTemplate = true) {
   const home = getHome(env);
   const p = hostPaths(home, env);
   const tmpl = path.join(PKG_ROOT, lang === "zh" ? "template-zh" : "template");
   const added = [];
   if (!dryRun) {
-    try {
-      const st = fs.lstatSync(vaultDir);
-      if (st.isSymbolicLink() && !fs.existsSync(vaultDir)) {
-        fs.unlinkSync(vaultDir);
-      }
-    } catch {
-      // missing
-    }
     const srcTmpl = fs.existsSync(tmpl) ? tmpl : path.join(PKG_ROOT, "template");
-    if (fs.existsSync(srcTmpl)) {
+    if (!seedTemplate) {
+      // An existing vault already has its own pages; never seed template files into it.
+      fs.mkdirSync(vaultDir, { recursive: true });
+    } else if (fs.existsSync(srcTmpl)) {
       added.push(...copyDirMissingOnly(srcTmpl, vaultDir));
     } else {
       fs.mkdirSync(vaultDir, { recursive: true });
     }
     const zonesCfg = path.join(vaultDir, "lmemory-zones.psv");
-    if (!fs.existsSync(zonesCfg) && lang === "en") {
+    if (seedTemplate && !fs.existsSync(zonesCfg) && lang === "en") {
       const enZones = path.join(PKG_ROOT, "skill", "lmemory", "scripts", "zones_en.psv");
       if (fs.existsSync(enZones)) fs.copyFileSync(enZones, zonesCfg);
     }
@@ -735,7 +749,18 @@ function upsertCodexToml(cfgPath, vaultDir, engine, stateDir, dryRun) {
   return { status: "ok", file: cfgPath };
 }
 
-function upsertCodexOrCursorHooks(appId, cfgPath, engine, dryRun) {
+function hookCommand(engine, vaultDir, nativeCommand, script, ...args) {
+  const argv = engine.mode === "rust"
+    ? [engine.bin, "--vault", vaultDir, nativeCommand, ...args]
+    : [engine.bin, script, "--vault", vaultDir, ...args];
+  return argv.map((arg) => {
+    if (/^[A-Za-z0-9_./:-]+$/.test(arg)) return arg;
+    if (process.platform === "win32") return `"${arg.replace(/(\\+)$/, "$1$1")}"`;
+    return `'${arg.replaceAll("'", "'\\''")}'`;
+  }).join(" ");
+}
+
+function upsertCodexOrCursorHooks(appId, cfgPath, engine, vaultDir, dryRun) {
   const parsed = readJsonSafe(cfgPath);
   if (parsed === null) return { status: "skipped-invalid-json", file: cfgPath };
   if (parsed.hooks !== undefined && (typeof parsed.hooks !== "object" || Array.isArray(parsed.hooks))) {
@@ -779,12 +804,8 @@ function upsertCodexOrCursorHooks(appId, cfgPath, engine, dryRun) {
           ["stop", "turn", 5],
           ["sessionEnd", "end", 5],
         ];
-  const quoteArg = (a) => (/[^A-Za-z0-9_./:-]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
   for (const [ev, sub, timeout] of events) {
-    const cmd =
-      engine.mode === "rust"
-        ? [engine.bin, "capture", sub, "--agent", appId].map(quoteArg).join(" ")
-        : [engine.bin, engine.captureScript, sub, "--agent", appId].map(quoteArg).join(" ");
+    const cmd = hookCommand(engine, vaultDir, "capture", engine.captureScript, sub, "--agent", appId);
     const entry = appId === "codex" ? { hooks: [{ type: "command", command: cmd, timeout }] } : { command: cmd, timeout };
     hooks[ev] = [...(Array.isArray(hooks[ev]) ? hooks[ev] : []), entry];
   }
@@ -797,14 +818,10 @@ function upsertCodexOrCursorHooks(appId, cfgPath, engine, dryRun) {
   return { status: "ok", file: cfgPath };
 }
 
-function upsertAntigravityHooks(cfgPath, engine, agyAdapterDst, dryRun) {
+function upsertAntigravityHooks(cfgPath, engine, agyAdapterDst, vaultDir, dryRun) {
   const parsed = readJsonSafe(cfgPath);
   if (parsed === null) return { status: "skipped-invalid-json", file: cfgPath };
-  const quoteArg = (a) => (/[^A-Za-z0-9_./:-]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
-  const mkCmd = (sub) =>
-    engine.mode === "rust"
-      ? [engine.bin, "agy-hook", sub].map(quoteArg).join(" ")
-      : [engine.bin, agyAdapterDst, sub].map(quoteArg).join(" ");
+  const mkCmd = (sub) => hookCommand(engine, vaultDir, "agy-hook", agyAdapterDst, sub);
   const entry = {
     SessionStart: [{ type: "command", command: mkCmd("start"), timeout: 10 }],
     PreInvocation: [{ type: "command", command: mkCmd("prompt"), timeout: 10 }],
@@ -850,7 +867,7 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
   if (hostId === "antigravity") {
     const mcpR = upsertJsonMcp(path.join(p.agyDir, "mcp_config.json"), vaultDir, engine, p.stateDir, dryRun);
     const adapterSrc = path.join(PKG_ROOT, "extras", "antigravity", "lmemory-agy.py");
-    const adapterDst = path.join(p.agyDir, "hooks", "lmemory-agy.py");
+    const adapterDst = path.join(p.skillHome, "scripts", "lmemory-agy.py");
     if (!dryRun && fs.existsSync(adapterSrc)) {
       fs.mkdirSync(path.dirname(adapterDst), { recursive: true });
       fs.copyFileSync(adapterSrc, adapterDst);
@@ -860,7 +877,7 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
         // ignore
       }
     }
-    const hooksR = upsertAntigravityHooks(path.join(p.agyDir, "hooks.json"), engine, adapterDst, dryRun);
+    const hooksR = upsertAntigravityHooks(path.join(p.agyDir, "hooks.json"), engine, adapterDst, vaultDir, dryRun);
     const skillSrc = path.join(PKG_ROOT, "plugin", "skills", "lmemory", "SKILL.md");
     const skillDst = path.join(p.agyDir, "skills", "lmemory", "SKILL.md");
     if (!dryRun && fs.existsSync(skillSrc)) {
@@ -874,7 +891,7 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
         const cfgDir = path.join(t3Agy, ent.name, "config");
         if (fs.existsSync(cfgDir)) {
           upsertJsonMcp(path.join(cfgDir, "mcp_config.json"), vaultDir, engine, p.stateDir, dryRun);
-          upsertAntigravityHooks(path.join(cfgDir, "hooks.json"), engine, adapterDst, dryRun);
+          upsertAntigravityHooks(path.join(cfgDir, "hooks.json"), engine, adapterDst, vaultDir, dryRun);
         }
       }
     }
@@ -883,7 +900,7 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
 
   if (hostId === "codex") {
     const mcpR = upsertCodexToml(path.join(p.codexDir, "config.toml"), vaultDir, engine, p.stateDir, dryRun);
-    const hooksR = upsertCodexOrCursorHooks("codex", path.join(p.codexDir, "hooks.json"), engine, dryRun);
+    const hooksR = upsertCodexOrCursorHooks("codex", path.join(p.codexDir, "hooks.json"), engine, vaultDir, dryRun);
     return { host: hostId, status: mcpR.status, hooks: hooksR.status, file: mcpR.file };
   }
 
@@ -894,7 +911,7 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
 
   if (hostId === "cursor") {
     const mcpR = upsertJsonMcp(path.join(p.cursorDir, "mcp.json"), vaultDir, engine, p.stateDir, dryRun);
-    const hooksR = upsertCodexOrCursorHooks("cursor", path.join(p.cursorDir, "hooks.json"), engine, dryRun);
+    const hooksR = upsertCodexOrCursorHooks("cursor", path.join(p.cursorDir, "hooks.json"), engine, vaultDir, dryRun);
     const ruleSrc = path.join(PKG_ROOT, "extras", "cursor", "lmemory.mdc");
     const askSrc = path.join(PKG_ROOT, "extras", "cursor", "lmemory-ask-product.mdc");
     const ruleDst = expandTilde(env.LMEMORY_CURSOR_RULE || path.join(p.cursorDir, "rules", "lmemory.mdc"), env);
@@ -1127,7 +1144,8 @@ export async function runInstaller(opts, env = process.env) {
 
     const vaultPlan = resolveVaultPlan(selectedHosts, opts, env);
     const vaultDir = vaultPlan.vaultDir;
-    console.log(`\n${vaultPlan.explicit ? t.vaultExplicitNote : t.vaultAutoNote}: ${vaultDir}`);
+    const vaultNote = vaultPlan.explicit ? t.vaultExplicitNote : vaultPlan.reused ? t.vaultReusedNote : t.vaultAutoNote;
+    console.log(`\n${vaultNote}: ${vaultDir}`);
 
     let importMode = opts.importMode;
     if (!importMode) {
@@ -1204,7 +1222,7 @@ export async function runInstaller(opts, env = process.env) {
       engine.captureScript = path.join(p.skillHome, "scripts", "lmemory_capture.py");
     }
 
-    const vaultRes = initVault(vaultDir, lang, env, opts.dryRun);
+    const vaultRes = initVault(vaultDir, lang, env, opts.dryRun, !vaultPlan.reused);
     const vaultLinks = vaultPlan.linkTargets.map((it) => ({
       host: it.host,
       ...ensureVaultLink(vaultDir, it.path, opts.dryRun),
@@ -1323,7 +1341,7 @@ USAGE:
 
 OPTIONS:
   --apps <list>        Comma-separated agents: pi,codex,antigravity,claude,cursor
-  --vault <path>       Override memory vault path (default: <first-tool-root>/lmemory, symlinked across selected tools)
+  --vault <path>       Override memory vault path (default: keep the existing vault; fresh installs create <first-tool-root>/lmemory)
   --import <mode>      all | distill | none (default: interactive prompt, or 'all' with --yes)
   --distill-max <N>    Max recent sessions to distill on init (0 = unlimited, default: 10)
   --model-mode <mode>  auto | cli | api (default: auto per-host matching + fallback)

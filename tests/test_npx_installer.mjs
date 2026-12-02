@@ -21,6 +21,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(HERE, "..", "bin", "lmemory-install.mjs");
 const RUST_BIN = path.resolve(HERE, "..", "target", "release", process.platform === "win32" ? "lmemory.exe" : "lmemory");
 
+function mkRealTemp(prefix) {
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+}
+
 function isolatedEnv(home, extra = {}) {
   const clean = { ...process.env };
   for (const k of [
@@ -113,9 +117,9 @@ test("parseArgs, hostVaultPath, resolveVaultPlan and inferKeyPair handle flags, 
   assert.equal(opts.distillMax, 5);
   assert.equal(opts.yes, true);
 
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-plan-"));
+  const home = mkRealTemp("lmemory-npx-plan-");
   try {
-    // Seed legacy ~/.config/lmemory/vault and OBSIDIAN_VAULT to ensure automatic host-root creation ignores them
+    // Seed a stale ~/.config/lmemory/vault record (its directory is missing) and OBSIDIAN_VAULT: both must fall back to automatic host-root creation
     const cfgVaultFile = path.join(home, ".config", "lmemory", "vault");
     fs.mkdirSync(path.dirname(cfgVaultFile), { recursive: true });
     fs.writeFileSync(cfgVaultFile, path.join(home, "Documents", "legacy-brain") + "\n");
@@ -147,6 +151,27 @@ test("parseArgs, hostVaultPath, resolveVaultPlan and inferKeyPair handle flags, 
     assert.equal(envOverride.explicit, true);
     assert.equal(envOverride.vaultDir, path.join(home, "explicit-env"));
     assert.deepEqual(envOverride.linkTargets, []);
+
+    // R5: an existing vault (recorded in the vault file, directory present) is reused; a stale record is ignored
+    const existingBrain = path.join(home, "Documents", "existing-brain");
+    fs.mkdirSync(existingBrain, { recursive: true });
+    fs.writeFileSync(path.join(existingBrain, "page.md"), "x\n");
+    fs.writeFileSync(cfgVaultFile, `${existingBrain}\n`);
+    const reused = resolveVaultPlan(["pi", "codex"], {}, env);
+    assert.equal(reused.reused, true);
+    assert.equal(reused.explicit, false);
+    assert.equal(reused.vaultDir, existingBrain);
+    assert.deepEqual(reused.linkTargets, []);
+    assert.equal(resolveVaultPlan(["pi"], { vault: path.join(home, "cli-wins") }, env).vaultDir, path.join(home, "cli-wins"));
+    assert.equal(resolveVaultPlan(["pi"], {}, { ...env, LMEMORY_VAULT: path.join(home, "env-wins") }).vaultDir, path.join(home, "env-wins"));
+    fs.writeFileSync(cfgVaultFile, `${path.join(home, "gone")}\n`);
+    assert.equal(resolveVaultPlan(["pi"], {}, env).reused, false);
+    fs.writeFileSync(cfgVaultFile, `${path.join(cfgVaultFile)}\n`);
+    assert.equal(resolveVaultPlan(["pi"], {}, env).reused, false, "a file is not a vault directory");
+    const emptyBrain = path.join(home, "Documents", "empty-brain");
+    fs.mkdirSync(emptyBrain, { recursive: true });
+    fs.writeFileSync(cfgVaultFile, `${emptyBrain}\n`);
+    assert.equal(resolveVaultPlan(["pi"], {}, env).reused, false, "an empty directory is not an existing vault");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -158,7 +183,7 @@ test("parseArgs, hostVaultPath, resolveVaultPlan and inferKeyPair handle flags, 
 
 test("non-interactive --yes auto-creates primary host vault, symlinks other hosts, backs up configs, and supports --vault override", () => {
   assert.ok(fs.existsSync(RUST_BIN), "target/release/lmemory must exist for E2E test");
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-yes-"));
+  const home = mkRealTemp("lmemory-npx-yes-");
   try {
     seedHostDirs(home);
     // Seed old vault file to verify backup + update
@@ -235,7 +260,7 @@ test("non-interactive --yes auto-creates primary host vault, symlinks other host
   }
 
   // Explicit --vault override must not create host-root symlinks
-  const ovHome = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-ov-"));
+  const ovHome = mkRealTemp("lmemory-npx-ov-");
   try {
     seedHostDirs(ovHome);
     const customVault = path.join(ovHome, "custom-explicit-vault");
@@ -254,7 +279,7 @@ test("non-interactive --yes auto-creates primary host vault, symlinks other host
 });
 
 test("interactive piped-stdin flow skips vault prompt, auto-creates host-root vault, and protects non-empty secondary dirs", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-pipe-"));
+  const home = mkRealTemp("lmemory-npx-pipe-");
   try {
     seedHostDirs(home);
     const env = isolatedEnv(home);
@@ -287,7 +312,7 @@ test("interactive piped-stdin flow skips vault prompt, auto-creates host-root va
     assert.equal(cursorMcp.mcpServers.lmemory, undefined);
 
     // Pre-existing non-empty secondary dir must be preserved and safely skipped
-    const guardHome = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-guard-"));
+    const guardHome = mkRealTemp("lmemory-npx-guard-");
     try {
       seedHostDirs(guardHome);
       const keepFile = path.join(guardHome, ".gemini", "lmemory", "keep.md");
@@ -316,8 +341,63 @@ test("interactive piped-stdin flow skips vault prompt, auto-creates host-root va
   }
 });
 
+test("bare reinstall reuses the existing vault: no new empty vault, no host-root links, same vault in every config", () => {
+  const home = mkRealTemp("lmemory-npx-reuse-");
+  try {
+    seedHostDirs(home);
+    const existing = path.join(home, "Documents", "my-brain");
+    fs.mkdirSync(existing, { recursive: true });
+    fs.writeFileSync(path.join(existing, "keep.md"), "mine\n");
+    const vaultFile = path.join(home, ".config", "lmemory", "vault");
+    fs.mkdirSync(path.dirname(vaultFile), { recursive: true });
+    fs.writeFileSync(vaultFile, `${existing}\n`);
+
+    const res = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--yes", "--apps", "pi,codex", "--import", "none", "--rust-bin", RUST_BIN, "--lang", "zh"],
+      { env: isolatedEnv(home), encoding: "utf8", timeout: 30_000 }
+    );
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.ok(res.stdout.includes(`记忆库目录（沿用已有）: ${existing}`), res.stdout);
+    assert.ok(res.stdout.includes('"vaultAdded": 0'), "must not seed template files into an existing vault");
+    assert.deepEqual(fs.readdirSync(existing), ["keep.md"]);
+    assert.equal(fs.existsSync(path.join(home, ".pi", "agent", "lmemory")), false);
+    assert.equal(fs.existsSync(path.join(home, ".codex", "lmemory")), false);
+    assert.equal(fs.readFileSync(path.join(existing, "keep.md"), "utf8"), "mine\n");
+    assert.equal(fs.readFileSync(vaultFile, "utf8").trim(), existing);
+    const piMcp = JSON.parse(fs.readFileSync(path.join(home, ".pi", "agent", "mcp.json"), "utf8"));
+    assert.deepEqual(piMcp.mcpServers.lmemory.args, ["--vault", existing, "mcp"]);
+    assert.ok(fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8").includes(JSON.stringify(existing)));
+
+    // --dry-run on a machine that already has a vault: shows the existing vault and writes nothing
+    const dry = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--yes", "--dry-run", "--apps", "pi,antigravity", "--no-download", "--lang", "zh"],
+      { env: isolatedEnv(home), encoding: "utf8", timeout: 30_000 }
+    );
+    assert.equal(dry.status, 0, dry.stderr || dry.stdout);
+    assert.ok(dry.stdout.includes(`记忆库目录（沿用已有）: ${existing}`), dry.stdout);
+    assert.equal(fs.existsSync(path.join(home, ".gemini", "lmemory")), false);
+    assert.equal(fs.existsSync(path.join(home, ".gemini", "config", "hooks.json")), false);
+
+    // an explicit --vault still wins over the existing vault
+    const other = path.join(home, "other-vault");
+    const ov = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--yes", "--apps", "pi", "--vault", other, "--import", "none", "--rust-bin", RUST_BIN, "--lang", "zh"],
+      { env: isolatedEnv(home), encoding: "utf8", timeout: 30_000 }
+    );
+    assert.equal(ov.status, 0, ov.stderr || ov.stdout);
+    assert.ok(fs.existsSync(path.join(other, "Agent第二大脑.md")));
+    assert.equal(fs.readFileSync(vaultFile, "utf8").trim(), other);
+    assert.ok(fs.existsSync(`${vaultFile}.lmemory-bak`));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("symlink npx invocation, --yes --dry-run preview, and API key 0o600 save work without vault prompt", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-link-"));
+  const home = mkRealTemp("lmemory-npx-link-");
   try {
     seedHostDirs(home);
     const binDir = path.join(home, "fake-npx-bin");
@@ -354,7 +434,7 @@ test("symlink npx invocation, --yes --dry-run preview, and API key 0o600 save wo
     assert.ok(PKG_ROOT.endsWith("Lmemory"));
 
     // Interactive piped distill + API key strategy (no vault prompt line!)
-    const pipeApiHome = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-npx-api-"));
+    const pipeApiHome = mkRealTemp("lmemory-npx-api-");
     try {
       seedHostDirs(pipeApiHome);
       const apiEnv = isolatedEnv(pipeApiHome);
