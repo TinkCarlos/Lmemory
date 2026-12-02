@@ -108,8 +108,7 @@ TOOLS = [
         "description": "Search (knowledge_base:=ref)",
         "inputSchema": {
             "type": "object",
-            "properties": {"query": {"type": "string"}, "route": {"type": "string"}},
-            "required": ["query"],
+            "properties": {"query": {"type": "string"}, "question": {"type": "string"}, "route": {"type": "string"}},
         },
     },
     {"name": "lmemory_status", "description": "Status", "inputSchema": {"type": "object"}},
@@ -129,11 +128,11 @@ FULL_TOOLS = [
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "The question or a short noun, in the user's words."},
+                "question": {"type": "string", "description": "Alias for query."},
                 "route": {"type": "string", "enum": list(ROUTES), "default": "search",
                           "description": "search = whole vault; correction = what was corrected; preference = "
                                          "how the user wants things done; memory, project; suggest = alias hints."},
             },
-            "required": ["query"],
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
@@ -849,7 +848,7 @@ def call(name: str, args: dict) -> dict:
         text, err = _route("topics", str(args.get("group") or "").strip(), None)
         return {"content": [{"type": "text", "text": text}], "isError": err}
     if name == "lmemory_ask":
-        query = str(args.get("query") or "").strip()
+        query = str(args.get("query") or args.get("question") or "").strip()
         rname = str(args.get("route") or "search")
         if not query:
             text, err = "query is required", True
@@ -946,7 +945,8 @@ def _rpc_summary(msg) -> dict:
             params = {}
         out["tool"] = params.get("name")
         args = params.get("arguments")
-        q = str((args.get("query") if isinstance(args, dict) else "") or "")
+        raw_q = (args.get("query") or args.get("question")) if isinstance(args, dict) else ""
+        q = str(raw_q or "").strip()
         if q:
             out["q_sha256"] = hashlib.sha256(q.encode("utf-8")).hexdigest()[:16]
     return out
@@ -1295,5 +1295,29 @@ def main(argv: list[str] | None = None) -> int:
     return serve_stdio()
 
 
+def _exec_rust_bin(subcmd: str, argv: list[str]) -> None:
+    if os.environ.get("LMEMORY_FORCE_PYTHON") == "1":
+        return
+    repo_bin = Path(__file__).resolve().parents[3] / "target" / "release" / "lmemory"
+    cands = [
+        os.environ.get("LMEMORY_RUST_BIN", ""),
+        str(repo_bin),
+        str(Path.home() / ".local" / "bin" / "lmemory"),
+    ]
+    for raw in cands:
+        if not raw:
+            continue
+        p = Path(raw).expanduser()
+        try:
+            if p.is_file() and os.access(p, os.X_OK):
+                with p.open("rb") as fh:
+                    magic = fh.read(2)
+                if magic and magic != b"#!":
+                    os.execv(str(p), [str(p), subcmd, *argv])
+        except OSError:
+            continue
+
+
 if __name__ == "__main__":
+    _exec_rust_bin("mcp", sys.argv[1:])
     raise SystemExit(main())

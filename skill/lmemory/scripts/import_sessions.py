@@ -366,9 +366,57 @@ def agent_of(path: Path) -> str:
 READERS = {"claude-code": read_claude, "codex": read_codex, "cursor": read_cursor}
 
 
+EVAL_TEMP_CWD_PARTS = (
+    "lmemory-llm-",
+    "lmemory-probe-",
+    "eval-antigravity-",
+    "rw-agy-",
+    "judge-agy-",
+    "slot-",
+)
+EVAL_PROMPT_PREFIXES = (
+    "把下面每一条历史对话改写成【普通用户",
+    "你是客观严谨的评测裁判",
+    "[System Instructions]",
+    "你是独立只读复核者",
+)
+
+
+def capture_disabled_by_env() -> bool:
+    return any(
+        os.environ.get(k, "").strip() == "1"
+        for k in ("LMEMORY_NO_QUERY_LOG", "LMEMORY_NO_CAPTURE", "ZEROGROK_CHILD_RUN")
+    )
+
+
+def is_eval_or_temp_cwd(cwd: str) -> bool:
+    norm = (cwd or "").strip().replace("\\", "/").lower()
+    if not norm:
+        return False
+    if (
+        norm in ("/tmp", "/private/tmp")
+        or norm.startswith(("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"))
+        or "/t/tmp" in norm
+    ):
+        return True
+    return any(p in norm for p in EVAL_TEMP_CWD_PARTS)
+
+
+def is_eval_prompt(text: str) -> bool:
+    s = (text or "").lstrip()
+    if s.startswith("/plan "):
+        s = s[6:].lstrip()
+    return s.startswith(EVAL_PROMPT_PREFIXES)
+
+
 def excluded(s: dict, roots_out: list[str]) -> bool:
-    """`#不记` in any question of the session, or its project root on the exclude list."""
-    if any(NO_CAPTURE.search(t["ask"] or "") for t in s["turns"]):
+    """`#不记` in any question of the session, temp/eval cwd or prompt, or its project root on the exclude list."""
+    turns = s.get("turns") or []
+    if any(NO_CAPTURE.search(t["ask"] or "") for t in turns):
+        return True
+    if is_eval_or_temp_cwd(str(s.get("cwd") or "")):
+        return True
+    if turns and is_eval_prompt(str(turns[0].get("ask") or "")):
         return True
     root = project_root(s["cwd"]) if s["cwd"] and roots_out else ""
     return bool(root) and any(_within(root, r) for r in roots_out)

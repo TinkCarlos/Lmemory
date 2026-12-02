@@ -19,6 +19,14 @@ case "${LMEMORY_ROUTER:-}" in
 esac
 export LMEMORY_ROUTER="${LMEMORY_ROUTER:-$BUNDLED_ROUTER}"
 
+if [ "${LMEMORY_FORCE_PYTHON:-0}" != 1 ]; then
+  for _rb in "${LMEMORY_RUST_BIN:-}" "$ROOT/target/release/lmemory" "$HOME/.local/bin/lmemory"; do
+    if [ -n "$_rb" ] && [ -x "$_rb" ] && [ "$(dd if="$_rb" bs=1 count=2 2>/dev/null || true)" != "#!" ]; then
+      exec "$_rb" --vault "$OBSIDIAN_VAULT" daily-evolution "$@"
+    fi
+  done
+fi
+
 if [ "${1:-}" = "--dry-run" ]; then
   # 什么都不调、不写：写手走哪条通道，夜间各步会发什么、估算多少 token、会写哪些文件
   python3 "$RESOLVE" --status --offline

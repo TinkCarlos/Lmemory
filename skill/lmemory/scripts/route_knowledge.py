@@ -771,5 +771,24 @@ def main() -> int:
     return 2
 
 
+def _exec_rust_bin(subcmd: str, argv: list[str]) -> None:
+    if os.environ.get("LMEMORY_FORCE_PYTHON") == "1":
+        return
+    repo_bin = Path(__file__).resolve().parents[3] / "target" / "release" / "lmemory"
+    for raw in (os.environ.get("LMEMORY_RUST_BIN", ""), str(repo_bin), str(Path.home() / ".local/bin/lmemory")):
+        if not raw:
+            continue
+        p = Path(raw).expanduser()
+        try:
+            if p.is_file() and os.access(p, os.X_OK):
+                with p.open("rb") as fh:
+                    magic = fh.read(2)
+                if magic and magic != b"#!":
+                    os.execv(str(p), [str(p), subcmd, *argv])
+        except OSError:
+            continue
+
+
 if __name__ == "__main__":
+    _exec_rust_bin("route", sys.argv[1:])
     sys.exit(main())

@@ -19,8 +19,14 @@ VAULT=$OBSIDIAN_VAULT
 ROUTE=${1:-}
 QUERY=${2:-}
 
-# One process instead of four: the Python twin runs lock + recall + receipt in-process.
-# LMEMORY_SH_ONLY=1 keeps the pure-shell path below.
+# Prefer native Rust binary when installed (`<15ms`), else Python twin; LMEMORY_SH_ONLY=1 keeps pure-shell path.
+if [ "${LMEMORY_SH_ONLY:-0}" != 1 ] && [ "${LMEMORY_FORCE_PYTHON:-0}" != 1 ]; then
+  for _rb in "${LMEMORY_RUST_BIN:-}" "$(dirname "$0")/../../../target/release/lmemory" "$HOME/.local/bin/lmemory"; do
+    if [ -n "$_rb" ] && [ -x "$_rb" ] && [ "$(dd if="$_rb" bs=1 count=2 2>/dev/null || true)" != "#!" ]; then
+      exec "$_rb" route "$@"
+    fi
+  done
+fi
 if [ "${LMEMORY_SH_ONLY:-0}" != 1 ] && command -v python3 >/dev/null 2>&1 \
   && [ -f "$(dirname "$0")/route_knowledge.py" ]; then
   exec python3 "$(dirname "$0")/route_knowledge.py" "$@"

@@ -1,0 +1,221 @@
+use once_cell::sync::Lazy;
+use regex::{Captures, Regex};
+use std::collections::BTreeMap;
+use std::env;
+
+/// Local-first policy (REQ-02 / user decision A3):
+/// By default, all data lives strictly on the local machine and is NEVER redacted or gagged as a secret page.
+/// Setting `LMEMORY_REDACT=1` opts back into redaction & secret-page masking for external sharing or legacy tests.
+pub fn redact_enabled() -> bool {
+    matches!(
+        env::var("LMEMORY_REDACT")
+            .ok()
+            .map(|s| s.trim().to_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+static SECRET_NAME_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)凭据|凭证|密钥|秘钥|私钥|钥匙|口令|credential|secret|password|passwd|api[ _-]?key")
+        .unwrap()
+});
+
+static KNOWN_KEYS_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?:sk-(?:ant-|proj-|or-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,}|csk-[A-Za-z0-9]{20,}|fw_[A-Za-z0-9]{16,})",
+    )
+    .unwrap()
+});
+
+static BEARER_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}").unwrap());
+static BASIC_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)(\bAuthorization\s*:\s*Basic\s+)[A-Za-z0-9+/=_-]{4,}").unwrap());
+static QUERY_SECRET_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)([?&](?:key|api_?key|apikey|token|access_token|secret|password|sig|signature|auth)=)([^&#\s]+)")
+        .unwrap()
+});
+static ASSIGN_SECRET_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?i)((?:[A-Za-z0-9_]*(?:API[_ -]?KEY|APIKEY|ACCESS[_ -]?KEY|SECRET[_ -]?KEY|PRIVATE[_ -]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?)[A-Za-z0-9_]*|\bkey\b|密钥|秘钥|私钥|密码|口令|令牌|凭据|凭证|访问密钥)["'`]?\s*[:=：]\s*["'`]?)([^\s"'`,;|)）]{8,})"#)
+        .unwrap()
+});
+
+pub fn is_secret_page(canon_rel: &str, meta: &BTreeMap<String, String>) -> bool {
+    if !redact_enabled() {
+        return false;
+    }
+    if canon_rel == "90 系统文件/自动化/自进化钥匙.md" {
+        return true;
+    }
+    if let Some(sec) = meta.get("secret") {
+        if matches!(sec.trim().to_lowercase().as_str(), "true" | "yes" | "1") {
+            return true;
+        }
+    }
+    let fname = canon_rel.rsplit('/').next().unwrap_or(canon_rel);
+    if SECRET_NAME_RE.is_match(fname) {
+        return true;
+    }
+    if let Some(title) = meta.get("title") {
+        if SECRET_NAME_RE.is_match(title) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn redact(text: &str) -> String {
+    if !redact_enabled() || text.is_empty() {
+        return text.to_string();
+    }
+    let mut out = KNOWN_KEYS_RE.replace_all(text, "<redacted>").into_owned();
+    out = BEARER_RE
+        .replace_all(&out, "${1}<redacted>")
+        .into_owned();
+    out = BASIC_RE
+        .replace_all(&out, "${1}<redacted>")
+        .into_owned();
+    out = QUERY_SECRET_RE
+        .replace_all(&out, "${1}<redacted>")
+        .into_owned();
+    out = ASSIGN_SECRET_RE
+        .replace_all(&out, |caps: &Captures| {
+            let v = &caps[2];
+            if v.starts_with("YOUR_") || v.starts_with("CHANGE") || v.starts_with('<') {
+                caps[0].to_string()
+            } else {
+                format!("{}<redacted>", &caps[1])
+            }
+        })
+        .into_owned();
+    out
+}
+
+// --- Symmetrical IDE / Harness Wrapper Stripping & Machine Noise Detection ---
+
+static USER_REQ_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<(?:USER_REQUEST|user_query)>\s*(.*?)\s*</(?:USER_REQUEST|user_query)>").unwrap());
+static META_BLOCKS_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|system-reminder|ide_selection|ide_opened_file|pasted_content|artifact-view-context|skill|paseo-system|in-app-browser-context|codex_internal_context|openbot_saved_memories|editor-context|guardian_tool_descriptions|recommended_plugins|manually_attached_skills|external_codex_apps_open_page|image_files|timestamp|dynamic_tools)\b[^>]*>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|system-reminder|ide_selection|ide_opened_file|pasted_content|artifact-view-context|skill|paseo-system|in-app-browser-context|codex_internal_context|openbot_saved_memories|editor-context|guardian_tool_descriptions|recommended_plugins|manually_attached_skills|external_codex_apps_open_page|image_files|timestamp|dynamic_tools)>|<external_codex_apps_[a-z0-9_]+\b[^>]*>.*?</external_codex_apps_[a-z0-9_]+>")
+        .unwrap()
+});
+static T3_WRAP_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?s)^(?:<(?:t3_code_instructions|runtime_info)\b[^>]*>.*?</(?:t3_code_instructions|runtime_info)>\s*)*<user_request>(.*)</user_request>(?:\s*<(?:t3_code_instructions|runtime_info)\b[^>]*>.*?</(?:t3_code_instructions|runtime_info)>)*\s*$")
+        .unwrap()
+});
+static INLINE_MACHINE_XML_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)<~?(?:cross-session-message|task-notification|system-reminder|side-sessions-event|ci-monitor-event|subagent_notification)\b[^>]*>.*?</~?(?:cross-session-message|task-notification|system-reminder|side-sessions-event|ci-monitor-event|subagent_notification)>")
+        .unwrap()
+});
+static CODEX_MY_REQ_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)^#?\s*(?:Files\s+(?:mentioned|pasted)\s+by\s+the\s+user|Chrome\s+tabs|Response\s+annotations|Context\s+from\s+my\s+IDE\s+setup|Active\s+tab)\b.*?##\s*My\s+request(?:\s+for\s+Codex)?\s*:\s*(.+)$")
+        .unwrap()
+});
+static IMAGE_TAG_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?is)<image\b[^>]*>(?:\s*</image>)?|</image>|^\s*\[Image\]\s*"#).unwrap()
+});
+
+static MACHINE_NOISE_HEAD_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?is)^\s*(?:<~?(?:environment_context|user_instructions|system-reminder|command-|local-command|task-notification|turn_aborted|permissions|hook_prompt|heartbeat|automation_id|cross-session-message|side-sessions-event|ci-monitor-event|send_user_message_question_reply|subagent_notification|skill|paseo-system|in-app-browser-context|codex_internal_context|openbot_saved_memories|editor-context|guardian_tool_descriptions|recommended_plugins|manually_attached_skills|mcp_meta_tools|external_codex_apps_[a-z0-9_]+)\b|Delegated\s+task\s+node:delegated-task:|# AGENTS\.md|Caveat:\s+The\s+messages\s+below|This\s+session\s+is\s+being\s+continued|\[plan\s+review(?:\s+due)?\]|\[KROUTER_PROACTIVE\]|\[ZeroGrok\s+Child\s+Execution\]|\[SYSTEM\s+NOTIFICATION|Lmemory\s*(?:（|\((?:memory note|standing index|tools|experience|skills))|Read\s+/[^\s]+/worker\.md\s+before\s+anything\s+else|Message\s+from\s+OpenBot\s+teammate|The\s+following\s+is\s+the\s+Codex\s+agent\s+history|TOKEN_AGY_E2E_ROUTE|PASEO-ROLE-|ANTIGRAVITY_SMOKE_OK|/plan\s+\[Mode\s+Constraints\]|##\s+LobeHub\s+CLI|##\s+Cloud\s+Workspace\b|Perform\s+any\s+necessary\s+follow-up\s+actions\s+in\s+response\s+to\s+the\s+subagent\s+completion|Briefly\s+inform\s+the\s+user\s+about\s+the\s+task\s+result|DOM\s+Path:\s+)",
+    )
+    .unwrap()
+});
+
+/// Symmetrically unwrap Antigravity, T3, and Codex IDE wrappers to expose the real human prompt.
+pub fn unwrap_user_text(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let cleaned = META_BLOCKS_RE.replace_all(raw, "");
+    let mut s = if USER_REQ_RE.is_match(&cleaned) {
+        USER_REQ_RE
+            .captures_iter(&cleaned)
+            .filter_map(|c| {
+                let b = c[1].trim();
+                if b.is_empty() { None } else { Some(b.to_string()) }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        cleaned.trim().to_string()
+    };
+
+    if s.contains("<user_request>") {
+        if let Some(caps) = T3_WRAP_RE.captures(&s) {
+            s = caps[1].trim().to_string();
+        }
+    }
+    s = INLINE_MACHINE_XML_RE.replace_all(&s, "").trim().to_string();
+    s = IMAGE_TAG_RE.replace_all(&s, "").trim().to_string();
+
+    if let Some(caps) = CODEX_MY_REQ_RE.captures(&s) {
+        let req = IMAGE_TAG_RE.replace_all(caps[1].trim(), "").trim().to_string();
+        if !req.is_empty() {
+            return req;
+        }
+    }
+    s
+}
+
+pub fn is_machine_noise(raw_or_unwrapped: &str) -> bool {
+    let s = raw_or_unwrapped.trim();
+    if s.is_empty() {
+        return true;
+    }
+    if MACHINE_NOISE_HEAD_RE.is_match(s) {
+        return true;
+    }
+    if s.starts_with("# Files mentioned by the user:") && !s.contains("My request") {
+        // Pure clipboard attachment dump with no human prompt attached
+        let non_path_lines = s
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty()
+                    && !t.starts_with("# Files mentioned")
+                    && !t.starts_with("## ")
+                    && !t.starts_with("/var/folders/")
+                    && !t.starts_with("/Users/")
+            })
+            .count();
+        if non_path_lines == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract human-authored text for session import & hook recollection; returns empty string on machine noise.
+pub fn human_words(raw: &str) -> String {
+    if is_machine_noise(raw) {
+        return String::new();
+    }
+    let unwrapped = unwrap_user_text(raw);
+    if is_machine_noise(&unwrapped) {
+        return String::new();
+    }
+    unwrapped
+}
+
+#[cfg(test)]
+pub(crate) fn force_init_regexes() {
+    for re in [
+        &*SECRET_NAME_RE,
+        &*KNOWN_KEYS_RE,
+        &*BEARER_RE,
+        &*BASIC_RE,
+        &*QUERY_SECRET_RE,
+        &*ASSIGN_SECRET_RE,
+        &*USER_REQ_RE,
+        &*META_BLOCKS_RE,
+        &*T3_WRAP_RE,
+        &*INLINE_MACHINE_XML_RE,
+        &*CODEX_MY_REQ_RE,
+        &*IMAGE_TAG_RE,
+        &*MACHINE_NOISE_HEAD_RE,
+    ] {
+        let _ = re.as_str();
+    }
+}

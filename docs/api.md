@@ -1,0 +1,60 @@
+# Lmemory 接口文档（CLI / MCP / HTTP / Hooks）
+
+## 版本记录
+- `v2.2.3-rust / 20261202-pi-codex-agy-full-import-distill` → `2026-12-02 11:15 +08:00` → 补齐 `lmemory import` 全量历史参数（`--all`/`--all-history`/`--days 0`、`--agent`/`--agents`、`--distill-max 0`）与 `pi-backfill` 统一管道，打通 `pi`/`codex`/`agy`（Antigravity）宿主机 CLI 探活、无工具/只读调用、防污染注入、错误输出识别及多通道自动回退 → `import` / `pi-backfill` / `llm` / `doctor` → 基于本仓库
+- `v2.2.2-rust / 20261202-recall-4-tweaks-retest13` → `2026-12-02 09:45 +08:00` → 为 MCP `lmemory_ask` 增加 `question` 参数别名（兼容客户端无 `required:["query"]` 前置拦截及 HTTP `q_sha256` 日志哈希，保持紧凑 Schema 全组合 `<=1500` 字节）并同步 `recall_note` 泛词过滤说明 → `mcp` / `recall` → 用户确认实施 4 项检索与 MCP 微调 → 基于本仓库
+- `v2.2.1-rust / 20261201-cross-tool-eval-fixes` → `2026-12-01 20:25 +08:00` → 同步紧凑回执 `open_page` 回读指引、紧凑 MCP Schema 提示与钩子防污染环境变量门禁 → `route` / `mcp` / `capture` / `agy-hook` → 用户确认修复跨工具 2,000 题实测发现的全部问题 → 基于本仓库
+- `v2.2.0-rust / 20261201-rust-rewrite-100pct` → `2026-12-01 10:36 +08:00` → 新增基线与纯 Rust 全量重写待实施契约 → 统一 CLI、MCP（stdio + Streamable HTTP）、只读 Viewer HTTP API、多宿主 Hooks 接口 → 用户确认采用全量纯 Rust 100% 重写并重新设计检索算法与本地无脱敏数据规则 → 基于本仓库（`98179d4` 基线）与本机环境 → 待实施与定向验收
+
+---
+
+## 1. 顶层统一 CLI 入口（`lmemory` 单二进制）
+
+全局参数：`lmemory [--version] [--vault <PATH>] <subcommand> ...`（未传 `--vault` 时按 `LMEMORY_VAULT` > `OBSIDIAN_VAULT` > `${LMEMORY_VAULT_FILE:-~/.config/lmemory/vault}` 解析）。
+
+### 1.1 用户与宿主高频子命令
+- `lmemory ask <question> [--route {search,preference,correction,memory,project,suggest}] [--compact]`：执行检索路由并输出标准回执（CLI 默认完整回执，`--compact` 或 `LMEMORY_COMPACT=1` 输出紧凑回执）。
+- `lmemory status`：输出记忆库与夜间任务健康状态回执。
+- `lmemory doctor`：执行只读自检（记忆库目录、首页、实时查询、别名表、模型通道、知识库、定时任务、已连接宿主），输出 `ok / note / FAIL` 与 `结论：OK` / `verdict: OK`（退出码 `0` 或 `1`）。
+- `lmemory why <question> [--lang {en,zh}] [--json]`：只读输出 8 段检索解释或结构化 JSON（不写查询日志）。
+- `lmemory view [--port 0] [--open] [--demo] [--lang {en,zh}] [--verbose]`：仅绑定 `127.0.0.1` 的只读可视化 HTTP 服务。
+- `lmemory note <text> [--kind {decision,correction,note}]`：写入当日 `agent 记下.md`、记录变更台账并提交 Git `[lmemory-run <rid>]`。
+- `lmemory kb <list|add|remove|mine|unmine|suggest|import> ...`：管理 `lmemory-kb.txt` 参考资料目录与外部文档导入。
+- `lmemory demo [--lang {en,zh}] [--keep]`：在临时目录构建演示记忆库并验证决策、纠错取代与诚实拒答。
+- `lmemory mcp [--http HOST:PORT] [--token-file FILE] [--allow-origin ORIGIN] [--label LABEL] [--log-queries] [--allow-write] [--workers N] [--refresh-every SEC] [--bank NAME=PATH] [--bank-token NAME=FILE] [--users FILE]`：运行 MCP 服务（stdio 或 Streamable HTTP）。
+
+### 1.2 全量运维、钩子与夜间维护子命令（替代原 36 个 Python 脚本）
+- `lmemory route [--compact] <route> [query]`：兼容 `route_knowledge.sh` / `.py` 调用契约。
+- `lmemory recall [--vault V] [--query Q] [--scope S] [--limit 5] [--lines 1] [--json] [--rebuild] [--stats]`：索引刷新、统计与 JSON 检索输出。
+- `lmemory lookup --map <PATH> --vault <PATH> [--query Q] [--suggest] [--explain] [--limit 5]`：别名锁精确查询与冲突检测。
+- `lmemory zones <real|install-path|lang> <VAULT> [REL]`：中英文目录映射解析。
+- `lmemory import [--vault V] [--days N|--all|--all-history] [--yesterday] [--agents LIST] [--distill] [--dry-run] [--consent] [--revoke] [--nightly] [--intraday] [--file PATH] [--local] [--overlap {link,skip}] [--exclude-root PATH] [--distill-max N] [--undo RUN_ID] [--cli PATH] [--model NAME]`：支持 Claude Code、Codex、Cursor、Antigravity、Pi 的全项目历史会话导入（`--all` / `--days 0` 扫全部历史；`--agents` 逗号分隔或重复过滤，自动归一化 `agy`→`antigravity`、`claude`→`claude-code`；`--distill-max 0` 不限提炼上限；返回新增 `distill_failed` 字段）与宿主匹配模型通道增量断点蒸馏。
+- `lmemory import-claude-mem ...` / `lmemory pi-backfill [--dry-run] [--distill] ...`：兼容 `claude-mem` SQLite 导入；`pi-backfill` 复用 `import` 统一管道（默认 `--all --agents pi` 解析 Pi v3 tree JSONL 并支持大模型提炼）。
+- `lmemory capture <start|prompt|turn|end> [--agent {claude,codex,cursor,antigravity}]` & `lmemory agy-hook <start|prompt|stop|import-bg> ...` & `lmemory exec-gate`：全宿主生命周期钩子与执行门禁（stdin JSON -> stdout JSON，异常兜底退出码 `0`；在 `LMEMORY_NO_QUERY_LOG=1`、`LMEMORY_NO_CAPTURE=1`、`ZEROGROK_CHILD_RUN=1` 或 `/tmp`、`/var/folders` 等临时/评测目录下自动短路会话采集与纠错候选写入）。
+- `lmemory recollect [--vault V] [--routes ...] [--json] <text>`：提问钩子下意识触发词与高置信召回。
+- `lmemory correct [--vault V] apply --new <text> [--old <text>] [--page <rel>]`：当场纠错与 `superseded` / `⚠ 已改` 标记。
+- `lmemory experience [--vault V] [digest|learn|suggest] ...` & `lmemory skills [--vault V] [nightly|list|show|export|undo] ...`：经验卡与技能生命周期管理。
+- `lmemory nightly [--vault V] [--cli C] [--model M] [--steps ...] [--dry-run]`：11 步夜间自进化总编排（`import_sessions`、`import_claude_mem`、`compile_subconscious`、`learn_mentions`、`reconsolidate`、`consolidate_topics`、`answer_cards`、`skills`、`checkup`、`cocite`、`backup`，同时兼容连字符步名），并提供 `daily-evolution`、`hot`、`propose-aliases`、`daily-seal` 运维入口。
+- `lmemory team <user-add|user-remove|changes> ...` & `lmemory backup [run|init|saved|verify|restore|status] ...` & `lmemory product ...`：团队权限审计、加密备份校验与产品问题台账。
+
+---
+
+## 2. MCP 协议接口（JSON-RPC 2.0 over Stdio & Streamable HTTP）
+
+- 支持协议版本：`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`。
+- 默认紧凑 Schema 预算：`LMEMORY_FULL_SCHEMA != "1"` 时 `len(instructions) + len(json.dumps(tools)) <= 1500`。
+- 工具集：`lmemory_ask`（支持 `query` 及回退别名 `question`，两者均空白时返回 `query is required`）、`lmemory_status`、`lmemory_note`、`lmemory_correct`、`lmemory_learn`、`lmemory_skill`、`lmemory_changes`（HTTP 写/多用户模式）、`lmemory_topics`（`LMEMORY_TOPICS=1`）。
+- 回执首行状态契约：
+  - `memory: direct`：仅用于 `canonical_lookup` 别名锁命中或单条已验证历史轮次直中。
+  - `memory: related`：用于常规排序召回命中（紧凑模式同步输出 `open_page:` 指引，提示客户端在片段不完整时读取列出的原文件核实后再决定是否拒答）；当 `LMEMORY_STRICT=1` 时折叠为 `memory: none` + `recall: none` + `related_pages: ...`，同时保留 `knowledge_base:` 参考资料块。
+  - `memory: none`：库外或低于证据门槛时诚实拒答。
+- Streamable HTTP 端点与安全门控：
+  - 非回环地址绑定未配置鉴权时拒绝启动（退出码 `2`）；Token 长度须 `>= 16`。
+  - `GET /healthz`（`200`/`503`）、`GET /metrics`（`200`/`401` Prometheus 文本）、`POST /mcp` 或 `POST /mcp/<bank>`（校验 Origin `403`、Bearer `401/403`、`MCP-Protocol-Version` `400`、Body `<= 1MB` `413`、`Content-Type: application/json` `415`、JSON 解析 `400`、通知 `202`、正常响应 `200`）；`GET /mcp` 与 `DELETE` 返回 `405 Allow: POST`。
+
+---
+
+## 3. 只读 Viewer HTTP 接口（`lmemory view`）
+
+- 严格绑定 `127.0.0.1:<port>`，校验 `Host` 头（非本机回环返回 `403`），仅允许 `GET/HEAD`（其余返回 `405`），全部响应携带严格离线 `Content-Security-Policy`。
+- 静态与数据路由：`/`、`/app.js`、`/app.css`、`/favicon.ico`、`/api/config`、`/api/stats`、`/api/pages`、`/api/page`、`/api/graph`、`/api/experience`、`/api/recalled`、`/api/nightly`、`/api/why`。

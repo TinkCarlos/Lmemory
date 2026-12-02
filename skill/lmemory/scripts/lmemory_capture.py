@@ -115,6 +115,18 @@ AGENTS = {"claude": "claude", "codex": "codex", "cursor": "cursor"}  # --agent â
 
 
 def consented() -> bool:
+    if any(
+        os.environ.get(k, "").strip() == "1"
+        for k in ("LMEMORY_NO_QUERY_LOG", "LMEMORY_NO_CAPTURE", "ZEROGROK_CHILD_RUN")
+    ):
+        return False
+    try:
+        import import_sessions as _ims
+
+        if _ims.is_eval_or_temp_cwd(os.getcwd()) or any(_ims.is_eval_or_temp_cwd(a) for a in sys.argv[1:]):
+            return False
+    except Exception:
+        pass
     base = Path(os.environ.get("LMEMORY_STATE_DIR") or Path.home() / ".local/state/lmemory")
     for name in ("import.json", "import-claude-mem.json"):
         try:
@@ -843,5 +855,24 @@ def main() -> int:
             print(json.dumps(CURSOR_REPLY[which]))
 
 
+def _exec_rust_bin(subcmd: str, argv: list[str]) -> None:
+    if os.environ.get("LMEMORY_FORCE_PYTHON") == "1":
+        return
+    repo_bin = Path(__file__).resolve().parents[3] / "target" / "release" / "lmemory"
+    for raw in (os.environ.get("LMEMORY_RUST_BIN", ""), str(repo_bin), str(Path.home() / ".local/bin/lmemory")):
+        if not raw:
+            continue
+        p = Path(raw).expanduser()
+        try:
+            if p.is_file() and os.access(p, os.X_OK):
+                with p.open("rb") as fh:
+                    magic = fh.read(2)
+                if magic and magic != b"#!":
+                    os.execv(str(p), [str(p), subcmd, *argv])
+        except OSError:
+            continue
+
+
 if __name__ == "__main__":
+    _exec_rust_bin("capture", sys.argv[1:])
     raise SystemExit(main())

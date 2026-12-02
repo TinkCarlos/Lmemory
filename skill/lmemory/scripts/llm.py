@@ -95,7 +95,7 @@ FLAGSHIP_PENALTY = ("mini", "nano", "haiku", "lite", "small", "instant", "flash-
 CLI_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,40}$")
 GENERIC_PROBE_TAILS = (("auth", "status"), ("auth", "list"), ("login", "status"), ("models",), ("status",))
 CLI_FLAGSHIP = {"grok": "grok-4.6", "claude": "opus"}
-PATH_NAMES = ("grok", "codex", "claude", "cursor-agent", "opencode", "kimi", "pi", "vibe", "antigravity")
+PATH_NAMES = ("grok", "codex", "claude", "cursor-agent", "opencode", "kimi", "pi", "vibe", "agy", "antigravity")
 
 
 def detect_candidates() -> list[Path]:
@@ -116,7 +116,9 @@ def detect_candidates() -> list[Path]:
         Path("/opt/homebrew/bin/kimi"),
         home / ".local/bin/kimi",
         Path("/opt/homebrew/bin/pi"),
+        home / ".local/bin/pi",
         Path("/opt/homebrew/bin/vibe"),
+        home / ".local/bin/agy",
         Path("/opt/homebrew/bin/antigravity"),
     ]
     seen = {str(p) for p in fixed}
@@ -150,11 +152,11 @@ def writer_probe_argv(writer: str) -> tuple[str, list[str] | None]:
     if name == "kimi":
         return "kimi", [writer, "auth", "status"]
     if name == "pi":
-        return "pi", [writer, "login", "status"]
+        return "pi", [writer, "--list-models"]
     if name == "vibe":
         return "vibe", [writer, "auth", "status"]
-    if name == "antigravity":
-        return "antigravity", [writer, "auth", "status"]
+    if name in {"agy", "antigravity"}:
+        return "antigravity", [writer, "models"]
     if CLI_KIND_RE.match(name):
         return name, None
     return "other", None
@@ -211,7 +213,7 @@ def writer_kind(result: str) -> str:
     return result.split(":", 1)[0] if ":" in result else result
 
 
-CONFINED_KINDS = frozenset({"grok", "codex", "claude"})  # Lmemory 能给这三家加约束：沙箱、只写库、工具白名单
+CONFINED_KINDS = frozenset({"grok", "codex", "claude", "pi", "antigravity"})  # Lmemory 能给这几家加只读/无工具约束
 UNCONFINED_FLAG = "LMEMORY_ALLOW_UNCONFINED"
 
 
@@ -302,6 +304,8 @@ def cli_env() -> dict[str, str]:
             if name in CLI_TOKEN_NAMES and not env.get(name):
                 env[name] = val
     env["LMEMORY_IN_DISTILL"] = "1"  # 用户的 hook 也会在这个 CLI 里跑：lmemory_capture 见到它就不把提示词当成纠正记下来
+    env["LMEMORY_NO_QUERY_LOG"] = "1"
+    env["LMEMORY_NO_CAPTURE"] = "1"
     return env
 
 
@@ -355,6 +359,16 @@ def text_argv(cli: str, prompt_file: str) -> tuple[list[str], bool]:
         return argv + ["--prompt-file", prompt_file, "--max-turns", "1", "--cwd", str(Path(prompt_file).parent)], False
     if kind == "opencode":
         return [cli, "run", prompt], False
+    if kind == "pi":
+        argv = [cli, "--print", "--no-tools", "--no-session"]
+        if model:
+            argv += ["--model", model]
+        return argv + [prompt], False
+    if kind == "antigravity":
+        argv = [cli, "--disable-slash-commands", "--output-format", "text", "--sandbox"]
+        if model:
+            argv += ["--model", model]
+        return argv + ["-p", prompt], False
     return [cli, "--print", prompt], False
 
 

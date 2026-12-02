@@ -19,7 +19,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.1.4"
+__version__ = "2.2.0"
 ROUTES = ("search", "preference", "correction", "memory", "project", "suggest")
 
 
@@ -146,11 +146,32 @@ def _env(vault: str | os.PathLike | None) -> dict:
     return env
 
 
+def _rust_bin() -> str | None:
+    if os.environ.get("LMEMORY_FORCE_PYTHON") == "1":
+        return None
+    repo_bin = Path(__file__).resolve().parents[2] / "target" / "release" / "lmemory"
+    for raw in (os.environ.get("LMEMORY_RUST_BIN", ""), str(repo_bin), str(Path.home() / ".local/bin/lmemory")):
+        if not raw:
+            continue
+        p = Path(raw).expanduser()
+        try:
+            if p.is_file() and os.access(p, os.X_OK):
+                with p.open("rb") as fh:
+                    magic = fh.read(2)
+                if magic and magic != b"#!":
+                    return str(p)
+        except OSError:
+            continue
+    return None
+
+
 def ask(question: str, route: str = "search", vault: str | os.PathLike | None = None, timeout: float = 120) -> Answer:
     """Look the question up in the memory. `route` narrows where it looks (see ROUTES)."""
     if route not in ROUTES:
         raise ValueError(f"route must be one of {', '.join(ROUTES)}")
-    proc = subprocess.run([sys.executable, str(router_dir() / "route_knowledge.py"), route, question],
+    rbin = _rust_bin()
+    cmd = [rbin, "route", route, question] if rbin else [sys.executable, str(router_dir() / "route_knowledge.py"), route, question]
+    proc = subprocess.run(cmd,
                           env=_env(vault), capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or f"router exited {proc.returncode}").strip()[-2000:])
@@ -159,7 +180,9 @@ def ask(question: str, route: str = "search", vault: str | os.PathLike | None = 
 
 def status(vault: str | os.PathLike | None = None) -> Answer:
     """Health of the memory and of the nightly job, with what to do when something is off."""
-    proc = subprocess.run([sys.executable, str(router_dir() / "route_knowledge.py"), "status", ""], env=_env(vault),
+    rbin = _rust_bin()
+    cmd = [rbin, "route", "status"] if rbin else [sys.executable, str(router_dir() / "route_knowledge.py"), "status", ""]
+    proc = subprocess.run(cmd, env=_env(vault),
                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
     return Answer(proc.stdout.strip(), _parse(proc.stdout))
 

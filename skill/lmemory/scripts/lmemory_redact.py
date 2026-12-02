@@ -83,8 +83,14 @@ def _high_entropy(run: str) -> bool:
     return False
 
 
+def _redact_enabled() -> bool:
+    import os
+
+    return os.environ.get("LMEMORY_REDACT", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def redact(text: str) -> str:
-    if not text:
+    if not text or not _redact_enabled():
         return text
     if "://" in text:
         text = CONN.sub(lambda m: m.group("k") + (MARK if not PLACEHOLDER.match(m.group("v")) else m.group("v")), text)
@@ -106,6 +112,8 @@ def redact(text: str) -> str:
 
 def is_secret_page(canon_rel: str, meta: dict | None = None) -> bool:
     """`canon_rel` is the default-layout path (zones.canon); `meta` the page's frontmatter when known."""
+    if not _redact_enabled():
+        return False
     if canon_rel in SECRET_PAGES:
         return True
     if meta and str(meta.get("secret", "")).strip().lower() in {"true", "yes", "1"}:

@@ -759,3 +759,98 @@ def test_memory_facts_causal_superseding_and_same_timestamp_dedup(tmp_path, monk
         assert not any("RabbitMQ" in val and st == "active" for val, st in r24)
     finally:
         con.close()
+
+
+def test_hit_lines_attaches_paired_answer_and_respects_secret(tmp_path):
+    v = tmp_path / "vault"
+    rel = "05 时间日志/会话摘录/2026-12-01｜问答配对.md"
+    write(
+        v,
+        rel,
+        "---\n"
+        "type: session-excerpt\n"
+        "excerpt_format: role-lines-v2\n"
+        "date: 2026-12-01\n"
+        "status: 还没提炼\n"
+        "---\n\n"
+        "## 摘录\n\n"
+        "- **问**（10:00）：请帮我检查 gateway-proxy 为什么\n"
+        "  转发超时并且 healthz 返回 502？\n"
+        "  **答**：### 根因定位\n"
+        "  upstream timeout 被设成了 100ms，改为 5000ms 并开启 keepalive 后 healthz 恢复 200。\n\n"
+        "  这是补充尾注，不该截断核心首段。\n",
+    )
+    qtok = ["gateway", "proxy", "healthz", "502", "超时"]
+    # Case 1: hitting continuation line of ASK_LINE pairs with the following **答** block at line 12.
+    lines_out = r.hit_lines(v, {"rel": rel}, qtok, 1)
+    assert any(ln == 11 for ln, _ in lines_out), lines_out
+    ans_line = dict(lines_out).get(12, "")
+    assert ans_line.startswith("**答**：") and "upstream timeout" in ans_line and "5000ms" in ans_line, ans_line
+
+    # Case 2: hitting ANSWER_LINE directly expands past short heading up to max_chars.
+    ans_only = r.hit_lines(v, {"rel": rel}, r.tokens("根因定位"), 1)
+    assert ans_only and ans_only[0][0] == 12 and "5000ms" in ans_only[0][1], ans_only
+
+    # Case 3: secret session-excerpt is never expanded via _attach_session_answer.
+    srel = "05 时间日志/会话摘录/2026-12-01｜机密配对.md"
+    write(
+        v,
+        srel,
+        "---\n"
+        "type: session-excerpt\n"
+        "secret: true\n"
+        "date: 2026-12-01\n"
+        "---\n\n"
+        "- **问**：tokensecretfoo\n"
+        "  **答**：tokenbarsecret\n",
+    )
+    sec_lines = r.hit_lines(v, {"rel": srel}, ["tokensecretfoo"], 1)
+    assert not any("tokenbarsecret" in t for _, t in sec_lines), sec_lines
+
+
+def test_hit_lines_edge_cases_long_ask_bold_a_and_h1_safety(tmp_path):
+    v = tmp_path / "vault"
+    # Long multi-line ask (>18 lines) + Chinese answer containing **A** + budget k=0.
+    long_lines = "\n".join(f"  context-line-{i}" for i in range(20))
+    rel = "05 时间日志/会话摘录/2026-12-01｜长问配对.md"
+    write(
+        v,
+        rel,
+        "---\n"
+        "type: session-excerpt\n"
+        "excerpt_format: role-lines-v2\n"
+        "date: 2026-12-01\n"
+        "status: 还没提炼\n"
+        "---\n\n"
+        "- **问**：\n"
+        f"{long_lines}\n"
+        "  请确认 uniquefinalflag 用哪个方案？\n"
+        "  **答**：推荐 **A** 方案，因为延迟更低且支持灰度回滚。\n",
+    )
+    out = r.hit_lines(v, {"rel": rel}, ["uniquefinalflag"], 1)
+    assert any(t.startswith("**答**：推荐 **A** 方案") for _, t in out), out
+    assert r.hit_lines(v, {"rel": rel}, ["uniquefinalflag"], 0) == []
+
+    # Custom H1 title that doesn't share tokens with Turn 1 must NOT attach Turn 1's unrelated reply.
+    crel = "05 时间日志/会话摘录/2026-12-01｜自定义标题.md"
+    write(
+        v,
+        crel,
+        "---\n"
+        "type: session-excerpt\n"
+        "excerpt_format: role-lines-v2\n"
+        "date: 2026-12-01\n"
+        "status: 还没提炼\n"
+        "---\n\n"
+        "# OAuth2 PKCE Auth Migration\n\n"
+        "## 摘录\n\n"
+        "- **问**：Can you check git status first?\n"
+        "  **答**：Working tree is clean.\n\n"
+        "# unindented code comment xyzabc\n\n"
+        "- **问**：下周例会几点？\n"
+        "  **答**：明天上午十点在三楼会议室。\n",
+    )
+    custom_out = r.hit_lines(v, {"rel": crel}, ["oauth2", "pkce", "auth", "migration"], 1)
+    assert not any("Working tree is clean" in t for _, t in custom_out), custom_out
+    code_comment_out = r.hit_lines(v, {"rel": crel}, ["xyzabc"], 1)
+    assert not any("三楼会议室" in t for _, t in code_comment_out), code_comment_out

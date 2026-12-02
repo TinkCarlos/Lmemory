@@ -91,6 +91,108 @@ def test_an_answer_that_has_the_content_still_counts(tmp_path):
     assert "you asked this before" not in out
 
 
+def test_substantive_answer_without_question_tokens_not_misclassified(tmp_path):
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skill/lmemory/scripts"))
+    import recall_index as r
+
+    # Regression for Q0711 / Q1612 / Q0994: screenshot asks or prompt-distillation outputs often have
+    # zero token overlap with the question while still containing a full non-refusal reply.
+    q_shot = "线上点击确认并上传为什么报错？"
+    ans_shot = (
+        "德远首页的新闻链接和配图已经更新，静态快照版本不一致导致拦截，请在任务管理重新执行即可恢复正常。"
+    )
+    assert not (set(r.tokens(q_shot)) & set(r.tokens(ans_shot)))
+    q_prompt = "请帮我优化这段提示词规则让效果更稳"
+    ans_prompt = (
+        "- 生成 Markdown 时保留官网公开视频播放地址。\n"
+        "  - 分镜时长控制在四秒以内并避免画面闪烁。"
+    )
+    assert not (set(r.tokens(q_prompt)) & set(r.tokens(ans_prompt)))
+    vault, env = _vault(tmp_path, "zh", {
+        "01a20660-q0711": [(q_shot, ans_shot)],
+        "01a22a3f-q1612": [(q_prompt, ans_prompt)],
+        "dddd4444-short": [("生产数据库用什么引擎？", "PostgreSQL 16")],
+    })
+    out_shot = _ask(env, q_shot)
+    assert "\nrecall:\n" in out_shot and "01a20660" in out_shot.split("\nrecall:\n", 1)[1], out_shot
+    assert "you asked this before" not in out_shot
+    assert "**答**：德远首页" in out_shot, out_shot
+
+    out_prompt = _ask(env, q_prompt)
+    assert "\nrecall:\n" in out_prompt and "01a22a3f" in out_prompt.split("\nrecall:\n", 1)[1], out_prompt
+    assert "you asked this before" not in out_prompt
+    assert "**答**：- 生成 Markdown" in out_prompt, out_prompt
+
+    out_short = _ask(env, "生产数据库用什么引擎？")
+    assert "\nrecall:\n" in out_short and "dddd4444" in out_short.split("\nrecall:\n", 1)[1], out_short
+    assert "you asked this before" not in out_short
+
+
+def test_long_technical_answer_mentioning_not_found_or_does_not_have_still_counts(tmp_path):
+    q = "Why did the deployment cache rebuild fail on staging?"
+    ans = (
+        "Because the worker skipped symlinks when scanning `/var/cache/builds`: it logged找不到旧索引分片 "
+        "on cold start and fell back to rebuilding from `/etc/service/manifest.json`, which fixed the "
+        "manifest checksum mismatch across all three staging nodes without manual intervention."
+    )
+    q_short_tech = "Why does billing proxy listen on port 8080?"
+    ans_short_tech = "Because config.json does not have a port field, it defaults to 8080."
+    vault, env = _vault(tmp_path, "en", {
+        "cccc3333-tech": [(q, ans)],
+        "eeee5555-shorttech": [(q_short_tech, ans_short_tech)],
+    })
+    out = _ask(env, q)
+    assert "\nrecall:\n" in out and "cccc3333" in out.split("\nrecall:\n", 1)[1], out
+    assert "you asked this before" not in out
+
+    out2 = _ask(env, q_short_tech)
+    assert "\nrecall:\n" in out2 and "eeee5555" in out2.split("\nrecall:\n", 1)[1], out2
+    assert "you asked this before" not in out2
+
+
+def test_compound_db_and_cross_clause_in_memory_not_rejected(tmp_path):
+    q_db = "为什么生产订单写入一直锁表？"
+    ans_db = (
+        "因为当前版本的数据库没有开启 WAL 模式，高并发写入会阻塞读请求，"
+        "建议执行 PRAGMA journal_mode=WAL 并把 busy_timeout 调成 5000ms。"
+    )
+    q_mem = "Why did the worker fail to spot the stale gateway token?"
+    ans_mem = (
+        "We could not find the stale token in Redis at first because the gateway only cached "
+        "session state in memory on each worker pod; switching to Redis cluster fixed it."
+    )
+    vault, env = _vault(tmp_path, "zh", {
+        "gggg7777-dbwal": [(q_db, ans_db)],
+        "hhhh8888-inmem": [(q_mem, ans_mem)],
+    })
+    out_db = _ask(env, q_db)
+    assert "\nrecall:\n" in out_db and "gggg7777" in out_db.split("\nrecall:\n", 1)[1], out_db
+    assert "you asked this before" not in out_db
+
+    out_mem = _ask(env, q_mem)
+    assert "\nrecall:\n" in out_mem and "hhhh8888" in out_mem.split("\nrecall:\n", 1)[1], out_mem
+    assert "you asked this before" not in out_mem
+
+
+@pytest.mark.parametrize("refusal", [
+    "记忆里没有这件事。",
+    "记忆里没有这件事：`团队手册/权限申请.md` 讲的是申请流程，所以这个问题我这边答不了。",
+    "Your memory does not have anything about the billing production database password. I checked the recent session excerpts and config pages, and none of them mention credentials for billing.",
+    "I checked your Lmemory vault for the billing service production database password, and there is no record in the vault or recent logs. Please check your secret manager instead.",
+    "Your memory has no direct answer to this; I checked the related deployment pages and none of them mention the billing production database password.",
+    "I don't know the billing production database password.",
+    "I checked the deployment notes, billing service docs, system runbooks, environment manifests, and all recent session excerpts across every workspace folder, and nothing anywhere mentions the billing service production database password at all. recall: none.",
+])
+def test_real_lmemory_refusal_variants_still_rejected(tmp_path, refusal):
+    q = "What is the billing production database password?"
+    vault, env = _vault(tmp_path, "en", {"ffff6666-refuse": [(q, refusal)]})
+    out = _ask(env, q)
+    assert "recall: none" in out, out
+    assert "recall_note: you asked this before" in out and "ffff6666" in out, out
+
+
 def test_what_you_stated_yourself_still_counts(tmp_path):
     vault, env = _vault(tmp_path, "en", {"cccc3333-stated": [
         ("From now on the billing service deploys from the release branch only.", "Noted.")]})

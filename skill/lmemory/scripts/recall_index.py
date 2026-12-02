@@ -269,62 +269,67 @@ def iter_markdown(vault: Path):
 def connect(db: Path) -> sqlite3.Connection:
     db.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(db, timeout=60)  # 另一个进程在重建索引时等它（五万页全量约 25 秒）
+    con.execute("PRAGMA busy_timeout=15000")
+    mode_row = con.execute("PRAGMA journal_mode").fetchone()
+    if not mode_row or str(mode_row[0]).lower() != "wal":
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY and str(exc) != "database is locked":
+                raise
+    has_meta = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+    row = con.execute("SELECT v FROM meta WHERE k='schema'").fetchone() if has_meta else None
+    if row and row[0] == SCHEMA_VERSION:
+        return con
+    con.execute("BEGIN IMMEDIATE")
     con.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
-    try:
-        con.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.OperationalError as exc:
-        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY and str(exc) != "database is locked":
-            raise
     row = con.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
-    if not row or row[0] != SCHEMA_VERSION:
-        con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
-        if row and row[0] == SCHEMA_VERSION:
-            con.commit()
-            return con
-        schema = """
-            DROP TABLE IF EXISTS vcol; DROP TABLE IF EXISTS vinst; DROP TABLE IF EXISTS vrow; DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS fm;
-            DROP TABLE IF EXISTS history_turns;
-            DROP TABLE IF EXISTS memory_facts;
-            CREATE VIRTUAL TABLE docs USING fts5(
-                rel UNINDEXED, title, triggers, body, uni, tier UNINDEXED, status UNINDEXED, how UNINDEXED, name UNINDEXED,
-                tokenize='unicode61');
-            CREATE VIRTUAL TABLE vrow USING fts5vocab(docs, 'row');
-            CREATE VIRTUAL TABLE vinst USING fts5vocab(docs, 'instance');
-            CREATE VIRTUAL TABLE vcol USING fts5vocab(docs, 'col');
-            CREATE TABLE files(rel TEXT PRIMARY KEY, mtime_ns INTEGER, size INTEGER, rid INTEGER);
-            -- 每页 frontmatter 的原文（已脱敏、小写），只给字面检索预筛用：frontmatter 不进全文索引
-            CREATE TABLE fm(rel TEXT PRIMARY KEY, text TEXT);
-            CREATE TABLE history_turns(rid INTEGER, day TEXT, project TEXT, question TEXT);
-            CREATE INDEX history_turn_question ON history_turns(question, day);
-            CREATE INDEX history_turn_rid ON history_turns(rid);
-            CREATE INDEX history_turn_project ON history_turns(project);
-            CREATE TABLE IF NOT EXISTS memory_facts (
-                fact_id INTEGER PRIMARY KEY,
-                project_root TEXT NOT NULL DEFAULT '',
-                entity TEXT NOT NULL,
-                slot TEXT NOT NULL DEFAULT 'rule',
-                value TEXT NOT NULL,
-                old_value TEXT NOT NULL DEFAULT '',
-                supersedes_id INTEGER,
-                status TEXT NOT NULL DEFAULT 'active',
-                confidence TEXT NOT NULL DEFAULT 'high',
-                day TEXT NOT NULL DEFAULT '',
-                hm TEXT NOT NULL DEFAULT '',
-                rel TEXT NOT NULL,
-                line_no INTEGER NOT NULL DEFAULT 1
-            );
-            CREATE INDEX IF NOT EXISTS idx_facts_proj_status ON memory_facts(project_root, status);
-            CREATE INDEX IF NOT EXISTS idx_facts_entity_status ON memory_facts(entity, status);
-            """
-        schema += associate.DROP + associate.SCHEMA + evidence.DROP + evidence.SCHEMA + kb.ORIGIN_DROP + kb.ORIGIN_SCHEMA
-        for statement in schema.split(";"):
-            if statement.strip():
-                con.execute(statement)
-        con.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (SCHEMA_VERSION,))
+    if row and row[0] == SCHEMA_VERSION:
         con.commit()
-        if row:
-            con.execute("VACUUM")  # 旧表可能含脱敏前的原文，新缓存没有旧页。
+        return con
+    schema = """
+        DROP TABLE IF EXISTS vcol; DROP TABLE IF EXISTS vinst; DROP TABLE IF EXISTS vrow; DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS fm;
+        DROP TABLE IF EXISTS history_turns;
+        DROP TABLE IF EXISTS memory_facts;
+        CREATE VIRTUAL TABLE docs USING fts5(
+            rel UNINDEXED, title, triggers, body, uni, tier UNINDEXED, status UNINDEXED, how UNINDEXED, name UNINDEXED,
+            tokenize='unicode61');
+        CREATE VIRTUAL TABLE vrow USING fts5vocab(docs, 'row');
+        CREATE VIRTUAL TABLE vinst USING fts5vocab(docs, 'instance');
+        CREATE VIRTUAL TABLE vcol USING fts5vocab(docs, 'col');
+        CREATE TABLE files(rel TEXT PRIMARY KEY, mtime_ns INTEGER, size INTEGER, rid INTEGER);
+        -- 每页 frontmatter 的原文（已脱敏、小写），只给字面检索预筛用：frontmatter 不进全文索引
+        CREATE TABLE fm(rel TEXT PRIMARY KEY, text TEXT);
+        CREATE TABLE history_turns(rid INTEGER, day TEXT, project TEXT, question TEXT);
+        CREATE INDEX history_turn_question ON history_turns(question, day);
+        CREATE INDEX history_turn_rid ON history_turns(rid);
+        CREATE INDEX history_turn_project ON history_turns(project);
+        CREATE TABLE IF NOT EXISTS memory_facts (
+            fact_id INTEGER PRIMARY KEY,
+            project_root TEXT NOT NULL DEFAULT '',
+            entity TEXT NOT NULL,
+            slot TEXT NOT NULL DEFAULT 'rule',
+            value TEXT NOT NULL,
+            old_value TEXT NOT NULL DEFAULT '',
+            supersedes_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'active',
+            confidence TEXT NOT NULL DEFAULT 'high',
+            day TEXT NOT NULL DEFAULT '',
+            hm TEXT NOT NULL DEFAULT '',
+            rel TEXT NOT NULL,
+            line_no INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS idx_facts_proj_status ON memory_facts(project_root, status);
+        CREATE INDEX IF NOT EXISTS idx_facts_entity_status ON memory_facts(entity, status);
+        """
+    schema += associate.DROP + associate.SCHEMA + evidence.DROP + evidence.SCHEMA + kb.ORIGIN_DROP + kb.ORIGIN_SCHEMA
+    for statement in schema.split(";"):
+        if statement.strip():
+            con.execute(statement)
+    con.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (SCHEMA_VERSION,))
+    con.commit()
+    if row:
+        con.execute("VACUUM")  # 旧表可能含脱敏前的原文，新缓存没有旧页。
     return con
 
 
@@ -1558,16 +1563,50 @@ ANSWER_LINE = re.compile(r"^\s+\*\*(?:答|A)\*\*[：:]\s?(.*)$")
 CAPTURE_HEAD = re.compile(r"^## (?:摘录(?:[（( ]|$)|Excerpt(?:[（( ]|$)|补录原对话\s*$)")
 QUESTION_CUE = re.compile(r"[?？]|^\s*(what|which|how|when|where|who|why|whose|is|are|do|does|did|can|could|should|"
                           r"would|will)\b|吗|什么|怎么|怎样|哪|是否|多少|有没有|几|为何|为什么|查一下|查查|look (it )?up", re.I)
-REFUSED = re.compile(r"recall:\s*none|not in (the |your |this )?(vault|memory|notes)|no record|nothing (about|on) (it|this|that)|"
-                     r"does(n't| not) (have|cover|say|know)|库里没有|没有(这方面的)?记录|没有记下|查不到|没找到|没有找到|找不到|不知道", re.I)
+REFUSED = re.compile(r"recall:\s*none|not in (?:the |your |this )?(?:vault|memory|notes)\b|no record|nothing (?:about|on) (?:it|this|that)|"
+                     r"(?:does(?:n't| not)|i\s+(?:don't|do\s+not))\s+(?:have|cover|say|know)|"
+                     r"(?:(?:我的|你的|该|当前)?(?:记忆|知识)库(?:里|中)?|(?:(?<![\u4e00-\u9fff])|我的|你的|该|当前)库(?:里|中))没有|记忆里没有|没有(这方面的)?记录|没有记下|查不到|没找到|没有找到|找不到|不知道", re.I)
+_EXPLICIT_VAULT_REFUSAL = re.compile(
+    r"recall:\s*none|"
+    r"(?:(?:the|your|this)\s+)?(?:vault|memory|notes)\s+(?:has\s+(?:nothing|no\s+(?:direct\s+answer|record|mention|info(?:rmation)?|evidence))\b|does(?:\s+not|n['’]t)\s+(?:have|cover|say|know))|"
+    r"not\s+in\s+(?:the\s+|your\s+|this\s+)?(?:vault|memory|notes)\b|"
+    r"(?:there\s+is\s+)?no\s+record\s+in\s+(?:the\s+|your\s+|this\s+)?(?:vault|memory|notes)\b|"
+    r"(?:couldn't|could\s+not|can't|cannot)\s+find\s+[^.!?;,\n]{0,40}\bin\s+(?:the\s+|your\s+|this\s+)?(?:vault|memory|notes)\b|"
+    r"(?:(?:我的|你的|该|当前)?(?:记忆|知识)库(?:里|中)?|(?:(?<![\u4e00-\u9fff])|我的|你的|该|当前)库(?:里|中))没有(?:这件事|这方面|相关|记录)?|"
+    r"记忆里没有(?:这件事|记录)?",
+    re.I,
+)
+_UNCONDITIONAL_SHORT_REFUSAL = re.compile(
+    r"no record\b|nothing (?:about|on) (?:it|this|that)|i (?:don't|do not) know|"
+    r"没有(?:这方面的)?记录|没有记下|查不到|不知道",
+    re.I,
+)
+_NON_ANSWER = re.compile(
+    r"^(?:ok|okay|noted|got it|sure|yes|no|thanks|thank you|好的|收到|明白|了解|好|嗯|是|不是|行|没问题|谢谢)[.!。！…]*$",
+    re.I,
+)
 ASKED_NOTE = ("recall_note: you asked this before ({pages}), but no answer was recorded then; that page holds only your "
               "question, so it is not evidence. The vault does not know: say so.")
+
+
+def _is_refusal_answer(answer: str) -> bool:
+    s = answer.strip()
+    if not s or _NON_ANSWER.match(s):
+        return True
+    if _EXPLICIT_VAULT_REFUSAL.search(s) if "recall:" in s.lower() else _EXPLICIT_VAULT_REFUSAL.search(s[:240]):
+        return True
+    if len(s) >= 120:
+        return False
+    m = REFUSED.search(s[:80])
+    if not m:
+        return False
+    return m.start() < 12 or bool(_UNCONDITIONAL_SHORT_REFUSAL.match(m[0]))
 
 
 def asked_only(vault: Path, rel: str, qset: set[str]) -> bool:
     """An undistilled session excerpt where the question's words match only your own questions, and no answer
     shares them (or every answer that does says the vault has nothing). A line where you stated something (no
-    question) counts as evidence, as does any answer with the question's words in it."""
+    question) or asked a question that received a substantive non-refusal answer counts as evidence."""
     try:
         body = (vault / rel).read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -1578,11 +1617,12 @@ def asked_only(vault: Path, rel: str, qset: set[str]) -> bool:
     seen = False
     role_lines = "excerpt_format: role-lines-v2" in head
     for ask, answer, _, _, _ in session_turns(body, role_lines, captured_only=role_lines):
-        if qset & set(tokens(answer)) and not REFUSED.search(answer):
+        has_answer = not _is_refusal_answer(answer)
+        if qset & set(tokens(answer)) and has_answer:
             return False  # 回答里有这件事：是知识
         if qset & set(tokens(ask)):
-            if not QUESTION_CUE.search(ask):
-                return False  # 你自己说的一句话（"以后都用 SQLite"）：是知识
+            if not QUESTION_CUE.search(ask) or (has_answer and len(answer.strip()) >= 2):
+                return False  # 你自己说的一句话，或该提问已附带非拒答实质回复：是知识
             seen = True
     return seen
 
@@ -2502,11 +2542,137 @@ def best_lines(path: Path, qtok: list[str], k: int = 1, span: tuple[int, int] | 
     return sorted((i, redact(text)[:160]) for _n, i, text in scored[:k])
 
 
+_TURN_SCAN_LIMIT = 80
+
+
+def _extract_answer_block(lines: list[str], ans_idx: int, max_chars: int = 320) -> str:
+    """Collect the opening substantive paragraph of a `  **答**：...` block up to `max_chars`."""
+    m = ANSWER_LINE.match(lines[ans_idx])
+    if not m:
+        return ""
+    label = "**A**: " if lines[ans_idx].lstrip().startswith("**A**") else "**答**："
+    parts: list[str] = []
+    char_count = 0
+    first = m[1].strip()
+    if first and not set(first) <= {"-", "=", "*"}:
+        parts.append(first)
+        char_count += len(first)
+    for j in range(ans_idx + 1, min(len(lines), ans_idx + 25)):
+        cur = lines[j]
+        if ASK_LINE.match(cur) or ANSWER_LINE.match(cur) or cur.startswith(("## ", "---")):
+            break
+        if cur and not cur.startswith("  "):
+            break
+        stripped = cur.strip()
+        if not stripped:
+            if char_count >= 40 and parts and not parts[-1].startswith("#"):
+                break
+            continue
+        if set(stripped) <= {"-", "=", "*"}:
+            continue
+        parts.append(stripped)
+        char_count += len(stripped) + 1
+        if char_count >= max_chars + 40:
+            break
+    body = redact(" ".join(parts)).strip()
+    if not body:
+        return ""
+    return f"{label}{body[:max_chars]}"
+
+
+def _find_ask_idx(lines: list[str], idx: int) -> int | None:
+    """Return the enclosing `ASK_LINE` index if `idx` is on an ask line or its continuation."""
+    if ASK_LINE.match(lines[idx]):
+        return idx
+    if not lines[idx].startswith("  "):
+        return None
+    for back in range(idx - 1, max(-1, idx - _TURN_SCAN_LIMIT - 1), -1):
+        cur = lines[back]
+        if ASK_LINE.match(cur):
+            return back
+        if ANSWER_LINE.match(cur) or cur.startswith(("## ", "---")) or (cur.startswith("- ") and not ASK_LINE.match(cur)):
+            return None
+    return None
+
+
+def _page_h1_idx(lines: list[str]) -> int | None:
+    """Return the line index of the page's top-level H1 heading before any excerpt/turn block."""
+    in_fm = bool(lines and lines[0].strip() == "---")
+    for idx, cur in enumerate(lines):
+        if in_fm:
+            if idx > 0 and cur.strip() == "---":
+                in_fm = False
+            continue
+        if ASK_LINE.match(cur) or cur.startswith("## "):
+            return None
+        if cur.startswith("# ") and not cur.startswith("## "):
+            return idx
+    return None
+
+
+def _attach_session_answer(path: Path, picked: list[tuple[int, str]], max_chars: int = 320) -> list[tuple[int, str]]:
+    """Pair matched `session-excerpt` question lines with their immediate `**答**` opening paragraph."""
+    if not picked:
+        return picked
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return picked
+    meta, _ = split_frontmatter(raw)
+    if meta.get("type") != "session-excerpt" or is_secret_page(path.name, meta):
+        return picked
+    lines = raw.replace("\r\n", "\n").split("\n")
+    h1_idx = _page_h1_idx(lines)
+    out: dict[int, str] = {}
+    for ln, text in picked:
+        idx = ln - 1
+        if not (0 <= idx < len(lines)):
+            out.setdefault(ln, text)
+            continue
+        if ANSWER_LINE.match(lines[idx]):
+            expanded = _extract_answer_block(lines, idx, max_chars)
+            out[ln] = expanded or text
+            continue
+        out.setdefault(ln, text)
+        if _find_ask_idx(lines, idx) is not None:
+            for j in range(idx + 1, min(len(lines), idx + _TURN_SCAN_LIMIT + 1)):
+                cur = lines[j]
+                if ASK_LINE.match(cur) or cur.startswith(("## ", "---")) or (cur and not cur.startswith("  ")):
+                    break
+                if ANSWER_LINE.match(cur):
+                    expanded = _extract_answer_block(lines, j, max_chars)
+                    if expanded:
+                        out[j + 1] = expanded
+                    break
+        elif h1_idx is not None and idx == h1_idx:
+            h1_tok = set(tokens(lines[idx].lstrip("# ")))
+            need = 2 if len(h1_tok) >= 2 else 1
+            seen_ask = False
+            for j in range(idx + 1, min(len(lines), idx + 200)):
+                cur = lines[j]
+                m = ASK_LINE.match(cur)
+                if m:
+                    if seen_ask:
+                        break
+                    ask_tok = set(tokens(m[2]))
+                    if h1_tok and len(h1_tok & ask_tok) < need:
+                        break
+                    seen_ask = True
+                    continue
+                if seen_ask and ANSWER_LINE.match(cur):
+                    expanded = _extract_answer_block(lines, j, max_chars)
+                    if expanded:
+                        out[j + 1] = expanded
+                    break
+    return sorted(out.items())
+
+
 def hit_lines(vault: Path, hit: dict, qtok: list[str], k: int,
               span: tuple[int, int] | None = None) -> list[tuple[int, str]]:
     if quotes := hit.get("turn_quotes"):
         return quotes[:max(0, k)]
-    return best_lines(vault / hit["rel"], qtok, k, span, hit.get("conflict_line"))
+    picked = best_lines(vault / hit["rel"], qtok, k, span, hit.get("conflict_line"))
+    return _attach_session_answer(vault / hit["rel"], picked)
 
 
 def _scored_lines(path: Path, qtok: list[str], span: tuple[int, int] | None,

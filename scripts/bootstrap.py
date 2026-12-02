@@ -564,10 +564,28 @@ def remembering_already() -> bool:
 DISTILL_AT_INSTALL = 8  # 安装时只提炼最近几个会话，免得一装就等十几分钟
 
 
+def _rust_lmemory_bin() -> str | None:
+    """Native Rust `lmemory` binary if available (env override > workspace release > ~/.local/bin/lmemory)."""
+    candidates = [
+        os.environ.get("LMEMORY_RUST_BIN", ""),
+        str(ROOT / "target" / "release" / ("lmemory.exe" if WINDOWS else "lmemory")),
+        str(Path.home() / ".local" / "bin" / ("lmemory.exe" if WINDOWS else "lmemory")),
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        p = Path(raw).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
 def run_import(vault: Path, *extra: str) -> dict:
     env = {**os.environ, "OBSIDIAN_VAULT": str(vault), "LMEMORY_NO_QUERY_LOG": "1"}
-    res = subprocess.run([sys.executable, str(IMPORT), "--vault", str(vault), *extra], env=env, capture_output=True,
-                         text=True, timeout=3600)
+    rust_bin = _rust_lmemory_bin()
+    cmd = ([rust_bin, "--vault", str(vault), "import", *extra]
+           if rust_bin else [sys.executable, str(IMPORT), "--vault", str(vault), *extra])
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3600)
     try:
         return json.loads(res.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -713,6 +731,10 @@ MCP_APPS = (
     {"id": "cline", "name": "Cline CLI", "dir": lambda: Path.home() / ".cline",
      "file": lambda: Path(os.environ.get("CLINE_MCP_SETTINGS_PATH") or Path.home() / ".cline/data/settings/cline_mcp_settings.json"),
      "key": "mcpServers", "entry": lambda c, a: {"command": c, "args": a, "disabled": False}},
+    {"id": "pi", "name": "Pi",
+     "dir": lambda: Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser(),
+     "file": lambda: Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser() / "mcp.json",
+     "key": "mcpServers", "entry": _plain},
 )
 
 
@@ -772,9 +794,25 @@ def claude_desktop_config() -> Path | None:
     return app_config(MCP_APPS[0])
 
 
+def _is_ours_mcp_entry(entry_obj: object) -> bool:
+    """True if this MCP config entry was registered by Lmemory (either Python mcp_server.py or native Rust lmemory)."""
+    if not entry_obj:
+        return False
+    dump = json.dumps(entry_obj)
+    if "mcp_server.py" in dump:
+        return True
+    if isinstance(entry_obj, dict):
+        cmd = str(entry_obj.get("command") or "").strip().replace("\\", "/")
+        base = cmd.rsplit("/", 1)[-1].lower()
+        args = [str(a) for a in (entry_obj.get("args") or []) if isinstance(a, (str, int, float))]
+        if base in ("lmemory", "lmemory.exe") and "mcp" in args:
+            return True
+    return False
+
+
 def register_app(app: dict, server: list[str], dry: bool, t: dict | None = None, vault: Path | None = None) -> bool:
     """Add Lmemory to one app's MCP settings, keeping everything else in the file. Never touches a file it cannot
-    parse, or a `lmemory` entry that is not Lmemory's mcp_server.py; keeps a copy of the file it changes."""
+    parse, or a `lmemory` entry that is not Lmemory's mcp_server.py / Rust binary; keeps a copy of the file it changes."""
     cfg = app_config(app)
     if cfg is None:
         return False
@@ -806,7 +844,7 @@ def register_app(app: dict, server: list[str], dry: bool, t: dict | None = None,
     old = servers.get("lmemory")
     if old == entry:
         return True
-    if old is not None and "mcp_server.py" not in json.dumps(old):
+    if old is not None and not _is_ours_mcp_entry(old):
         return False  # 别人的 lmemory 条目，不动
     backup(cfg)
     servers["lmemory"] = entry
@@ -818,7 +856,7 @@ def register_app(app: dict, server: list[str], dry: bool, t: dict | None = None,
 
 
 def unregister_apps(dry: bool) -> list[str]:
-    """Take our lmemory entry (the one pointing at mcp_server.py) out of every app's MCP settings; keep the rest."""
+    """Take our lmemory entry out of every app's MCP settings; keep the rest."""
     gone = []
     for app in MCP_APPS:
         cfg = app_config(app)
@@ -829,7 +867,7 @@ def unregister_apps(dry: bool) -> list[str]:
         except (OSError, ValueError):
             continue
         servers = data.get(app["key"]) if isinstance(data, dict) else None
-        if not isinstance(servers, dict) or "mcp_server.py" not in json.dumps(servers.get("lmemory", "")):
+        if not isinstance(servers, dict) or not _is_ours_mcp_entry(servers.get("lmemory")):
             continue
         if app["id"] == "claude-desktop" and claude_desktop_running():
             cmd = f'{"python" if WINDOWS else "python3"} "{ROOT / "scripts" / "bootstrap.py"}" --unregister-mcp'
@@ -1240,7 +1278,7 @@ def main() -> int:
                     help="lookup only: no session import, nightly job, plugin, hooks or Cursor rules; connects only --apps")
     ap.add_argument("--apps", default=None,
                     help="comma-separated apps to connect (claude, codex, cursor, claude-desktop, vscode, copilot-cli, "
-                         "gemini-cli, kiro, zed, cline); default: every one installed, none with --minimal")
+                         "gemini-cli, kiro, zed, cline, pi); default: every one installed, none with --minimal")
     ap.add_argument("--import", dest="import_sessions", action="store_true",
                     help="import the last 7 days of agent sessions, and claude-mem's memory if present, without asking (local only)")
     ap.add_argument("--import-distill", action="store_true", help="import, and have the model lane distill the latest sessions")
@@ -1248,6 +1286,8 @@ def main() -> int:
     ap.add_argument("--all", action="store_true",
                     help="everything the install can do without a model: also import the last 7 days of sessions and "
                          "claude-mem's memory (the old default)")
+    ap.add_argument("--all-history", action="store_true",
+                    help="when importing sessions, import all available history (not just the last 7 days)")
     ap.add_argument("--ask", action="store_true",
                     help="ask before importing sessions, and about distilling and the nightly job (default: import locally without asking, no model, no nightly job)")
     ap.add_argument("--backfill-pi", action="store_true",
@@ -1259,7 +1299,7 @@ def main() -> int:
     args = ap.parse_args()
     if args.backfill_pi:
         if (args.unregister_mcp or args.connect or args.timer or args.apps is not None or args.ask or args.all
-                or args.import_sessions or args.import_distill or args.minimal or args.no_import
+                or args.all_history or args.import_sessions or args.import_distill or args.minimal or args.no_import
                 or os.environ.get("LMEMORY_NO_IMPORT") == "1"):
             ap.error("--backfill-pi is a separate local-only phase; do not combine with other setup or import modes")
         from lmemory_home import vault_path
@@ -1387,7 +1427,8 @@ def main() -> int:
     imported = {}
     hooked: list[str] = []
     if do_import:
-        extra = ["--consent"] + (["--distill", "--distill-max", str(DISTILL_AT_INSTALL)] if do_distill else [])
+        extra = ["--consent"] + (["--all"] if args.all_history else []) + (
+            ["--distill", "--distill-max", str(DISTILL_AT_INSTALL)] if do_distill else [])
         if do_distill:
             print(t["distilling"])
         imported = run_import(vault, *extra)

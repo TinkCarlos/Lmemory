@@ -4,6 +4,16 @@
 
 Nothing yet.
 
+## 2.2.0 — 2026-12-02
+
+Rewrites the core engine in pure Rust (`src/`), upgrades multi-granularity FTS5/turn retrieval and compact MCP schemas, and delivers full-history session import & host-matched LLM distillation across Pi, Codex, and Antigravity.
+
+- **Pure Rust core engine & Python/SDK forwarding.** Implements the full `lmemory` CLI, stdio/HTTP MCP server, SQLite `recall-rust-v3` indexer, lifecycle hooks, and 11-step nightly maintenance in pure Rust (`Cargo.toml`, `src/`), with `sdk/lmemory/` and `skill/lmemory/scripts/` forwarding transparently to the native binary when installed.
+- **Multi-granularity turn-level recall & compact MCP receipts.** Adds `turns` / `turns_fts` turn-level indexing, `memory_facts` slot state tracking, explicit historical date alignment, `question` parameter alias on `lmemory_ask` within the 1,500-byte compact MCP schema budget, `open_page:` verification hints, and local unredacted storage by default (`LMEMORY_REDACT=1` optional).
+- **Full-history session import across Pi, Codex, and Antigravity.** Adds `--all` / `--all-history` / `--days 0`, `--agents` filtering, and `--distill-max 0` to `lmemory import`; adds native Pi v3 tree JSONL parsing (`read_pi_transcript`) unified into `lmemory pi-backfill`; fixes Antigravity single-turn eval filtering and strengthens anti-pollution env/temp-dir guards across hooks and imports.
+- **Host-matched CLI LLM probes, read-only confinement & auto-fallback.** Supports `pi` (`--list-models`, `--print --no-tools --no-session`, automatic fallback on provider/402 errors), `agy`/`antigravity` (`models`, `--disable-slash-commands --output-format text --sandbox -p`), `codex`, and `claude` (`--strict-mcp-config`), with `LMEMORY_NO_QUERY_LOG=1` / `LMEMORY_NO_CAPTURE=1` isolation, 90s timeout guards, and in-turn multi-CLI fallback.
+- **Installer & doctor alignment.** Adds `pi` to `scripts/bootstrap.py` (`MCP_APPS`, `--all-history`, native Rust `run_import` delegation, Rust MCP entry recognition) and `lmemory doctor`.
+
 ## 2.1.4 — 2026-11-29
 
 Hardens long-context recall across compactions, expands host integrations, and isolates daily seal accounting from upkeep deferrals.

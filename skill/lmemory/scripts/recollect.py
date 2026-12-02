@@ -574,9 +574,14 @@ def _recall_hits(vault: Path, res: dict | None, today: date, have: set[str]) -> 
     if (page(vault, cur[0]) or ({}, ""))[0].get("type", "").lower() in LOG_TYPES:
         return []  # 日记、会话摘录是线索，不是结论：不靠全文召回递
     older = ""
-    for c in res.get("conflict") or []:
-        if isinstance(c, dict) and c.get("older"):
-            older = zones.real(vault, c["older"])
+    raw_conflict = res.get("conflict")
+    conflict_list = [raw_conflict] if isinstance(raw_conflict, dict) else (raw_conflict or [])
+    for c in conflict_list:
+        if isinstance(c, dict) and c.get("older") and c.get("newer") in ("", top.get("rel")):
+            cand_old = zones.real(vault, c["older"])
+            if cand_old != cur[0]:
+                older = cand_old
+                break
     return [{"route": "recall", "word": " ".join(res.get("query_tokens", [])[:4]), "rel": real, "real": cur[0],
              "anchor": "", "older": cur[1] or older}]
 
@@ -1186,7 +1191,10 @@ def render_cards(cards: list[dict]) -> str:
 
 def log(hits: list[dict], agent: str, session: str) -> None:
     """One line per page brought, outside the vault: what `why` and the viewer show."""
-    if not hits:
+    if not hits or any(
+        os.environ.get(k, "").strip() == "1"
+        for k in ("LMEMORY_NO_QUERY_LOG", "LMEMORY_NO_CAPTURE", "ZEROGROK_CHILD_RUN")
+    ):
         return
     try:
         base = state_dir()

@@ -483,7 +483,14 @@ def cmd_stop(payload: dict) -> int:
     tpath = str(payload.get("transcriptPath") or "")
     conv_id = str(payload.get("conversationId") or "")
     cwd = _resolve_cwd(payload)
-    if tpath and Path(tpath).is_file() and not os.environ.get("LMEMORY_IN_DISTILL") and lmemory_capture.consented():
+    if (
+        tpath
+        and Path(tpath).is_file()
+        and not os.environ.get("LMEMORY_IN_DISTILL")
+        and not import_sessions.capture_disabled_by_env()
+        and not import_sessions.is_eval_or_temp_cwd(cwd)
+        and lmemory_capture.consented()
+    ):
         log_dir = recollect.state_dir()
         log_dir.mkdir(parents=True, exist_ok=True)
         log = log_dir / "session-hook.log"
@@ -533,7 +540,12 @@ def cmd_import_bg(argv: list[str]) -> int:
     tpath = Path(argv[0]).expanduser()
     conv_id = argv[1]
     cwd = argv[2] if len(argv) > 2 else ""
-    if not tpath.is_file() or not lmemory_capture.consented():
+    if (
+        not tpath.is_file()
+        or import_sessions.capture_disabled_by_env()
+        or import_sessions.is_eval_or_temp_cwd(cwd)
+        or not lmemory_capture.consented()
+    ):
         return 0
     vault_raw = lmemory_home.vault_path()
     if not vault_raw or not Path(vault_raw).is_dir():

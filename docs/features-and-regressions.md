@@ -1,0 +1,46 @@
+# Lmemory 现有功能与回归清单
+
+## 版本记录
+- `v2.2.3-rust / 20261202-pi-codex-agy-full-import-distill` → `2026-12-02 11:15 +08:00` → 新增 `REG-15`–`REG-16`（Pi v3 tree JSONL 解析与 `--all`/`--agents` 全量导入及 `pi`/`codex`/`agy` 无工具只读探活、402/ConnectionRefused 错误拦截与自动回退；补全 `read_antigravity_transcript` 末尾 turn 先 flush 再检 `is_eval_prompt_text`） → 基于本仓库
+- `v2.2.2-rust / 20261202-recall-4-tweaks-retest13` → `2026-12-02 09:45 +08:00` → 新增 `REG-11`–`REG-14`（`strong_count>=6` 口语追问 Stage C 救援、显式历史日期对齐与 `supersedes` 软降权、`recall_note` 泛时间/疑问词及跨词桥接伪双字过滤、`lmemory_ask` `question` 参数别名）及 `Q0326` 题库终稿对齐 → 基于本仓库
+- `v2.2.1-rust / 20261201-cross-tool-eval-fixes` → `2026-12-01 20:25 +08:00` → 新增跨工具实测暴露的 `REG-07`–`REG-10`（并发连接锁、无头评测防污染、多轮回答技术锚点加权、紧凑回执 `open_page` 指引）修复与回归记录 → 基于本仓库
+- `v2.2.0-rust / 20261201-rust-rewrite-100pct` → `2026-12-01 10:36 +08:00` → 建立现有功能矩阵、历史缺陷与 100% 准确率回归基线 → 覆盖 F01–F09 全部核心模块与回归断言 → 用户确认全量纯 Rust 重写、算法重做与 `/test-case` 2,000 题验收 → 基于本仓库（`98179d4` + 未提交修复） → 待实施与定向验收
+
+---
+
+## 1. 功能清单与当前状态
+
+| 功能 ID | 模块与入口 | 核心业务规则与状态说明 | 当前状态 |
+|---|---|---|---|
+| `F01` | 检索路由与别名锁（`ask` / `route` / `lookup`） | 先匹配 `canonical_sources.psv` 有效锚点锁（`memory: direct`），未锁时走多粒度混合召回（`memory: related` 或 `memory: none`），作用域无命中自动扩至全库（`scope_widened: vault`），支持 `LMEMORY_STRICT=1` 折叠与 `knowledge_base:` 隔离 | 重写升级中（纯 Rust） |
+| `F02` | 多粒度混合检索与拒答门控（`recall`） | 文档级 FTS5 + 问答轮次级 `turns_fts` + 标识符/路径硬锚点 + 归一化字符子串容错（兼容 `1Mde` 等粘连词）+ 新旧冲突裁决 + `asked_only` 只问未答过滤 + 库外锚点缺失诚实拒答；`--compact` 下 Rank #1 展开完整匹配轮次回答（`1000–1200` 字、不因空行截断），Rank #2/#3 保持 `<=160` 字 | 重写升级中（纯 Rust） |
+| `F03` | 本地无脱敏存储与读取 | 默认关闭 `<redacted>` 掩码与机密页路径禁言，完整保存并展示本地对话与笔记原文（`LMEMORY_REDACT=1` 可选兼容开关） | 待实施（纯 Rust） |
+| `F04` | 多端历史会话导入（`import` / `import-claude-mem` / `pi-backfill`） | 原生解析 Claude Code、Codex、Cursor、**Antigravity**、Pi 转录与 `claude-mem`；剥离 `# Files mentioned by the user:` / `<USER_REQUEST>` 包装头，过滤 `<heartbeat>` / `Delegated task node:` / `<hook_prompt>` / `lmemory-llm-*` 机器噪声；支持 `#不记` 清理、分叉会话去重、长回答保留与增量断点蒸馏 | 重写升级中（纯 Rust） |
+| `F05` | MCP 服务（`mcp` stdio & Streamable HTTP） | 支持 `lmemory_ask`、`lmemory_status`、`lmemory_note`、`lmemory_correct`、`lmemory_learn`、`lmemory_skill`、`lmemory_changes`、`lmemory_topics`；紧凑 Schema `<=1500` 字节；HTTP 支持 Bearer/多用户分库、`/healthz`、`/metrics` | 重写升级中（纯 Rust） |
+| `F06` | 宿主生命周期钩子（`capture` / `agy-hook` / `exec-gate` / `recollect`） | 会话启动紧凑注入 `memory_facts`（`<=400` 字）、提问前下意识召回与纠正候选捕获、上下文压缩自动重注入、回合结束异步本地同步、`Clippings` 与 Obsidian 进程保护 | 重写升级中（纯 Rust） |
+| `F07` | 纠错、笔记、经验卡与技能（`correct` / `note` / `experience` / `skills`） | 当场纠错标记 `superseded` 或行内 `⚠ 已改`，记录 `记忆变更记录.md` 与 Git `[lmemory-run]` 可回滚提交；经验卡数字/专名脱钩校验、冷热降权与技能晋升/退役/导出 | 重写升级中（纯 Rust） |
+| `F08` | 只读可视化、诊断与演示（`view` / `why` / `doctor` / `demo` / `kb`） | `127.0.0.1` 只读 Web 界面（含 CSP 与 Host 校验）、8 段中英文检索解释、环境自检、无依赖演示与参考资料库管理 | 重写升级中（纯 Rust） |
+| `F09` | 模型通道与夜间 11 步维护（`llm` / `nightly`） | 支持 21 家 HTTP API 与已登录本地 CLI（配额上限 + 连续 2 次失败 15 分钟熔断）、钥匙页自动迁移、夜间 11 步串联及桌面通知、OpenSSL 加密备份与恢复校验 | 重写升级中（纯 Rust） |
+
+---
+
+## 2. 历史缺陷与必验回归清单
+
+| 回归 ID | 历史缺陷现象 | 根因 | 回归验证命令 / 断言 |
+|---|---|---|---|
+| `REG-01` | `Q1612`/`Q0994`/`Q0711` 含完整回答的未提炼摘录被误判为 `asked_only` 拒答 | 仅检查回答是否重复提问词 | 实测三题不再触发 `you asked this before`，返回原页与完整回答 |
+| `REG-02` | `722` 道首位命中题在 `--compact` 下要点缺失（覆盖率 `<0.6`） | `_extract_answer_block` 限 `320` 字且遇空行提前截断、多轮单行打分错配 | Rank #1 按整轮匹配展开完整回答（`1000–1200` 字），不因空行截断 |
+| `REG-03` | `317` 道库内题被短规则页或 `# Files mentioned` 模板页挤下第 1 位 | 缺少问答轮次级 `turns_fts` 加权且未剥离 IDE 包装头 | 剥离包装头 + 轮次级混合打分，源会话排位升至 Rank #1 |
+| `REG-04` | `148` 道 Antigravity/近期 Codex 对话物理不在库内；`28` 道含 `Secret`/`apikey` 标题会话被禁言 | `import_sessions` 缺 Antigravity 支持；机密名整页屏蔽与 `<redacted>` 掩码 | 补齐 Antigravity 无脱敏 `--local` 同步，取消本地掩码与禁言 |
+| `REG-05` | JS SDK / HTTP 严格模式与 `kb=` 文件名解析回归 | `memory: related` 折叠、端口 `0` JSON 监听行、`API port kb=kb=reference.md` | `node --test sdk/js/test/*.test.js` 7/7 全绿 |
+| `REG-06` | 诚实拒答边界与纠错因果链回退 | 放宽召回导致库外问题瞎编或旧规则排在新纠正前 | `heldout` 诚实度基准通过，且 `/test-case` 2,000 题实测准确率达 **100%** |
+| `REG-07` | 多进程并发查询与 `refresh()` 重合时报 `Failed to open recall index` | `index::connect` 每次连接无条件执行 `PRAGMA journal_mode=WAL` 与 15 条建表 DDL 争抢写锁 | `concurrent_connect_and_query_during_refresh_zero_busy_errors` 通过，跨工具并发重跑零锁错 |
+| `REG-08` | 无头 `agy -p` 评测/批量改写/子代理会话反向导入污染第二大脑 | Stop 钩子未在 `LMEMORY_NO_QUERY_LOG=1`、`LMEMORY_NO_CAPTURE=1`、`ZEROGROK_CHILD_RUN=1` 及临时目录/`conversation_metadata.json` `WorkspaceURIs` 下短路 | 评测重跑后 `05 时间日志/会话摘录/` 新增污染文件为 `0` |
+| `REG-09` | 贴图短问多轮会话（如 `Q0021`）选错轮次，或含英文锚点的自然口语提问被误拒答 | `ask_cov < 0.55` 时未给回答技术锚点加权，且 CJK 未见词门控忽略了 `top.anchor_hits` | `screenshot_short_ask_selects_turn_with_answer_anchors` 通过，`Q0021` 首位命中第 1 轮 `[hooks.state]` |
+| `REG-10` | 紧凑 MCP 回执抑制轻量模型回读原文件导致提前拒答 | `compact` 模式首行仅要求引用片段且省略了 `open_page:` | 紧凑模式保留 `open_page:` 且紧凑 Schema 全组合严格 `<= 1500` 字节 |
+| `REG-11` | 长句口语追问（`Q0299`、`Q0636`）在目标页高分命中（`strong>=6`）时被 Stage C 清空为 `recall: none` | 口语追问词计入未见词拉低 `idf_cov` 触发硬拒答 | `strong_count >= 6 && unseen_latin.is_empty() && !asked_lead && top.score >= 30.0 * scale` 时救援并钳制 `confidence="low"`，库外拉丁专名仍诚实拒答 |
+| `REG-12` | 显式日期追问历史会话（`Q0382` `2026-11-28`）被次日 `纠正` 页 `supersedes` 强降权挤出紧凑模式 Top 3 | `supersedes` 无条件置 `tier="dead"` 且未对齐 `docs_meta.date` | 解析显式日期（含中文无空格紧邻 ISO 日期与月初/中旬/月底）对齐加分，命中被取代摘录历史日时保留最新纠正排第 1 并将原摘录留在 Top 3，`resolve_top_conflict` 过滤 `DEAD_STATUSES` |
+| `REG-13` | `recall_note` 将泛时间词（`月底`）、疑问词（`哪个/几部`）及跨词桥接伪双字（`相关内容`→`关内`）报为“未提到”误导轻量模型拒答 | `unseen_note` 未过滤口语回溯/疑问词、纯数字与已覆盖双字交界伪词 | `stage_c_rescues_strong6_retrospective_as_low_and_filters_colloquial_unseen_note` 通过，13 题真库回执零误导告警 |
+| `REG-14` | 懒加载 MCP 客户端传 `{"question": "..."}` 调用 `lmemory_ask` 报 `query is required` | `lmemory_ask` 仅读取 `query` 且 Schema 强绑 `required:["query"]` | `lmemory_ask_accepts_question_alias_and_rejects_blank` 通过，HTTP `q_sha256` 同步兼容且紧凑预算 `<=1500` |
+| `REG-15` | Rust `pi-backfill` 无法解析 Pi v3 tree JSONL 且 `import` 不含 Pi、缺全量历史参数 | 按顶层 `role` 读取且 `discover_all_transcript_files` 漏 Pi、`days<=0` 退化为仅当天 | `test_read_pi_transcript_v3_tree_and_filters` 与 `test_cli_import_all_history_pi_and_agents_filter` 通过，临时库实测导入 374 页/1366 轮 |
+| `REG-16` | `pi`/`agy` CLI 探活错用 `login status`、缺只读/无工具限制且 402/`ConnectionRefused` 退出码 0 导致提炼静默跳过 | `pi`/`antigravity` 被判 `unconfined`、未检 CLI 报错输出、单轮失效未预置备用通道 | `test_pi_and_agy_probe_and_confinement`、`test_pi_models_parser_and_error_detector` 通过；隔离实测 `pi` 402 自动切换、Codex 熔断回退 `pi` 与 `agy` 提炼均零失败 |
