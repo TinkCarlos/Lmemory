@@ -1,11 +1,12 @@
 use crate::config::{env_flag_on, expand_tilde, sha256_hex, VERSION};
 use crate::index;
 use crate::ops::{
-    apply_correction, experience_digest_on, learn_experience, load_users_file, match_user_token,
-    note_now, show_skill, skills_listing, team_changes_text, team_record, user_opens_bank,
-    UserEntry,
+    experience_digest_on, learn_experience, load_users_file, match_user_token, note_now,
+    show_skill, skills_listing, team_changes_text, team_record, upsert_guardrail,
+    user_opens_bank, GuardrailInput, UserEntry,
 };
-use crate::route::execute_route_opts;
+use crate::recall::RecallProjectCtx;
+use crate::route::execute_route_with_project;
 use chrono::Utc;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -218,7 +219,7 @@ fn build_tools_list(
     if full {
         tools.push(json!({
             "name": "lmemory_ask",
-            "description": "Look up the user's vault for one question. Returns `memory: direct|related|none`, matching pages with `how` and line quotes, and optional `knowledge_base:` references.",
+            "description": "Look up the user's vault for one question. Returns `memory: direct|related|none`, matching pages with `how` and line quotes, and optional `knowledge_base:` references. Pass `project` to scope project guardrails.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -227,7 +228,8 @@ fn build_tools_list(
                     "route": {
                         "type": "string",
                         "enum": ["search", "preference", "correction", "memory", "project", "suggest"]
-                    }
+                    },
+                    "project": { "type": "string" }
                 }
             }
         }));
@@ -239,13 +241,14 @@ fn build_tools_list(
     } else {
         tools.push(json!({
             "name": "lmemory_ask",
-            "description": "Search vault (read hit page if snippet partial; knowledge_base:=ref)",
+            "description": "Search vault (read partial hits; knowledge_base:=ref)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "question": { "type": "string" },
-                    "route": { "type": "string" }
+                    "route": { "type": "string" },
+                    "project": { "type": "string" }
                 }
             }
         }));
@@ -272,13 +275,20 @@ fn build_tools_list(
             }));
             tools.push(json!({
                 "name": "lmemory_correct",
-                "description": "Record a user correction immediately, superseding the old page or marking the replaced line.",
+                "description": "Record a user correction or AI guardrail immediately into the dedicated Guardrails folder, superseding old rules/pages as needed.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "new": { "type": "string" },
                         "old": { "type": "string" },
-                        "page": { "type": "string" }
+                        "page": { "type": "string" },
+                        "scope": { "type": "string", "enum": ["project", "global"] },
+                        "project": { "type": "string" },
+                        "when": { "type": "string" },
+                        "category": {
+                            "type": "string",
+                            "enum": ["wrong_edit", "bad_advice", "missing_test", "process_rule", "correction"]
+                        }
                     },
                     "required": ["new"]
                 }
@@ -298,13 +308,16 @@ fn build_tools_list(
             }));
             tools.push(json!({
                 "name": "lmemory_correct",
-                "description": "Correct",
+                "description": "Guardrail",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "new": { "type": "string" },
                         "old": { "type": "string" },
-                        "page": { "type": "string" }
+                        "page": { "type": "string" },
+                        "scope": { "type": "string" },
+                        "project": { "type": "string" },
+                        "when": { "type": "string" }
                     },
                     "required": ["new"]
                 }
@@ -433,6 +446,11 @@ fn call_tool(
                 .get("route")
                 .and_then(|v| v.as_str())
                 .unwrap_or("search");
+            let proj_ctx = args_obj
+                .get("project")
+                .or_else(|| args_obj.get("cwd"))
+                .and_then(|v| v.as_str())
+                .and_then(RecallProjectCtx::from_arg);
             let Some(v) = vault_opt else {
                 return (
                     "No vault configured: set LMEMORY_VAULT or pass --vault.".to_string(),
@@ -480,7 +498,15 @@ fn call_tool(
                 }
                 entry.last_refresh = Instant::now();
             }
-            match execute_route_opts(v, &mut entry.con, rname, q, cfg.compact_receipts, false) {
+            match execute_route_with_project(
+                v,
+                &mut entry.con,
+                rname,
+                q,
+                cfg.compact_receipts,
+                false,
+                proj_ctx.as_ref(),
+            ) {
                 Ok(body) => {
                     let refused = body.contains("\nrecall: none") || body.starts_with("memory: none");
                     (format!("{prefix}{body}"), false, refused)
@@ -561,7 +587,29 @@ fn call_tool(
             }
             let old_t = args_obj.get("old").and_then(|x| x.as_str());
             let page_t = args_obj.get("page").and_then(|x| x.as_str());
-            match apply_correction(v, new_t, old_t, page_t, Some(who), true) {
+            let scope_t = args_obj.get("scope").and_then(|x| x.as_str());
+            let proj_t = args_obj
+                .get("project")
+                .or_else(|| args_obj.get("cwd"))
+                .and_then(|x| x.as_str());
+            let when_t = args_obj.get("when").and_then(|x| x.as_str());
+            let cat_t = args_obj.get("category").and_then(|x| x.as_str());
+            match upsert_guardrail(
+                v,
+                &GuardrailInput {
+                    new_text: new_t,
+                    old_text: old_t,
+                    when: when_t,
+                    scope: scope_t,
+                    project: proj_t,
+                    category: cat_t,
+                    page: page_t,
+                    who: Some(who),
+                    source: Some("lmemory-correct"),
+                    commit_git: true,
+                    ..Default::default()
+                },
+            ) {
                 Ok(res) => {
                     cfg.invalidate_vault(v);
                     if !res.conflicts.is_empty() {
@@ -582,7 +630,7 @@ fn call_tool(
                         );
                     }
                     let mut lines = vec![
-                        format!("corrected: {}", res.written),
+                        format!("corrected: {} ({})", res.written, res.mode),
                         format!("superseded: {}", res.superseded.join(", ")),
                     ];
                     if !res.conflicts.is_empty() {

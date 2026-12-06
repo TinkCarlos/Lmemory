@@ -54,7 +54,7 @@ const TEMPLATE_ZH_SHAS: &[&str] = &[
 
 static CORRECTION_CUE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)(改成|改为|改回|改用|换成|换回|换用|以后都|以后一律|一律|锁死|不要再|别再|记住|纠正|纠错|搞错|说错|弄错|你错了|不对[，,。！!]|应该是|from now on|instead of|that'?s wrong|that is wrong|don'?t ever|never again|stop doing|always use|you got it wrong)",
+        r"(?i)(改成|改为|改回|改用|换成|换回|换用|以后都|以后一律|一律|锁死|不要再|别再|记住|纠正|纠错|搞错|说错|弄错|你错了|不对[，,。！!]|应该是|改错了?|写错了?|改坏了?|没跑测试|没有跑测试|没有执行测试|漏跑测试|忘了测试|建议不对|方案不对|理解错了?|判断错了?|from now on|instead of|that'?s wrong|that is wrong|don'?t ever|never again|stop doing|always use|you got it wrong|didn'?t run test|forgot to test)",
     )
     .unwrap()
 });
@@ -379,7 +379,7 @@ fn query_active_facts(vault: &Path, root: &str, strict_confirmed: bool) -> Vec<(
     let Ok(mut stmt) = con.prepare(
         "SELECT entity, value, old_value, rel
          FROM memory_facts
-         WHERE project_root = ?1 AND status = 'active' AND (day = '' OR day >= ?2)
+         WHERE project_root = ?1 AND status = 'active' AND fact_kind <> 'guardrail' AND (day = '' OR day >= ?2)
          ORDER BY CASE WHEN value LIKE '%→%' OR old_value <> '' THEN 0 ELSE 1 END ASC,
                   day DESC, hm DESC, fact_id DESC",
     ) else {
@@ -451,8 +451,86 @@ fn query_active_facts(vault: &Path, root: &str, strict_confirmed: bool) -> Vec<(
     out
 }
 
+fn query_active_guardrails(
+    vault: &Path,
+    root: &str,
+) -> Vec<(String, String, String, usize)> {
+    let db_path = index::cache_path(vault);
+    let Ok(mut con) = index::connect(&db_path) else {
+        return Vec::new();
+    };
+    let _ = index::refresh(vault, &mut con, false);
+    let repo_name = if root.is_empty() {
+        String::new()
+    } else {
+        Path::new(root)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let Ok(mut stmt) = con.prepare(
+        "SELECT scope, project_root, entity, value, rel, occurrences
+         FROM memory_facts
+         WHERE fact_kind = 'guardrail' AND status = 'active'
+         ORDER BY CASE WHEN scope = 'project' THEN 0 ELSE 1 END ASC,
+                  occurrences DESC, day DESC, fact_id DESC",
+    ) else {
+        return Vec::new();
+    };
+
+    let rows: Vec<(String, String, String, String, String, usize)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5).unwrap_or(1).max(1) as usize,
+            ))
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (scope, pr, ent, val, rel, occ) in rows {
+        let val_s = val.split_whitespace().collect::<Vec<_>>().join(" ");
+        if val_s.is_empty() {
+            continue;
+        }
+        if scope == "project" {
+            if root.is_empty() && repo_name.is_empty() {
+                continue;
+            }
+            let root_ok = !root.is_empty() && !pr.is_empty() && pr.eq_ignore_ascii_case(root);
+            let name_ok =
+                !repo_name.is_empty() && !ent.is_empty() && ent.eq_ignore_ascii_case(&repo_name);
+            if !root_ok && !name_ok {
+                continue;
+            }
+        }
+        let dedup_key = val_s
+            .trim_end_matches(&[' ', '。', '.', '；', ';'][..])
+            .to_lowercase();
+        if seen.insert(dedup_key) {
+            out.push((scope, val_s, zones::canon(vault, &rel), occ));
+            if out.len() >= MAX_LINES {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn compact_start_text(vault: &Path, root: &str, mode: &str) -> String {
     let strict = mode == "confirmed";
+    let guardrails = query_active_guardrails(vault, root);
     let mut lines: Vec<String> = Vec::new();
     if consented() && !root.is_empty() {
         let facts = query_active_facts(vault, root, strict);
@@ -474,6 +552,66 @@ fn compact_start_text(vault: &Path, root: &str, mode: &str) -> String {
     let short_tools_zh =
         "工具：lmemory_ask 查库（recall: none=没有），lmemory_correct 记纠错，lmemory_learn 记经验。";
     let short_tools_en = "Tools: lmemory_ask (recall: none=missing), lmemory_correct, lmemory_learn.";
+
+    if !guardrails.is_empty() {
+        let english = v_en
+            || (!guardrails.iter().any(|(_, v, _, _)| has_cjk(v))
+                && !lines.iter().any(|l| has_cjk(l)));
+        let repo_name = Path::new(root)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repo");
+        let head = if english {
+            format!("Lmemory Guardrails ({repo_name} + global, must follow):")
+        } else {
+            format!("Lmemory 防错规则（{repo_name} + 通用，必须遵守）：")
+        };
+        let tools = if english { short_tools_en } else { short_tools_zh };
+        let max_budget = 900usize;
+        let head_chars = head.chars().count();
+        let tools_chars = tools.chars().count();
+        let budget = max_budget.saturating_sub(head_chars + tools_chars + 2);
+        let mut picked: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        for (scope, val, _, _) in guardrails.iter().take(6) {
+            let tag = match (english, scope.as_str()) {
+                (true, "global") => "[global]",
+                (true, _) => "[project]",
+                (false, "global") => "[通用]",
+                (false, _) => "[项目]",
+            };
+            let row = format!("- {tag} {}", redact(val));
+            let rc = row.chars().count();
+            let need = rc + usize::from(!picked.is_empty());
+            if used + need <= budget {
+                picked.push(row);
+                used += need;
+            } else if picked.is_empty() && budget >= 16 {
+                picked.push(trunc_chars(&row, budget));
+                used += budget;
+                break;
+            } else {
+                break;
+            }
+        }
+        for ln in lines.into_iter().take(2) {
+            let row = format!("- {}", redact(&ln));
+            let rc = row.chars().count();
+            let need = rc + usize::from(!picked.is_empty());
+            if used + need <= budget {
+                picked.push(row);
+                used += need;
+            } else {
+                break;
+            }
+        }
+        let mut all = Vec::with_capacity(picked.len() + 2);
+        all.push(head);
+        all.extend(picked);
+        all.push(tools.to_string());
+        return all.join("\n");
+    }
 
     if !lines.is_empty() {
         let english = v_en || !lines.iter().any(|l| has_cjk(l));
@@ -710,6 +848,33 @@ pub fn start_text(vault: &Path, cwd: &str, mode: &str) -> String {
 
     // Full legacy session-start output (`LMEMORY_FULL_START=1`)
     let strict = eff_mode == "confirmed";
+    let guardrails = query_active_guardrails(vault, &root);
+    let guardrails_part = if guardrails.is_empty() {
+        String::new()
+    } else {
+        let cjk = guardrails.iter().any(|(_, v, _, _)| has_cjk(v));
+        let mut glines = vec![if cjk {
+            "Lmemory 防错规则（人工纠正沉淀，本项目 + 通用，必须遵守；无 30 天过期限制）：".to_string()
+        } else {
+            "Lmemory Guardrails (project-scoped + global lessons from user corrections; must follow):".to_string()
+        }];
+        for (scope, val, rel, occ) in guardrails {
+            let tag = match (cjk, scope.as_str()) {
+                (true, _) if scope == "global" => "[通用]",
+                (true, _) => "[项目]",
+                (false, _) if scope == "global" => "[global]",
+                (false, _) => "[project]",
+            };
+            let occ_mark = if occ > 1 {
+                format!(" x{occ}")
+            } else {
+                String::new()
+            };
+            glines.push(format!("- {tag}{occ_mark} {val} 〔{rel}〕"));
+        }
+        redact(&glines.join("\n")).chars().take(DECISIONS_MAX_CHARS).collect()
+    };
+
     let decisions = if consented() && !root.is_empty() {
         let facts = query_active_facts(vault, &root, strict);
         if facts.is_empty() {
@@ -776,7 +941,7 @@ pub fn start_text(vault: &Path, cwd: &str, mode: &str) -> String {
         "查库得到 recall: none，就是库里没有：直说，不要猜。"
     };
 
-    let head_parts: Vec<String> = [decisions, experience_part, skills_part]
+    let head_parts: Vec<String> = [guardrails_part, decisions, experience_part, skills_part]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
@@ -1219,10 +1384,42 @@ fn describe_recollected_page(
     }
 }
 
+fn guardrail_allowed_for_ctx(
+    vault: &Path,
+    real_rel: &str,
+    project_ctx: Option<&recall::RecallProjectCtx>,
+) -> bool {
+    let Some(ctx) = project_ctx else {
+        return true;
+    };
+    let Ok(raw) = fs::read_to_string(vault.join(real_rel)) else {
+        return true;
+    };
+    let (meta, _) = split_frontmatter(&raw);
+    if meta.get("type").map(String::as_str) != Some("guardrail") {
+        return true;
+    }
+    if meta.get("scope").map(|s| s.trim().to_lowercase()).as_deref() != Some("project") {
+        return true;
+    }
+    let doc_proj = meta.get("project").map(String::as_str).unwrap_or("");
+    let doc_root = meta.get("project_root").map(String::as_str).unwrap_or("");
+    ctx.matches_doc(doc_proj, doc_root)
+}
+
 pub fn recollect_hits_with_routes(
     vault: &Path,
     text: &str,
     routes_filter: Option<&[&str]>,
+) -> Vec<RecollectHit> {
+    recollect_hits_with_project(vault, text, routes_filter, None)
+}
+
+pub fn recollect_hits_with_project(
+    vault: &Path,
+    text: &str,
+    routes_filter: Option<&[&str]>,
+    project_ctx: Option<&recall::RecallProjectCtx>,
 ) -> Vec<RecollectHit> {
     let default_routes = active_prompt_routes();
     let use_routes: &[&str] = match routes_filter {
@@ -1269,6 +1466,9 @@ pub fn recollect_hits_with_routes(
         let Some((cur_rel, older)) = resolve_current_live_page(vault, &entry.rel, &today) else {
             continue;
         };
+        if !guardrail_allowed_for_ctx(vault, &cur_rel, project_ctx) {
+            continue;
+        }
         let mut adj_entry = entry.clone();
         if cur_rel != entry.rel {
             adj_entry.anchor.clear();
@@ -1337,8 +1537,16 @@ pub fn recollect_hits_with_routes(
     if (!chosen.is_empty() && gate_on) || use_routes.contains(&"recall") {
         if db_path.is_file() {
             if let Ok(mut con) = index::connect(&db_path) {
-                recall_res_opt = Some(recall::recall(
-                    vault, &mut con, &said, "", 5, 0, false, true,
+                recall_res_opt = Some(recall::recall_with_project(
+                    vault,
+                    &mut con,
+                    &said,
+                    "",
+                    5,
+                    0,
+                    false,
+                    true,
+                    project_ctx,
                 ));
             }
         }
@@ -1385,7 +1593,9 @@ pub fn recollect_hits_with_routes(
                         if let Some((cur_rel, older)) =
                             resolve_current_live_page(vault, &real_cand, &today)
                         {
-                            if !seen_pages.contains(&cur_rel) {
+                            if !seen_pages.contains(&cur_rel)
+                                && guardrail_allowed_for_ctx(vault, &cur_rel, project_ctx)
+                            {
                                 let raw_t = fs::read_to_string(vault.join(&cur_rel)).unwrap_or_default();
                                 let (fm, _) = split_frontmatter(&raw_t);
                                 let dtype = fm.get("type").map(|s| s.to_lowercase()).unwrap_or_default();
@@ -1433,6 +1643,74 @@ pub fn recollect_hits_with_routes(
                     }
                 }
             }
+        }
+    }
+
+    // Proactive guardrail matching for current project + global rules (highest anti-mistake priority)
+    let prompt_toks: HashSet<String> = crate::tokenize::tokens(&said)
+        .into_iter()
+        .filter(|t| !crate::tokenize::EN_STOP.contains(t.as_str()) && !crate::tokenize::ZH_QUERY_STOP.contains(t.as_str()))
+        .collect();
+    if !prompt_toks.is_empty() {
+        let mut g_cands: Vec<(usize, crate::ops::GuardrailRecord)> = Vec::new();
+        for g in crate::ops::list_guardrails(vault, "", "") {
+            if g.scope == "project" {
+                let explicitly_named = !g.project.is_empty()
+                    && said.to_lowercase().contains(&g.project.to_lowercase());
+                match project_ctx {
+                    Some(ctx) => {
+                        if !ctx.matches_doc(&g.project, &g.project_root) && !explicitly_named {
+                            continue;
+                        }
+                    }
+                    None => {
+                        if !explicitly_named {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if seen_pages.contains(&g.rel) {
+                continue;
+            }
+            let hay = format!("{} {} {}", g.when, g.wrong, g.rule);
+            let h_toks: HashSet<String> = crate::tokenize::tokens(&hay)
+                .into_iter()
+                .filter(|t| !crate::tokenize::EN_STOP.contains(t.as_str()) && !crate::tokenize::ZH_QUERY_STOP.contains(t.as_str()))
+                .collect();
+            let hits: Vec<&String> = prompt_toks.intersection(&h_toks).collect();
+            let strong = hits
+                .iter()
+                .filter(|t| {
+                    (!crate::tokenize::is_cjk_bigram(t) && t.len() >= 4)
+                        || !crate::tokenize::LEXICON_GENERIC_ZH.contains(t.as_str())
+                })
+                .count();
+            if hits.len() >= 2 && strong >= 1 {
+                g_cands.push((hits.len() * 10 + strong * 5 + g.occurrences, g));
+            }
+        }
+        g_cands.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, g) in g_cands.into_iter().take(2) {
+            if out.len() >= PER_PROMPT + 1 {
+                break;
+            }
+            let scope_tag = if g.scope == "global" { "[通用]" } else { "[项目]" };
+            let sent = sentence_at_byte(&said, 0);
+            let mut hit = describe_recollected_page(
+                vault,
+                &g.rel,
+                "",
+                "",
+                &today,
+                "guardrail",
+                &format!("防错规则{scope_tag}"),
+                &sent,
+                false,
+            );
+            hit.how = trunc_chars(&redact(&format!("{scope_tag} {}", g.rule)), HOW_MAX);
+            seen_pages.insert(g.rel.clone());
+            out.insert(0, hit);
         }
     }
 
@@ -1604,9 +1882,11 @@ pub fn render_recollected_hits(hits: &[RecollectHit]) -> String {
         let via = match (zh, h.route.as_str()) {
             (true, "alias") => "别名",
             (true, "trigger") => "触发词",
+            (true, "guardrail") => "⚠ 防错规则",
             (true, _) => "全文召回",
             (false, "alias") => "alias",
             (false, "trigger") => "trigger",
+            (false, "guardrail") => "⚠ guardrail",
             (false, _) => "full-text recall",
         };
         let page = if h.real.is_empty() { &h.rel } else { &h.real };
@@ -1665,11 +1945,23 @@ pub fn recollect_prompt(
     session_id: &str,
     quiet: bool,
 ) -> String {
+    recollect_prompt_for_cwd(vault, text, agent, session_id, "", quiet)
+}
+
+pub fn recollect_prompt_for_cwd(
+    vault: &Path,
+    text: &str,
+    agent: &str,
+    session_id: &str,
+    cwd: &str,
+    quiet: bool,
+) -> String {
     if !prompt_routes_enabled() || !vault.is_dir() {
         return String::new();
     }
     spawn_background_index_refresh(vault);
-    let raw_hits = recollect_hits_readonly(vault, text);
+    let proj_ctx = recall::RecallProjectCtx::from_arg(cwd);
+    let raw_hits = recollect_hits_with_project(vault, text, None, proj_ctx.as_ref());
     let new_hits = filter_and_record_session_hits(raw_hits, agent, session_id);
     if new_hits.is_empty() {
         return String::new();
@@ -2328,7 +2620,7 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                                 rehydrate = start_text(v, &cwd, &mode);
                                 mark_agent_rehydrated(&agent, &session_id, sc.compacts);
                             }
-                            let recalled = recollect_prompt(v, &text, &agent, &session_id, quiet);
+                            let recalled = recollect_prompt_for_cwd(v, &text, &agent, &session_id, &cwd, quiet);
                             let combined = match (!rehydrate.is_empty(), !recalled.is_empty()) {
                                 (true, true) => format!("{rehydrate}\n\n{recalled}"),
                                 (true, false) => rehydrate,
@@ -2836,7 +3128,7 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 append_correction_candidate(&v, "antigravity", conv_id, &cwd, &text, quiet);
             }
 
-            let injected = recollect_prompt(&v, &text, "antigravity", conv_id, quiet);
+            let injected = recollect_prompt_for_cwd(&v, &text, "antigravity", conv_id, &cwd, quiet);
             if !injected.is_empty() {
                 steps.push(json!({ "systemMessage": { "systemMessage": injected } }));
             }

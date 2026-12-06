@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
-pub const SCHEMA_VERSION: &str = "recall-rust-v3";
+pub const SCHEMA_VERSION: &str = "recall-rust-v4";
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct RefreshStats {
@@ -168,6 +168,7 @@ fn ensure_schema(con: &Connection) -> rusqlite::Result<()> {
                 tier TEXT NOT NULL,
                 status TEXT NOT NULL,
                 doc_type TEXT NOT NULL,
+                scope TEXT NOT NULL,
                 date TEXT NOT NULL,
                 project TEXT NOT NULL,
                 project_root TEXT NOT NULL,
@@ -232,9 +233,13 @@ fn ensure_schema(con: &Connection) -> rusqlite::Result<()> {
                 day TEXT NOT NULL,
                 hm TEXT NOT NULL,
                 rel TEXT NOT NULL,
-                line_no INTEGER NOT NULL
+                line_no INTEGER NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'project',
+                fact_kind TEXT NOT NULL DEFAULT 'fact',
+                occurrences INTEGER NOT NULL DEFAULT 1
              );
              CREATE INDEX IF NOT EXISTS idx_facts_proj ON memory_facts(project_root, status, day DESC);
+             CREATE INDEX IF NOT EXISTS idx_facts_guardrail ON memory_facts(fact_kind, scope, project_root, status);
              CREATE TABLE IF NOT EXISTS edges (
                 rel TEXT NOT NULL,
                 kind TEXT NOT NULL,
@@ -293,6 +298,7 @@ struct ParsedDoc {
     tier: String,
     status: String,
     doc_type: String,
+    scope: String,
     date: String,
     project: String,
     project_root: String,
@@ -498,6 +504,19 @@ fn parse_one_file(
     let date = meta.get("date").cloned().unwrap_or_default();
     let project = meta.get("project").cloned().unwrap_or_default();
     let project_root = meta.get("project_root").cloned().unwrap_or_default();
+    let scope = meta
+        .get("scope")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if canon_rel.starts_with("02 经验与方法/防错规则/通用/") {
+                "global".to_string()
+            } else if canon_rel.starts_with("02 经验与方法/防错规则/项目/") || !project_root.is_empty() {
+                "project".to_string()
+            } else {
+                String::new()
+            }
+        });
     let session_id = meta.get("session").cloned().unwrap_or_default();
 
     let stem = Path::new(&sf.rel)
@@ -635,7 +654,7 @@ fn parse_one_file(
     let facts = if secret || !kb_kind.is_empty() {
         Vec::new()
     } else {
-        extract_facts_from_page(&sf.rel, &meta, &raw_text, &tier, &status)
+        extract_facts_from_page(&sf.rel, &canon_rel, &meta, &raw_text, &tier, &status)
     };
     let folder = sf
         .rel
@@ -651,6 +670,7 @@ fn parse_one_file(
         tier,
         status,
         doc_type,
+        scope,
         date,
         project,
         project_root,
@@ -740,11 +760,11 @@ fn recompute_causal_fact_supersedes(con: &Connection) -> rusqlite::Result<()> {
     // Reset active status then apply causal arrow & newer-timestamp superseding within the same project_root
     con.execute("UPDATE memory_facts SET status = 'active', supersedes_id = 0", [])?;
     let mut stmt = con.prepare(
-        "SELECT fact_id, project_root, slot, value, old_value, day, hm, rel, line_no
+        "SELECT fact_id, project_root, entity, slot, value, old_value, day, hm, rel, line_no, scope, fact_kind
          FROM memory_facts
          ORDER BY day ASC, hm ASC, line_no ASC, fact_id ASC",
     )?;
-    let rows: Vec<(i64, String, String, String, String, String, String, String, i64)> = stmt
+    let rows: Vec<(i64, String, String, String, String, String, String, String, String, i64, String, String)> = stmt
         .query_map([], |r| {
             Ok((
                 r.get(0)?,
@@ -756,6 +776,9 @@ fn recompute_causal_fact_supersedes(con: &Connection) -> rusqlite::Result<()> {
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
             ))
         })?
         .filter_map(Result::ok)
@@ -764,15 +787,24 @@ fn recompute_causal_fact_supersedes(con: &Connection) -> rusqlite::Result<()> {
 
     let mut superseded: Vec<(i64, i64)> = Vec::new(); // (old_fact_id, new_fact_id)
     for i in 0..rows.len() {
-        let (fid_new, ref proj_new, ref slot_new, ref val_new, ref old_val_new, ref day_new, ref hm_new, _, _) =
+        let (fid_new, ref proj_new, ref ent_new, ref slot_new, ref val_new, ref old_val_new, ref day_new, ref hm_new, _, _, ref scope_new, ref kind_new) =
             rows[i];
         let old_norm = compact_norm(old_val_new);
         let new_norm = compact_norm(val_new);
         for j in 0..i {
-            let (fid_old, ref proj_old, ref slot_old, ref val_old, _, ref day_old, ref hm_old, _, _) =
+            let (fid_old, ref proj_old, ref ent_old, ref slot_old, ref val_old, _, ref day_old, ref hm_old, _, _, ref scope_old, ref kind_old) =
                 rows[j];
-            if proj_old != proj_new {
+            if kind_old != kind_new || scope_old != scope_new {
                 continue;
+            }
+            if scope_new != "global" {
+                if !proj_old.is_empty() && !proj_new.is_empty() {
+                    if !proj_old.eq_ignore_ascii_case(proj_new) {
+                        continue;
+                    }
+                } else if proj_old != proj_new || !ent_old.eq_ignore_ascii_case(ent_new) {
+                    continue;
+                }
             }
             let prev_val_norm = compact_norm(val_old);
             let same_slot = !slot_new.is_empty() && slot_new == slot_old;
@@ -889,8 +921,8 @@ pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusql
                 params![pd.rel, pd.mtime_ns, pd.size, rid],
             )?;
             tx.execute(
-                "INSERT INTO docs_meta(rid, rel, canon_rel, tier, status, doc_type, date, project, project_root, session_id, title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undistilled)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                "INSERT INTO docs_meta(rid, rel, canon_rel, tier, status, doc_type, scope, date, project, project_root, session_id, title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undistilled)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     rid,
                     pd.rel,
@@ -898,6 +930,7 @@ pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusql
                     pd.tier,
                     pd.status,
                     pd.doc_type,
+                    pd.scope,
                     pd.date,
                     pd.project,
                     pd.project_root,
@@ -978,8 +1011,8 @@ pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusql
             }
             {
                 let mut f_stmt = tx.prepare_cached(
-                    "INSERT INTO memory_facts(project_root, entity, slot, value, old_value, status, confidence, day, hm, rel, line_no)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    "INSERT INTO memory_facts(project_root, entity, slot, value, old_value, status, confidence, day, hm, rel, line_no, scope, fact_kind, occurrences)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 )?;
                 for f in &pd.facts {
                     f_stmt.execute(params![
@@ -993,7 +1026,10 @@ pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusql
                         f.day,
                         f.hm,
                         f.rel,
-                        f.line_no as i64
+                        f.line_no as i64,
+                        f.scope,
+                        f.fact_kind,
+                        f.occurrences as i64
                     ])?;
                 }
             }

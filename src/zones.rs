@@ -136,6 +136,46 @@ pub fn experience_rel(vault: &Path) -> String {
     real(vault, "02 经验与方法/经验卡")
 }
 
+pub fn guardrails_rel(vault: &Path) -> String {
+    let z = ZoneTable::load(vault);
+    let r = z.real("02 经验与方法/防错规则");
+    if z.lang == "en" && r.ends_with("/防错规则") {
+        format!("{}/Guardrails", &r[..r.len() - "/防错规则".len()])
+    } else {
+        r
+    }
+}
+
+pub fn guardrails_global_rel(vault: &Path) -> String {
+    let z = ZoneTable::load(vault);
+    let r = z.real("02 经验与方法/防错规则/通用");
+    if z.lang == "en" && r.ends_with("/防错规则/通用") {
+        format!("{}/Guardrails/Global", &r[..r.len() - "/防错规则/通用".len()])
+    } else if z.lang == "en" && r.ends_with("/通用") {
+        format!("{}/Global", &r[..r.len() - "/通用".len()])
+    } else {
+        r
+    }
+}
+
+pub fn guardrails_project_rel(vault: &Path, project_slug: &str) -> String {
+    let z = ZoneTable::load(vault);
+    let base = z.real("02 经验与方法/防错规则/项目");
+    let dir = if z.lang == "en" && base.ends_with("/防错规则/项目") {
+        format!("{}/Guardrails/Projects", &base[..base.len() - "/防错规则/项目".len()])
+    } else if z.lang == "en" && base.ends_with("/项目") {
+        format!("{}/Projects", &base[..base.len() - "/项目".len()])
+    } else {
+        base
+    };
+    let slug = project_slug.trim().trim_matches('/');
+    if slug.is_empty() {
+        dir
+    } else {
+        format!("{dir}/{slug}")
+    }
+}
+
 pub fn normalize_inside_vault(vault: &Path, rel: &str) -> Result<PathBuf, String> {
     let clean = rel.replace('\\', "/");
     let rel_path = Path::new(clean.trim_start_matches('/'));

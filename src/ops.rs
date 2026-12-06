@@ -2,14 +2,17 @@ use crate::associate::{self, supersede_sides};
 use crate::canonical;
 use crate::config::{
     acquire_vault_lock, atomic_write, env_flag_on, expand_tilde, home_dir, keys_file,
-    load_keys_env, sha256_hex, state_dir, vault_path, vault_settings,
+    load_keys_env, project_root, sha256_hex, state_dir, vault_path, vault_settings,
 };
 use crate::index;
-use crate::markdown::{extract_wikilinks, in_force, split_frontmatter, tier_of, DEAD_STATUSES};
+use crate::markdown::{
+    extract_wikilinks, in_force, parse_page_turns, split_frontmatter, tier_of, DEAD_STATUSES,
+};
 use crate::recall;
 use crate::redact::{is_secret_page, redact};
 use crate::tokenize::{
-    is_cjk, is_cjk_bigram, tokens, EN_STOP, LEXICON_CONTENT_ZH, LEXICON_GENERIC_ZH, ZH_QUERY_STOP,
+    compact_norm, is_cjk, is_cjk_bigram, tokens, EN_STOP, LEXICON_CONTENT_ZH, LEXICON_GENERIC_ZH,
+    ZH_QUERY_STOP,
 };
 use crate::zones::{self, experience_rel, normalize_inside_vault, skills_rel};
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, Utc};
@@ -70,11 +73,11 @@ static DISTINCT_TERM_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[A-Za-z0-9][A-Za-z0-9.+_-]*").unwrap());
 static CJK_RUN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\u4e00-\u9fff]+").unwrap());
 static PENDING_CAND_ZH_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^- （(\d{2}:\d{2})）(.*) — 项目 (.*?)，会话 `(?:claude|codex|cursor):([0-9A-Za-z?-]+)`，命中「(.*?)」，(.+)$")
+    Regex::new(r"^- （(\d{2}:\d{2})）(.*) — 项目 (.*?)，会话 `(?:claude|codex|cursor|antigravity|pi):([0-9A-Za-z?-]+)`，命中「(.*?)」，(.+)$")
         .unwrap()
 });
 static PENDING_CAND_EN_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"^- \((\d{2}:\d{2})\) (.*) — project (.*?), session `(?:claude|codex|cursor):([0-9A-Za-z?-]+)`, cue "(.*?)", (.+)$"#)
+    Regex::new(r#"^- \((\d{2}:\d{2})\) (.*) — project (.*?), session `(?:claude|codex|cursor|antigravity|pi):([0-9A-Za-z?-]+)`, cue "(.*?)", (.+)$"#)
         .unwrap()
 });
 static EXP_FIELD_RE: Lazy<Regex> = Lazy::new(|| {
@@ -100,6 +103,52 @@ static SHA256_DIGEST_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^sha256:[0-9a-f]{64}$").unwrap());
 static UNSAFE_SLUG_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"[\\/:*?"<>|#^\[\]\r\n]"#).unwrap());
+static GUARDRAIL_PROJECT_SIGNAL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:本项目|这个项目|该仓库|当前项目|当前仓库|this project|this repo|in this repo|[a-z0-9_.-]+/[a-z0-9_.-]+|\.(?:rs|py|ts|tsx|js|jsx|go|java|sql|toml|yaml|yml|json|md)\b|localhost:\d{2,5}|:\d{4,5}\b|`[^`]+/[^`]+`)",
+    )
+    .unwrap()
+});
+static GUARDRAIL_GLOBAL_SIGNAL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:通用|全局|所有项目|跨项目|任何项目|跑测试|执行测试|运行测试|定向测试|没跑测试|没有执行测试|忘了测试|先验证|先核实|不要猜|不要假设|不要编造|最小改动|不要跳过测试|run tests?|run the tests|forgot to test|didn'?t run test|verify before|never guess|all projects|globally)",
+    )
+    .unwrap()
+});
+static AI_WRONG_EDIT_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:改错了?|写错了?|改坏了?|删错了?|漏改了?|不是改这里|代码错了|动错了|wrong edit|broke the code|edited the wrong)",
+    )
+    .unwrap()
+});
+static AI_BAD_ADVICE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:建议不对|说的不对|理解错了?|判断错了?|方案不对|说错了?|搞错了?|弄错了?|你错了|bad advice|wrong suggestion|misunderstood|that'?s wrong|you got it wrong)",
+    )
+    .unwrap()
+});
+static AI_MISSING_TEST_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:没跑测试|没有跑测试|没执行测试|没有执行测试|忘了测试|漏跑测试|没做测试|没有测试|没验证|没有验证|didn'?t run test|forgot to test|no tests? run|skip(?:ped)? test|without testing)",
+    )
+    .unwrap()
+});
+static AI_PROCESS_RULE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:以后都|以后一律|下次不要|下次一定|不要再|别再|必须先|记住|一律|锁死|不对[，,。！!]|这个就不对|这不对|改的还是不对|from now on|don'?t ever|never again|stop doing|always use)",
+    )
+    .unwrap()
+});
+static GUARDRAIL_RHETORICAL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:不是吗|对不对|是不是|难道不是|对吧|好不好|行不行|可不可以|能不能|isn'?t it|right\?)\s*[？?！!。]*\s*$",
+    )
+    .unwrap()
+});
+static SELF_CORR_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"我(?:说错了?|搞错了?|弄错了?|写错了?|理解错了?)").unwrap());
+static MID_INTERROGATIVE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?:对不对|是不是|好不好|行不行|可不可以|能不能|有没有)").unwrap());
 
 // ============================================================================
 // 1. Ledger & Git Audit Trail (`capture_ledger.py`)
@@ -792,26 +841,349 @@ fn settle_today_candidates(vault: &Path, day: &str, new_stmt: &str, link_new: &s
     (settled_count, touched_pages)
 }
 
-pub fn apply_correction(
-    vault: &Path,
-    new_text: &str,
-    old_text: Option<&str>,
-    page_opt: Option<&str>,
-    who: Option<&str>,
-    commit_git: bool,
-) -> Result<CorrectResult, String> {
+#[derive(Debug, Clone, Default)]
+pub struct GuardrailInput<'a> {
+    pub new_text: &'a str,
+    pub old_text: Option<&'a str>,
+    pub when: Option<&'a str>,
+    pub scope: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub project_root: Option<&'a str>,
+    pub category: Option<&'a str>,
+    pub page: Option<&'a str>,
+    pub who: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub source_ref: Option<&'a str>,
+    pub commit_git: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuardrailRecord {
+    pub rel: String,
+    pub canon_rel: String,
+    pub title: String,
+    pub scope: String,
+    pub scope_confidence: String,
+    pub category: String,
+    pub project: String,
+    pub project_root: String,
+    pub when: String,
+    pub wrong: String,
+    pub rule: String,
+    pub occurrences: usize,
+    pub date: String,
+    pub status: String,
+}
+
+fn corr_jaccard(a: &str, b: &str) -> f64 {
+    let (ta, ga) = corr_words(a);
+    let (tb, gb) = corr_words(b);
+    let na = ta.len() + ga.len();
+    let nb = tb.len() + gb.len();
+    if na == 0 || nb == 0 {
+        return 0.0;
+    }
+    let inter = (ta.intersection(&tb).count() + ga.intersection(&gb).count()) as f64;
+    let union = (na + nb) as f64 - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+fn sanitize_project_slug(raw: &str, en: bool) -> String {
+    let cleaned: String = UNSAFE_SLUG_RE.replace_all(raw.trim(), "").trim().to_string();
+    if cleaned.is_empty()
+        || cleaned.chars().all(|c| c == '.')
+        || matches!(cleaned.as_str(), "未知" | "unknown" | "general")
+    {
+        if en {
+            "unscoped".to_string()
+        } else {
+            "未归类".to_string()
+        }
+    } else {
+        cleaned.chars().take(48).collect()
+    }
+}
+
+fn is_generic_when_phrase(w: &str) -> bool {
+    let t = w.trim();
+    t.is_empty()
+        || matches!(
+            t,
+            "执行同类任务时"
+                | "修改项目代码时"
+                | "给出技术建议或诊断方案时"
+                | "修复 Bug 或改动代码准备交付时"
+        )
+}
+
+fn resolve_proj_pair(project_opt: Option<&str>, project_root_opt: Option<&str>) -> (String, String) {
+    let mut pr = project_root_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(project_root)
+        .unwrap_or_default();
+    let raw_p = project_opt.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    let mut pname = String::new();
+    if !raw_p.is_empty() {
+        if raw_p.contains('/') || raw_p.contains('\\') || raw_p.starts_with('~') {
+            let derived_root = project_root(raw_p);
+            if pr.is_empty() {
+                pr = derived_root;
+            }
+            pname = Path::new(&pr)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+        } else {
+            pname = raw_p.to_string();
+        }
+    }
+    if pname.is_empty() && !pr.is_empty() {
+        pname = Path::new(&pr)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+    }
+    (pname, pr)
+}
+
+pub fn classify_guardrail_category(text: &str, explicit: Option<&str>) -> String {
+    if let Some(cat) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return cat.to_lowercase();
+    }
+    if AI_MISSING_TEST_RE.is_match(text) {
+        "missing_test".to_string()
+    } else if AI_WRONG_EDIT_RE.is_match(text) {
+        "wrong_edit".to_string()
+    } else if AI_BAD_ADVICE_RE.is_match(text) {
+        "bad_advice".to_string()
+    } else if AI_PROCESS_RULE_RE.is_match(text) {
+        "process_rule".to_string()
+    } else {
+        "correction".to_string()
+    }
+}
+
+/// Conservatively resolve scope (`global` vs `project`), confidence (`explicit` | `inferred` | `uncertain`),
+/// `project_name`, and `project_root`. When ambiguous, conservatively defaults to `project` (`uncertain`).
+pub fn resolve_guardrail_scope(
+    explicit_scope: Option<&str>,
+    rule: &str,
+    wrong: &str,
+    when: &str,
+    project_opt: Option<&str>,
+    project_root_opt: Option<&str>,
+    en: bool,
+) -> (String, String, String, String) {
+    let (mut pname, pr) = resolve_proj_pair(project_opt, project_root_opt);
+    let norm_scope = explicit_scope
+        .map(str::trim)
+        .unwrap_or("")
+        .to_lowercase();
+    if matches!(norm_scope.as_str(), "global" | "general" | "通用") {
+        return (
+            "global".to_string(),
+            "explicit".to_string(),
+            String::new(),
+            String::new(),
+        );
+    }
+    if matches!(norm_scope.as_str(), "project" | "proj" | "项目") {
+        pname = sanitize_project_slug(&pname, en);
+        return ("project".to_string(), "explicit".to_string(), pname, pr);
+    }
+
+    let combined = format!("{when} {wrong} {rule}");
+    let mentions_proj_name = pname.chars().count() >= 2
+        && combined.to_lowercase().contains(&pname.to_lowercase());
+    let has_proj_signal = mentions_proj_name || GUARDRAIL_PROJECT_SIGNAL_RE.is_match(&combined);
+    let has_global_signal = GUARDRAIL_GLOBAL_SIGNAL_RE.is_match(rule);
+
+    if has_global_signal && !has_proj_signal {
+        return (
+            "global".to_string(),
+            "inferred".to_string(),
+            String::new(),
+            String::new(),
+        );
+    }
+
+    let has_proj_ctx = !pname.is_empty() || !pr.is_empty();
+    let conf = if has_proj_signal || has_proj_ctx {
+        if has_proj_signal {
+            "inferred"
+        } else {
+            "uncertain"
+        }
+    } else {
+        "uncertain"
+    };
+    pname = sanitize_project_slug(&pname, en);
+    ("project".to_string(), conf.to_string(), pname, pr)
+}
+
+fn extract_guardrail_fields_from_page(raw: &str) -> (String, String, String, usize) {
+    let (meta, body) = split_frontmatter(raw);
+    let mut when = meta.get("when").cloned().unwrap_or_default();
+    let mut wrong = String::new();
+    let mut rule = String::new();
+    for ln in body.lines() {
+        let s = ln.trim();
+        if let Some(rest) = s
+            .strip_prefix("- 触发场景：")
+            .or_else(|| s.strip_prefix("- Trigger:"))
+        {
+            if when.is_empty() {
+                when = rest.trim().to_string();
+            }
+        } else if let Some(rest) = s
+            .strip_prefix("- 曾犯错误：")
+            .or_else(|| s.strip_prefix("- 原来："))
+            .or_else(|| s.strip_prefix("- Mistake:"))
+            .or_else(|| s.strip_prefix("- Was:"))
+        {
+            if wrong.is_empty() {
+                wrong = rest.trim().to_string();
+            }
+        } else if let Some(rest) = s
+            .strip_prefix("- 正确规则：")
+            .or_else(|| s.strip_prefix("- 现在："))
+            .or_else(|| s.strip_prefix("- Rule:"))
+            .or_else(|| s.strip_prefix("- Now:"))
+        {
+            if rule.is_empty() {
+                rule = rest.trim().to_string();
+            }
+        }
+    }
+    if rule.is_empty() {
+        rule = meta
+            .get("how")
+            .cloned()
+            .unwrap_or_default()
+            .trim_start_matches("现在：")
+            .trim_start_matches("Rule:")
+            .trim_start_matches("Now:")
+            .trim()
+            .to_string();
+    }
+    let occ = meta
+        .get("occurrences")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    (when, wrong, rule, occ)
+}
+
+fn upsert_body_line(body: &str, prefixes: &[&str], new_line: &str, after_prefixes: &[&str]) -> String {
+    let mut lines: Vec<String> = body.lines().map(String::from).collect();
+    if let Some(existing) = lines
+        .iter_mut()
+        .find(|ln| prefixes.iter().any(|p| ln.trim_start().starts_with(p)))
+    {
+        *existing = new_line.to_string();
+        return format!("{}\n", lines.join("\n").trim_end());
+    }
+    let insert_at = lines
+        .iter()
+        .position(|ln| after_prefixes.iter().any(|p| ln.trim_start().starts_with(p)))
+        .map(|i| i + 1)
+        .unwrap_or_else(|| lines.len());
+    lines.insert(insert_at, new_line.to_string());
+    format!("{}\n", lines.join("\n").trim_end())
+}
+
+fn same_scope_guardrail_files(vault: &Path, scope: &str, proj_slug: &str) -> Vec<PathBuf> {
+    let rel_dir = if scope == "global" {
+        zones::guardrails_global_rel(vault)
+    } else {
+        zones::guardrails_project_rel(vault, proj_slug)
+    };
+    let dir = vault.join(rel_dir);
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    for entry in WalkDir::new(dir).max_depth(2).into_iter().flatten() {
+        if entry.file_type().is_file()
+            && entry.path().extension().and_then(|s| s.to_str()) == Some("md")
+        {
+            files.push(entry.path().to_path_buf());
+        }
+    }
+    files.sort();
+    files
+}
+
+fn ai_correction_cue(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("[$")
+        || trimmed.starts_with("# Files mentioned")
+        || trimmed.contains("你是主 agent")
+        || trimmed.contains("PASSWORD=")
+        || trimmed.contains("SECRET_KEY=")
+        || trimmed.contains("API_KEY=")
+        || secret_like_text(trimmed)
+    {
+        return None;
+    }
+    for raw_sent in text.split_inclusive(&['。', '！', '!', '？', '?', '\n'][..]) {
+        let s = raw_sent.trim();
+        if s.is_empty() || SELF_CORR_RE.is_match(s) || MID_INTERROGATIVE_RE.is_match(s) {
+            continue;
+        }
+        let trimmed_punct = s.trim_end_matches(&['。', '！', '!', ' '][..]);
+        if GUARDRAIL_RHETORICAL_RE.is_match(s)
+            || trimmed_punct.ends_with(&['吗', '呢', '么', '？', '?'][..])
+        {
+            continue;
+        }
+        if let Some(m) = AI_MISSING_TEST_RE.find(s) {
+            return Some(("missing_test".to_string(), m.as_str().to_string()));
+        }
+        if let Some(m) = AI_WRONG_EDIT_RE.find(s) {
+            return Some(("wrong_edit".to_string(), m.as_str().to_string()));
+        }
+        if let Some(m) = AI_BAD_ADVICE_RE.find(s) {
+            return Some(("bad_advice".to_string(), m.as_str().to_string()));
+        }
+        for m in AI_PROCESS_RULE_RE.find_iter(s) {
+            if m.as_str() == "不要再" {
+                let prev = s[..m.start()].chars().next_back();
+                if prev == Some('要') {
+                    continue;
+                }
+            }
+            return Some(("process_rule".to_string(), m.as_str().to_string()));
+        }
+    }
+    None
+}
+
+pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<CorrectResult, String> {
     let _lock = acquire_vault_lock(vault).ok();
-    let new_clean = redact(new_text)
+    let new_clean = redact(input.new_text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let old_clean = redact(old_text.unwrap_or(""))
+    let old_clean = redact(input.old_text.unwrap_or(""))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let when_clean = redact(input.when.unwrap_or(""))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
 
     if new_clean.is_empty() {
-        return Err("new is required: the decision as it stands now, in the user's words".to_string());
+        return Err("new is required: the decision or rule as it stands now, in the user's words".to_string());
     }
     if new_clean.chars().count() > TEXT_MAX_CHARS || old_clean.chars().count() > TEXT_MAX_CHARS {
         return Err(format!(
@@ -822,11 +1194,23 @@ pub fn apply_correction(
     let now = Local::now();
     let day = now.format("%Y-%m-%d").to_string();
     let hm = now.format("%H:%M").to_string();
-    let zh = new_clean.chars().any(is_cjk) || old_clean.chars().any(is_cjk);
-    let author_str = who
+    let written_at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+    let en_vault = zones::lang(vault) == "en";
+    let zh = !en_vault
+        || new_clean.chars().any(is_cjk)
+        || old_clean.chars().any(is_cjk)
+        || when_clean.chars().any(is_cjk);
+    let author_str = input
+        .who
         .map(str::trim)
         .filter(|w| !w.is_empty() && !matches!(*w, "local" | "cli"))
         .unwrap_or("");
+    let src_tag = input
+        .source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lmemory-correct");
+    let src_ref = input.source_ref.map(str::trim).unwrap_or("");
 
     let mut target_path: Option<PathBuf> = None;
     let mut target_canon_rel = String::new();
@@ -834,13 +1218,15 @@ pub fn apply_correction(
     let mut target_meta: BTreeMap<String, String> = BTreeMap::new();
     let mut grounded_line = 0usize;
 
-    if let Some(raw_p) = page_opt.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_p) = input.page.map(str::trim).filter(|s| !s.is_empty()) {
         let with_md = format!("{}.md", raw_p.trim_start_matches('/').trim_end_matches(".md"));
         let canon_guess = zones::canon(vault, &with_md);
         let mapped_rel = zones::real(vault, &canon_guess);
         let cand_path = normalize_inside_vault(vault, &mapped_rel)
             .or_else(|_| normalize_inside_vault(vault, &with_md))
-            .map_err(|_| format!("page {raw_p:?} is not a note in this vault that a correction can supersede"))?;
+            .map_err(|_| {
+                format!("page {raw_p:?} is not a note in this vault that a correction can supersede")
+            })?;
         if !cand_path.is_file() {
             return Err(format!(
                 "page {raw_p:?} is not a note in this vault that a correction can supersede"
@@ -884,19 +1270,190 @@ pub fn apply_correction(
         target_path = Some(actual_path);
     }
 
+    let eff_proj = input
+        .project
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| target_meta.get("project").map(String::as_str));
+    let eff_proj_root = input
+        .project_root
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| target_meta.get("project_root").map(String::as_str));
+    let (scope, scope_conf, proj_name, proj_root) = resolve_guardrail_scope(
+        input.scope,
+        &new_clean,
+        &old_clean,
+        &when_clean,
+        eff_proj,
+        eff_proj_root,
+        !zh,
+    );
+    let category = classify_guardrail_category(
+        &format!("{when_clean} {old_clean} {new_clean}"),
+        input.category,
+    );
+
+    // Check same-scope active guardrails for exact/near-duplicate merge OR replacement supersede
+    let existing_same_scope = same_scope_guardrail_files(vault, &scope, &proj_name);
+    let mut dup_target: Option<(PathBuf, String)> = None;
+    let mut same_scope_supersede: Vec<(PathBuf, String)> = Vec::new();
+    let new_norm = compact_norm(&new_clean);
+    for cand_p in &existing_same_scope {
+        if target_path.as_ref() == Some(cand_p) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(cand_p) else {
+            continue;
+        };
+        let (meta, _) = split_frontmatter(&raw);
+        let st = meta.get("status").map(|s| s.to_lowercase()).unwrap_or_default();
+        if meta.get("type").map(String::as_str) != Some("guardrail") || st != "active" {
+            continue;
+        }
+        let (ex_when, ex_wrong, ex_rule, _) = extract_guardrail_fields_from_page(&raw);
+        if ex_rule.is_empty() {
+            continue;
+        }
+        let rule_sim = corr_jaccard(&new_clean, &ex_rule);
+        if (!new_norm.is_empty() && new_norm == compact_norm(&ex_rule)) || rule_sim >= 0.72 {
+            dup_target = Some((cand_p.clone(), raw));
+            break;
+        }
+        let when_match = !is_generic_when_phrase(&when_clean)
+            && !is_generic_when_phrase(&ex_when)
+            && corr_jaccard(&when_clean, &ex_when) >= 0.55;
+        let wrong_match = !old_clean.is_empty()
+            && ((!ex_wrong.is_empty() && corr_jaccard(&old_clean, &ex_wrong) >= 0.55)
+                || corr_jaccard(&old_clean, &ex_rule) >= 0.50);
+        if when_match || wrong_match {
+            same_scope_supersede.push((
+                cand_p.clone(),
+                "same scope & scenario/mistake: replaced by newer guardrail".to_string(),
+            ));
+        }
+    }
+
+    // If duplicate found and no explicit old page supersede was requested, merge in place
+    if let (Some((dup_path, dup_raw)), None) = (dup_target.as_ref(), target_path.as_ref()) {
+        let (dup_meta, dup_body) = split_frontmatter(dup_raw);
+        let (ex_when, ex_wrong, _, occ) = extract_guardrail_fields_from_page(dup_raw);
+        let same_source_rescan = !src_ref.is_empty() && dup_body.contains(src_ref);
+        let next_occ = if same_source_rescan { occ } else { occ + 1 };
+        let real_dup = rel_from_vault(vault, dup_path);
+        if same_source_rescan && (ex_when.is_empty() == when_clean.is_empty()) && (ex_wrong.is_empty() == old_clean.is_empty()) {
+            return Ok(CorrectResult {
+                written: real_dup,
+                superseded: Vec::new(),
+                mode: "merged".to_string(),
+                conflicts: Vec::new(),
+                run: unique_run_id(vault, None),
+                undo: "idempotent same-source rescan".to_string(),
+            });
+        }
+        let mut fields = vec![
+            ("occurrences", next_occ.to_string()),
+            ("updated_at", written_at.clone()),
+            ("date", day.clone()),
+        ];
+        if ex_when.is_empty() && !when_clean.is_empty() {
+            fields.push(("when", format!("\"{}\"", when_clean.replace('"', "'"))));
+        }
+        if dup_meta.get("scope_confidence").map(String::as_str) == Some("uncertain")
+            && scope_conf != "uncertain"
+        {
+            fields.push(("scope_confidence", scope_conf.clone()));
+        }
+        let mut updated_body = dup_body.to_string();
+        if ex_when.is_empty() && !when_clean.is_empty() {
+            let line = if zh {
+                format!("- 触发场景：{when_clean}")
+            } else {
+                format!("- Trigger: {when_clean}")
+            };
+            updated_body = upsert_body_line(
+                &updated_body,
+                &["- 触发场景：", "- Trigger:"],
+                &line,
+                &["- 分类：", "- Category:", "- 适用范围：", "- Scope:"],
+            );
+        }
+        if ex_wrong.is_empty() && !old_clean.is_empty() {
+            let line = if zh {
+                format!("- 曾犯错误：{old_clean}")
+            } else {
+                format!("- Mistake: {old_clean}")
+            };
+            updated_body = upsert_body_line(
+                &updated_body,
+                &["- 曾犯错误：", "- Mistake:"],
+                &line,
+                &["- 触发场景：", "- Trigger:"],
+            );
+        }
+        if !src_ref.is_empty() && !updated_body.contains(src_ref) {
+            let note = if zh {
+                format!("- 复现来源（{day}）：{src_ref}\n")
+            } else {
+                format!("- Seen again ({day}): {src_ref}\n")
+            };
+            if !updated_body.ends_with('\n') {
+                updated_body.push('\n');
+            }
+            updated_body.push_str(&note);
+        }
+        // Reconstruct cleanly using set_frontmatter_fields on original then swap body
+        let fm_updated = set_frontmatter_fields(dup_raw, &fields);
+        let fm_head = if let Some(pos) = fm_updated[4..].find("\n---") {
+            &fm_updated[..4 + pos + 4]
+        } else {
+            ""
+        };
+        let final_txt = format!("{fm_head}\n\n{}", updated_body.trim_start_matches('\n'));
+        atomic_write(dup_path, final_txt.as_bytes()).map_err(|e| e.to_string())?;
+        let link_dup = format!("[[{}]]", real_dup.strip_suffix(".md").unwrap_or(&real_dup));
+        let (settled_n, mut touched_pages) = settle_today_candidates(vault, &day, &new_clean, &link_dup);
+        touched_pages.insert(0, dup_path.clone());
+        let touched_rels: Vec<String> = touched_pages.iter().map(|p| rel_from_vault(vault, p)).collect();
+        let (rid, undo_hint) = if input.commit_git {
+            let mut lline = format!(
+                "- 合并防错规则（第 {next_occ} 次）：[[{}]]",
+                real_dup.strip_suffix(".md").unwrap_or(&real_dup)
+            );
+            if settled_n > 0 {
+                lline.push_str(&format!("；判定当天的纠正候选 {settled_n} 条"));
+            }
+            record_ledger_and_commit(vault, "合并防错规则 1 条", &[lline], &touched_rels, input.who, None)
+        } else {
+            (unique_run_id(vault, None), "git commit skipped".to_string())
+        };
+        return Ok(CorrectResult {
+            written: real_dup,
+            superseded: Vec::new(),
+            mode: "merged".to_string(),
+            conflicts: Vec::new(),
+            run: rid,
+            undo: undo_hint,
+        });
+    }
+
+    let target_dir_rel = if scope == "global" {
+        zones::guardrails_global_rel(vault)
+    } else {
+        zones::guardrails_project_rel(vault, &proj_name)
+    };
     let raw_slug: String = UNSAFE_SLUG_RE
         .replace_all(&new_clean, "")
         .chars()
-        .take(24)
+        .take(28)
         .collect();
     let slug = if raw_slug.trim().is_empty() {
-        "纠正"
+        if zh { "防错规则" } else { "guardrail" }
     } else {
         raw_slug.trim()
     };
-    let label_word = if zh { "纠正" } else { "correction" };
-    let mut rel_new = format!("{NOTES_DIR_REL}/{day}｜{label_word}｜{slug}.md");
-    let mut new_path = zones::path(vault, &rel_new);
+    let mut new_path = vault.join(&target_dir_rel).join(format!("{day}｜{slug}.md"));
+    if let Some(par) = new_path.parent() {
+        fs::create_dir_all(par).map_err(|e| e.to_string())?;
+    }
     if new_path.exists() {
         let base_stem = format!(
             "{}-{}",
@@ -912,10 +1469,9 @@ pub fn apply_correction(
             n += 1;
             new_path = new_path.with_file_name(format!("{base_stem}-{n}.md"));
         }
-        rel_new = zones::canon(vault, &rel_from_vault(vault, &new_path));
     }
 
-    let real_new = zones::real(vault, &rel_new);
+    let real_new = rel_from_vault(vault, &new_path);
     let real_old = if target_canon_rel.is_empty() {
         String::new()
     } else {
@@ -928,8 +1484,8 @@ pub fn apply_correction(
         format!("[[{}]]", real_old.strip_suffix(".md").unwrap_or(&real_old))
     };
 
-    // Inspect target's supersede chain & inline change notes
-    let mut prior: Vec<(PathBuf, String)> = Vec::new();
+    // Inspect target's supersede chain & inline change notes + same-scope superseded guardrails
+    let mut prior: Vec<(PathBuf, String)> = same_scope_supersede;
     let mut already_superseded = false;
     let mut conflict_msgs: Vec<String> = Vec::new();
     let mut memo: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
@@ -944,7 +1500,9 @@ pub fn apply_correction(
             already_superseded = true;
             match follow_supersede_head(vault, tpath.clone(), &mut memo) {
                 Some(head) if &head != tpath => {
-                    prior.push((head, "stale: the page named was already superseded".to_string()));
+                    if !prior.iter().any(|(p, _)| p == &head) {
+                        prior.push((head, "stale: the page named was already superseded".to_string()));
+                    }
                 }
                 None => {
                     let trel = rel_from_vault(vault, tpath);
@@ -963,7 +1521,10 @@ pub fn apply_correction(
                 _ => {}
             }
         } else {
-            if target_meta.get("type").map(String::as_str) == Some("correction") {
+            if matches!(
+                target_meta.get("type").map(String::as_str),
+                Some("correction" | "guardrail")
+            ) {
                 if let Some(prev_auth) = target_meta.get("author").filter(|a| !a.is_empty()) {
                     if !author_str.is_empty() && prev_auth != author_str {
                         let trel = rel_from_vault(vault, tpath);
@@ -1007,7 +1568,7 @@ pub fn apply_correction(
     let links_prior: Vec<String> = prior
         .iter()
         .map(|(p, _)| {
-            let r = zones::real(vault, &zones::canon(vault, &rel_from_vault(vault, p)));
+            let r = rel_from_vault(vault, p);
             format!("[[{}]]", r.strip_suffix(".md").unwrap_or(&r))
         })
         .collect();
@@ -1024,28 +1585,45 @@ pub fn apply_correction(
     let title_short: String = new_clean.chars().take(40).collect();
     let title_val = format!(
         "\"{}{}\"",
-        if zh { "纠正：" } else { "Correction: " },
+        if zh { "防错规则：" } else { "Guardrail: " },
         title_short.replace('"', "'")
     );
+    let how_prefix = if zh {
+        if scope == "global" { "[通用] " } else { "[项目] " }
+    } else if scope == "global" {
+        "[global] "
+    } else {
+        "[project] "
+    };
     let how_val = format!(
-        "\"{}\"",
-        (if zh {
-            format!("现在：{new_clean}")
-        } else {
-            format!("Now: {new_clean}")
-        })
-        .replace('"', "'")
+        "\"{}{}\"",
+        how_prefix,
+        new_clean.replace('"', "'")
     );
-    let written_at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
 
     let mut fm_fields: Vec<(&str, String)> = vec![
         ("title", title_val),
-        ("type", "correction".to_string()),
+        ("type", "guardrail".to_string()),
         ("status", "active".to_string()),
+        ("scope", scope.clone()),
+        ("scope_confidence", scope_conf.clone()),
+        ("category", category.clone()),
         ("date", day.clone()),
-        ("source", "lmemory-correct".to_string()),
+        ("source", src_tag.to_string()),
+        ("occurrences", "1".to_string()),
         ("how", how_val),
     ];
+    if !when_clean.is_empty() {
+        fm_fields.push(("when", format!("\"{}\"", when_clean.replace('"', "'"))));
+    }
+    if scope == "project" {
+        if !proj_name.is_empty() {
+            fm_fields.push(("project", format!("\"{}\"", proj_name.replace('"', "'"))));
+        }
+        if !proj_root.is_empty() {
+            fm_fields.push(("project_root", proj_root.clone()));
+        }
+    }
     if let Some(ref tpath) = target_path {
         let base_t = target_meta.get("title").cloned().unwrap_or_else(|| {
             tpath
@@ -1067,9 +1645,6 @@ pub fn apply_correction(
             fm_fields.push(("topic_terms", format!("\"{topic_joined}\"")));
         }
     }
-    if let Some(pr) = target_meta.get("project_root").filter(|s| !s.trim().is_empty()) {
-        fm_fields.push(("project_root", pr.trim().to_string()));
-    }
     if !author_str.is_empty() {
         fm_fields.push(("author", author_str.to_string()));
     }
@@ -1078,49 +1653,78 @@ pub fn apply_correction(
         fm_fields.push(("supersedes", format!("\"{}\"", sup_links.join(" "))));
     }
 
+    let scope_desc_zh = if scope == "global" {
+        "通用（跨项目生效）".to_string()
+    } else if proj_root.is_empty() {
+        format!("仅限项目「{proj_name}」（判定：{scope_conf}）")
+    } else {
+        format!("仅限项目「{proj_name}」（{proj_root}；判定：{scope_conf}）")
+    };
+    let scope_desc_en = if scope == "global" {
+        "Global (applies across all projects)".to_string()
+    } else if proj_root.is_empty() {
+        format!("Project-scoped: {proj_name} (confidence: {scope_conf})")
+    } else {
+        format!("Project-scoped: {proj_name} ({proj_root}; confidence: {scope_conf})")
+    };
+
     let mut body = if zh {
-        let mut s = format!("# 纠正：{new_clean}\n\n");
-        if !old_clean.is_empty() {
-            s.push_str(&format!("- 原来：{old_clean}\n"));
+        let mut s = format!("# 防错规则：{new_clean}\n\n");
+        s.push_str(&format!("- 适用范围：{scope_desc_zh}\n"));
+        s.push_str(&format!("- 分类：{category}\n"));
+        if !when_clean.is_empty() {
+            s.push_str(&format!("- 触发场景：{when_clean}\n"));
         }
-        s.push_str(&format!("- 现在：{new_clean}\n"));
+        if !old_clean.is_empty() {
+            s.push_str(&format!("- 曾犯错误：{old_clean}\n"));
+        }
+        s.push_str(&format!("- 正确规则：{new_clean}\n"));
         if !old_clean.is_empty() {
             s.push_str(&format!("- 原来 {old_clean} → 改成 {new_clean}（{hm}）\n"));
         }
+        let origin_note = if !src_ref.is_empty() {
+            format!("来自 {src_ref}")
+        } else if !link_old.is_empty() {
+            format!("取代 {link_old}")
+        } else {
+            format!("由 {src_tag} 写入")
+        };
         s.push_str(&format!(
-            "- 出处：会话内由 agent 当轮落实（MCP{}），没等夜间提炼；{}。不对就按「记忆变更记录」里的命令撤销。\n",
+            "- 出处：{origin_note}{}；不对就改或用 `lmemory guardrails promote` 调整作用域。\n",
             if author_str.is_empty() {
                 String::new()
             } else {
-                format!("，{author_str}")
-            },
-            if link_old.is_empty() {
-                "没有指出旧页".to_string()
-            } else {
-                format!("取代 {link_old}")
+                format!("（{author_str}）")
             }
         ));
         s
     } else {
-        let mut s = format!("# Correction: {new_clean}\n\n");
-        if !old_clean.is_empty() {
-            s.push_str(&format!("- Was: {old_clean}\n"));
+        let mut s = format!("# Guardrail: {new_clean}\n\n");
+        s.push_str(&format!("- Scope: {scope_desc_en}\n"));
+        s.push_str(&format!("- Category: {category}\n"));
+        if !when_clean.is_empty() {
+            s.push_str(&format!("- Trigger: {when_clean}\n"));
         }
-        s.push_str(&format!("- Now: {new_clean}\n"));
+        if !old_clean.is_empty() {
+            s.push_str(&format!("- Mistake: {old_clean}\n"));
+        }
+        s.push_str(&format!("- Rule: {new_clean}\n"));
         if !old_clean.is_empty() {
             s.push_str(&format!("- was {old_clean} → now {new_clean} ({hm})\n"));
         }
+        let origin_note = if !src_ref.is_empty() {
+            format!("from {src_ref}")
+        } else if !link_old.is_empty() {
+            format!("supersedes {link_old}")
+        } else {
+            format!("recorded by {src_tag}")
+        };
         s.push_str(&format!(
-            "- Source: made to hold in session by the agent (MCP{}), not waiting for the nightly distill; {}. Undo it with the command in the change ledger.\n",
+            "- Source: {origin_note}{}; edit or run `lmemory guardrails promote` to adjust scope.\n",
             if author_str.is_empty() {
                 String::new()
             } else {
-                format!(", {author_str}")
-            },
-            if link_old.is_empty() {
-                "no old page named".to_string()
-            } else {
-                format!("supersedes {link_old}")
+                format!(" ({author_str})")
             }
         ));
         s
@@ -1128,12 +1732,12 @@ pub fn apply_correction(
     if !links_prior.is_empty() {
         if zh {
             body.push_str(&format!(
-                "- 取代仍在生效的旧纠正（后到的生效）：{}\n",
+                "- 取代同作用域旧规则（以新规则为准）：{}\n",
                 links_prior.join("、")
             ));
         } else {
             body.push_str(&format!(
-                "- Replaces the corrections still in force (the later one holds): {}\n",
+                "- Replaces prior same-scope rule(s) (the newer one holds): {}\n",
                 links_prior.join(", ")
             ));
         }
@@ -1169,6 +1773,7 @@ pub fn apply_correction(
         };
         let (pmeta, _) = split_frontmatter(&ptxt);
         let prel = rel_from_vault(vault, ppath);
+        let ptype = pmeta.get("type").map(String::as_str).unwrap_or("");
         let pauth = pmeta
             .get("author")
             .cloned()
@@ -1179,9 +1784,9 @@ pub fn apply_correction(
             .cloned()
             .unwrap_or_else(|| "?".to_string());
         let psaid = extract_now_line(&ptxt);
-        if is_small_decision_page(&ptxt) {
+        if ptype == "guardrail" || is_small_decision_page(&ptxt) {
             let stamp = build_stamp(
-                pmeta.get("type").map(String::as_str) == Some("correction"),
+                matches!(ptype, "correction" | "guardrail"),
                 pmeta.contains_key("topic_terms"),
             );
             let updated = set_frontmatter_fields(&ptxt, &stamp);
@@ -1190,9 +1795,11 @@ pub fn apply_correction(
             if !superseded_list.contains(&prel) {
                 superseded_list.push(prel.clone());
             }
-            conflict_msgs.push(format!(
-                "{prel} by {pauth} at {pat} said \"{psaid}\"; {why} (marked superseded)"
-            ));
+            if target_path.is_some() {
+                conflict_msgs.push(format!(
+                    "{prel} by {pauth} at {pat} said \"{psaid}\"; {why} (marked superseded)"
+                ));
+            }
         } else {
             conflict_msgs.push(format!(
                 "{prel} by {pauth} at {pat} said \"{psaid}\"; {why} (long page left active)"
@@ -1200,13 +1807,20 @@ pub fn apply_correction(
         }
     }
 
-    let mut mode = "recorded".to_string();
+    let mut mode = if !superseded_list.is_empty() && target_path.is_none() {
+        "superseded".to_string()
+    } else {
+        "recorded".to_string()
+    };
     if let Some(ref tpath) = target_path {
         if already_superseded {
             mode = "page".to_string();
         } else if is_small_decision_page(&target_text) {
             let stamp = build_stamp(
-                target_meta.get("type").map(String::as_str) == Some("correction"),
+                matches!(
+                    target_meta.get("type").map(String::as_str),
+                    Some("correction" | "guardrail")
+                ),
                 target_meta.contains_key("topic_terms"),
             );
             let updated = set_frontmatter_fields(&target_text, &stamp);
@@ -1238,7 +1852,8 @@ pub fn apply_correction(
     }
 
     let corr_log = zones::path(vault, CORR_LOG_REL);
-    if corr_log.is_file() {
+    let named_project = scope == "project" && !matches!(proj_name.as_str(), "" | "未归类" | "unscoped");
+    if corr_log.is_file() && (scope == "global" || (target_path.is_some() && !named_project)) {
         let old_disp = if old_clean.is_empty() {
             if zh { "（没说）" } else { "(not said)" }
         } else {
@@ -1246,7 +1861,7 @@ pub fn apply_correction(
         };
         let log_entry = if zh {
             format!(
-                "- {day} 原来 {old_disp}{} → 改成 {new_clean}（{link_new}）；会话内由 agent 落实，没人核对过\n",
+                "- {day} [{scope}] 原来 {old_disp}{} → 改成 {new_clean}（{link_new}）；由 {src_tag} 记入防错规则\n",
                 if link_old.is_empty() {
                     String::new()
                 } else {
@@ -1255,7 +1870,7 @@ pub fn apply_correction(
             )
         } else {
             format!(
-                "- {day} was {old_disp}{} → now {new_clean} ({link_new}); made to hold in session by the agent, not checked by anyone\n",
+                "- {day} [{scope}] was {old_disp}{} → now {new_clean} ({link_new}); recorded in guardrails by {src_tag}\n",
                 if link_old.is_empty() {
                     String::new()
                 } else {
@@ -1283,14 +1898,15 @@ pub fn apply_correction(
         .map(|p| rel_from_vault(vault, p))
         .collect();
 
-    let (rid, undo_hint) = if commit_git {
+    let (rid, undo_hint) = if input.commit_git {
         let what = match mode.as_str() {
             "page" => "旧页整页标为 superseded",
             "line" => "旧页那一行下面加了「已改」",
-            _ => "没有指出旧页",
+            "superseded" => "取代同作用域旧防错规则",
+            _ => "新增防错规则",
         };
         let mut lline = format!(
-            "- 会话内纠正：[[{}]]",
+            "- 防错规则（{scope}）：[[{}]]",
             real_new.strip_suffix(".md").unwrap_or(&real_new)
         );
         if !real_old.is_empty() {
@@ -1298,11 +1914,13 @@ pub fn apply_correction(
                 "，取代 [[{}]]（{what}）",
                 real_old.strip_suffix(".md").unwrap_or(&real_old)
             ));
+        } else if !superseded_list.is_empty() {
+            lline.push_str(&format!("（{what} {} 条）", superseded_list.len()));
         }
         if settled_n > 0 {
             lline.push_str(&format!("；判定当天的纠正候选 {settled_n} 条"));
         }
-        record_ledger_and_commit(vault, "会话内纠正 1 条", &[lline], &touched_rels, who, None)
+        record_ledger_and_commit(vault, "防错规则 1 条", &[lline], &touched_rels, input.who, None)
     } else {
         (
             unique_run_id(vault, None),
@@ -1320,11 +1938,895 @@ pub fn apply_correction(
     })
 }
 
+pub fn apply_correction(
+    vault: &Path,
+    new_text: &str,
+    old_text: Option<&str>,
+    page_opt: Option<&str>,
+    who: Option<&str>,
+    commit_git: bool,
+) -> Result<CorrectResult, String> {
+    upsert_guardrail(
+        vault,
+        &GuardrailInput {
+            new_text,
+            old_text,
+            page: page_opt,
+            who,
+            commit_git,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn list_guardrails(
+    vault: &Path,
+    scope_filter: &str,
+    project_filter: &str,
+) -> Vec<GuardrailRecord> {
+    let root = vault.join(zones::guardrails_rel(vault));
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let sf = scope_filter.trim().to_lowercase();
+    let pf = project_filter.trim().to_lowercase();
+    let mut out = Vec::new();
+    for entry in WalkDir::new(&root).into_iter().flatten() {
+        if !entry.file_type().is_file()
+            || entry.path().extension().and_then(|s| s.to_str()) != Some("md")
+        {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let (meta, _) = split_frontmatter(&raw);
+        let st = meta.get("status").map(|s| s.to_lowercase()).unwrap_or_default();
+        if st != "active" && !st.is_empty() {
+            continue;
+        }
+        let rel = rel_from_vault(vault, entry.path());
+        let canon_rel = zones::canon(vault, &rel);
+        let scope = meta
+            .get("scope")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if canon_rel.starts_with("02 经验与方法/防错规则/通用/") {
+                    "global".to_string()
+                } else {
+                    "project".to_string()
+                }
+            });
+        if !sf.is_empty() && sf != "all" && scope != sf {
+            continue;
+        }
+        let project = meta.get("project").cloned().unwrap_or_default();
+        let proj_root = meta.get("project_root").cloned().unwrap_or_default();
+        if !pf.is_empty()
+            && scope == "project"
+            && !project.to_lowercase().contains(&pf)
+            && !proj_root.to_lowercase().contains(&pf)
+        {
+            continue;
+        }
+        let (when, wrong, rule, occ) = extract_guardrail_fields_from_page(&raw);
+        out.push(GuardrailRecord {
+            rel,
+            canon_rel,
+            title: meta.get("title").cloned().unwrap_or_default(),
+            scope,
+            scope_confidence: meta
+                .get("scope_confidence")
+                .cloned()
+                .unwrap_or_else(|| "explicit".to_string()),
+            category: meta
+                .get("category")
+                .cloned()
+                .unwrap_or_else(|| "correction".to_string()),
+            project,
+            project_root: proj_root,
+            when,
+            wrong,
+            rule,
+            occurrences: occ,
+            date: meta.get("date").cloned().unwrap_or_default(),
+            status: if st.is_empty() { "active".to_string() } else { st },
+        });
+    }
+    out.sort_by(|a, b| {
+        b.occurrences
+            .cmp(&a.occurrences)
+            .then_with(|| b.date.cmp(&a.date))
+            .then_with(|| a.rel.cmp(&b.rel))
+    });
+    out
+}
+
+pub fn promote_guardrail(vault: &Path, rel: &str, commit_git: bool) -> Result<Value, String> {
+    let _lock = acquire_vault_lock(vault).ok();
+    let clean_rel = rel.trim().trim_start_matches('/');
+    let src_path = normalize_inside_vault(vault, clean_rel)?;
+    if !src_path.is_file() {
+        return Err(format!("guardrail not found: {clean_rel}"));
+    }
+    let raw = fs::read_to_string(&src_path).map_err(|e| e.to_string())?;
+    let (meta, body) = split_frontmatter(&raw);
+    if meta.get("type").map(String::as_str) != Some("guardrail") {
+        return Err(format!("not a guardrail page: {clean_rel}"));
+    }
+    let global_rel_dir = zones::guardrails_global_rel(vault);
+    let global_dir = vault.join(&global_rel_dir);
+    fs::create_dir_all(&global_dir).map_err(|e| e.to_string())?;
+    let fname = src_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "guardrail.md".to_string());
+    let mut dst_path = global_dir.join(&fname);
+    if dst_path.exists() && dst_path != src_path {
+        let stem = dst_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "guardrail".to_string());
+        let stamp = Local::now().format("%H%M%S");
+        dst_path = global_dir.join(format!("{stem}-{stamp}.md"));
+    }
+
+    let (_, _, rule, _) = extract_guardrail_fields_from_page(&raw);
+    let zh = rule.chars().any(is_cjk) || zones::lang(vault) != "en";
+    let how_val = format!(
+        "\"{} {}\"",
+        if zh { "[通用]" } else { "[global]" },
+        rule.replace('"', "'")
+    );
+    let updated_fm = set_frontmatter_fields(
+        &raw,
+        &[
+            ("scope", "global".to_string()),
+            ("scope_confidence", "explicit".to_string()),
+            ("project", "\"\"".to_string()),
+            ("project_root", "\"\"".to_string()),
+            ("how", how_val),
+        ],
+    );
+    let fm_head = if let Some(pos) = updated_fm[4..].find("\n---") {
+        &updated_fm[..4 + pos + 4]
+    } else {
+        ""
+    };
+    let scope_line = if zh {
+        "- 适用范围：通用（跨项目生效）"
+    } else {
+        "- Scope: Global (applies across all projects)"
+    };
+    let new_body = upsert_body_line(
+        body,
+        &["- 适用范围：", "- Scope:"],
+        scope_line,
+        &["# "],
+    );
+    let final_txt = format!("{fm_head}\n\n{}", new_body.trim_start_matches('\n'));
+    atomic_write(&dst_path, final_txt.as_bytes()).map_err(|e| e.to_string())?;
+    if dst_path != src_path {
+        let _ = fs::remove_file(&src_path);
+    }
+    let from_rel = rel_from_vault(vault, &src_path);
+    let to_rel = rel_from_vault(vault, &dst_path);
+    if commit_git {
+        let lline = format!(
+            "- 提升防错规则为通用：[[{}]]（原 `{from_rel}`）",
+            to_rel.strip_suffix(".md").unwrap_or(&to_rel)
+        );
+        let mut touched = vec![to_rel.clone()];
+        if to_rel != from_rel {
+            touched.push(from_rel.clone());
+        }
+        let (rid, undo) = record_ledger_and_commit(
+            vault,
+            "提升防错规则为通用",
+            &[lline],
+            &touched,
+            None,
+            None,
+        );
+        Ok(json!({ "from": from_rel, "to": to_rel, "scope": "global", "run": rid, "undo": undo }))
+    } else {
+        Ok(json!({ "from": from_rel, "to": to_rel, "scope": "global" }))
+    }
+}
+
+fn guardrails_cursor_path(vault: &Path) -> PathBuf {
+    state_dir().join(format!(
+        "guardrails-extract-{}.json",
+        &sha256_hex(vault.to_string_lossy().as_bytes())[..12]
+    ))
+}
+
+fn first_sentence_snippet(text: &str, max_chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Split on CJK sentence terminators or `. ` / `.\n` so paths like `src/route.rs` and decimals stay intact.
+    let mut end = flat.len();
+    for pat in ["\n", "。", "！", "!", ". "] {
+        if let Some(pos) = flat.find(pat) {
+            if pos < end {
+                end = pos;
+            }
+        }
+    }
+    let first = flat[..end].trim();
+    let pick = if first.chars().count() >= 6 { first } else { flat.as_str() };
+    if pick.chars().count() <= max_chars {
+        pick.to_string()
+    } else {
+        let cut: String = pick.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+pub fn extract_guardrails_from_vault(
+    vault: &Path,
+    all: bool,
+    dry_run: bool,
+    use_llm: bool,
+    days: usize,
+    cli_opt: Option<&str>,
+    model_opt: Option<&str>,
+) -> Value {
+    let notes_dir = zones::path(vault, NOTES_DIR_REL);
+    if !notes_dir.is_dir() {
+        return json!({
+            "scanned_files": 0,
+            "candidates": 0,
+            "created": 0,
+            "merged": 0,
+            "superseded": 0,
+            "llm_used": false,
+            "llm_failed_batches": 0,
+            "items": [],
+        });
+    }
+
+    let cutoff_date = if days > 0 {
+        Some(
+            effective_today()
+                .checked_sub_days(chrono::Days::new(days as u64))
+                .unwrap_or(NaiveDate::MIN),
+        )
+    } else {
+        None
+    };
+
+    let cur_path = guardrails_cursor_path(vault);
+    let mut cursor: BTreeMap<String, (i64, u64)> = if all && days == 0 {
+        BTreeMap::new()
+    } else {
+        fs::read_to_string(&cur_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    };
+
+    #[derive(Clone)]
+    struct CandTurn {
+        id: String,
+        source_rel: String,
+        project: String,
+        project_root: String,
+        prev_ask: String,
+        prev_ans: String,
+        user_text: String,
+        category_guess: String,
+        cand_line_idx: Option<usize>,
+    }
+
+    let mut md_files: Vec<PathBuf> = WalkDir::new(&notes_dir)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    md_files.sort();
+
+    let mut cands: Vec<CandTurn> = Vec::new();
+    let mut scanned_files = 0usize;
+    let mut next_cursor: BTreeMap<String, (i64, u64)> = cursor.clone();
+
+    for p in &md_files {
+        let rel = rel_from_vault(vault, p);
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some(cut) = cutoff_date {
+            let prefix10: String = fname.chars().take(10).collect();
+            if let Ok(fd) = NaiveDate::parse_from_str(&prefix10, "%Y-%m-%d") {
+                if fd < cut {
+                    continue;
+                }
+            }
+        }
+        let Ok(md) = fs::metadata(p) else {
+            continue;
+        };
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let size = md.len();
+        if !all && cursor.get(&rel) == Some(&(mtime, size)) {
+            continue;
+        }
+
+        let Ok(raw) = fs::read_to_string(p) else {
+            continue;
+        };
+        let (meta, _) = split_frontmatter(&raw);
+        if let Some(cut) = cutoff_date {
+            if let Some(fdate) = meta.get("date") {
+                let d10: String = fdate.trim().chars().take(10).collect();
+                if let Ok(fd) = NaiveDate::parse_from_str(&d10, "%Y-%m-%d") {
+                    if fd < cut {
+                        continue;
+                    }
+                }
+            }
+        }
+        scanned_files += 1;
+        next_cursor.insert(rel.clone(), (mtime, size));
+        let doc_type = meta.get("type").map(String::as_str).unwrap_or("");
+        let proj = meta.get("project").cloned().unwrap_or_default();
+        let proj_root = meta.get("project_root").cloned().unwrap_or_default();
+
+        if doc_type == "correction-candidates"
+            || fname.ends_with("纠正候选.md")
+            || fname.ends_with("Correction candidates.md")
+        {
+            for (lidx, line) in raw.lines().enumerate() {
+                let caps = PENDING_CAND_ZH_RE
+                    .captures(line)
+                    .map(|c| (c[2].to_string(), c[3].to_string(), c[6].to_string()))
+                    .or_else(|| {
+                        PENDING_CAND_EN_RE
+                            .captures(line)
+                            .map(|c| (c[2].to_string(), c[3].to_string(), c[6].to_string()))
+                    });
+                let Some((said, c_proj, tail)) = caps else {
+                    continue;
+                };
+                if !matches!(
+                    tail.as_str(),
+                    "待下次蒸馏判定" | "待蒸馏确认" | "pending the next distill"
+                ) {
+                    continue;
+                }
+                if let Some((cat, _)) = ai_correction_cue(&said) {
+                    cands.push(CandTurn {
+                        id: format!("c{}", cands.len()),
+                        source_rel: rel.clone(),
+                        project: if matches!(c_proj.as_str(), "未知" | "unknown") {
+                            String::new()
+                        } else {
+                            c_proj
+                        },
+                        project_root: String::new(),
+                        prev_ask: String::new(),
+                        prev_ans: String::new(),
+                        user_text: said,
+                        category_guess: cat,
+                        cand_line_idx: Some(lidx),
+                    });
+                }
+            }
+            continue;
+        }
+
+        if doc_type != "session-excerpt" {
+            continue;
+        }
+        let turns: Vec<_> = parse_page_turns(&meta, &raw)
+            .into_iter()
+            .filter(|t| !t.is_digest_bullet)
+            .collect();
+        for (idx, t) in turns.iter().enumerate() {
+            let ask = t.ask_raw.trim();
+            if ask.is_empty() || ask.chars().count() > 800 {
+                continue;
+            }
+            if let Some((cat, _)) = ai_correction_cue(ask) {
+                let prev = idx.checked_sub(1).and_then(|pi| turns.get(pi));
+                cands.push(CandTurn {
+                    id: format!("t{}", cands.len()),
+                    source_rel: rel.clone(),
+                    project: proj.clone(),
+                    project_root: proj_root.clone(),
+                    prev_ask: prev.map(|pt| pt.ask_raw.clone()).unwrap_or_default(),
+                    prev_ans: prev.map(|pt| pt.ans_raw.clone()).unwrap_or_default(),
+                    user_text: ask.to_string(),
+                    category_guess: cat,
+                    cand_line_idx: None,
+                });
+            }
+        }
+    }
+
+    // Optional LLM refinement when enabled & reachable (falls back cleanly to deterministic extraction)
+    #[derive(serde::Deserialize)]
+    struct LlmItem {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        keep: bool,
+        #[serde(default)]
+        when: String,
+        #[serde(default)]
+        wrong: String,
+        #[serde(default)]
+        rule: String,
+        #[serde(default)]
+        scope: String,
+        #[serde(default)]
+        category: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct LlmBatchResp {
+        #[serde(default)]
+        items: Vec<LlmItem>,
+    }
+
+    let mut llm_map: HashMap<String, LlmItem> = HashMap::new();
+    let mut llm_used = false;
+    let mut llm_failed_batches = 0usize;
+    let mut failed_files: HashSet<String> = HashSet::new();
+    if use_llm && !cands.is_empty() {
+        let chunks: Vec<&[CandTurn]> = cands.chunks(12).collect();
+        let total_b = chunks.len();
+        for (bidx, chunk) in chunks.into_iter().enumerate() {
+            if total_b > 1 {
+                eprintln!("[progress] guardrails curating batch {}/{total_b} ({} candidates)...", bidx + 1, chunk.len());
+            }
+            let mut prompt = String::from(
+                "下面是从编程会话中筛选出的用户纠正/防错候选。请严格甄别每条：\n- 仅当属于「AI 犯错（改错代码、给出错误建议、修 bug 漏跑测试、理解偏差等）被人工纠正」或「值得下次跨会话遵守的可复用防错规则」时才填 `keep: true`；\n- 若只是一次性开发指令、功能调整、故障排查提问或用户自言自语改口，必须填 `keep: false`；\n- 对 `keep: true` 的条目，将 `rule` 提炼为简洁、可执行的祈使防错规则；拿不准是否跨项目通用时 `scope` 必须填 `\"project\"`。\n严格只输出 JSON：{\"items\":[{\"id\":\"...\",\"keep\":true|false,\"when\":\"触发场景\",\"wrong\":\"AI错误做法\",\"rule\":\"下次应遵循的正确规则\",\"scope\":\"project|global\",\"category\":\"wrong_edit|bad_advice|missing_test|process_rule\"}]}。\n\n",
+            );
+            for c in chunk {
+                prompt.push_str(&format!(
+                    "- id={} project={} prev_ask={} prev_ans={} user={}\n",
+                    c.id,
+                    if c.project.is_empty() { "未知" } else { &c.project },
+                    first_sentence_snippet(&c.prev_ask, 100),
+                    first_sentence_snippet(&c.prev_ans, 120),
+                    first_sentence_snippet(&c.user_text, 240)
+                ));
+            }
+            let mut batch_ok = false;
+            if let Ok(reply) = crate::llm::complete(Some(vault), &prompt, "guardrails", cli_opt, model_opt) {
+                let jslice = if let (Some(s), Some(e)) = (reply.find('{'), reply.rfind('}')) {
+                    if s <= e { &reply[s..=e] } else { "" }
+                } else {
+                    ""
+                };
+                if !jslice.is_empty() {
+                    if let Ok(parsed) = serde_json::from_str::<LlmBatchResp>(jslice) {
+                        llm_used = true;
+                        batch_ok = true;
+                        for it in parsed.items {
+                            if !it.id.is_empty() {
+                                llm_map.insert(it.id.clone(), it);
+                            }
+                        }
+                    }
+                }
+            }
+            if !batch_ok {
+                llm_failed_batches += 1;
+                for c in chunk {
+                    failed_files.insert(c.source_rel.clone());
+                }
+            }
+        }
+    }
+
+    let mut created = 0usize;
+    let mut merged = 0usize;
+    let mut superseded = 0usize;
+    let mut items_out: Vec<Value> = Vec::new();
+    let mut cand_updates: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+
+    for c in &cands {
+        let (when_s, wrong_s, rule_s, scope_s, cat_s) = if use_llm {
+            let Some(llm) = llm_map.get(&c.id) else {
+                continue;
+            };
+            if !llm.keep || llm.rule.trim().is_empty() {
+                continue;
+            }
+            (
+                llm.when.trim().to_string(),
+                llm.wrong.trim().to_string(),
+                llm.rule.trim().to_string(),
+                if llm.scope.trim().is_empty() { None } else { Some(llm.scope.as_str()) },
+                if llm.category.trim().is_empty() {
+                    c.category_guess.as_str()
+                } else {
+                    llm.category.as_str()
+                },
+            )
+        } else {
+            let prev_was_corr = !c.prev_ask.trim().is_empty() && ai_correction_cue(&c.prev_ask).is_some();
+            let w = if !c.prev_ask.trim().is_empty() && !prev_was_corr {
+                first_sentence_snippet(&c.prev_ask, 100)
+            } else {
+                match c.category_guess.as_str() {
+                    "missing_test" => "修复 Bug 或改动代码准备交付时".to_string(),
+                    "wrong_edit" => "修改项目代码时".to_string(),
+                    "bad_advice" => "给出技术建议或诊断方案时".to_string(),
+                    _ => "执行同类任务时".to_string(),
+                }
+            };
+            let wr = if !c.prev_ans.trim().is_empty() && !prev_was_corr {
+                first_sentence_snippet(&c.prev_ans, 140)
+            } else {
+                String::new()
+            };
+            let rl = first_sentence_snippet(&c.user_text, 280);
+            (w, wr, rl, None, c.category_guess.as_str())
+        };
+
+        if dry_run {
+            let (sc, conf, pn, _) = resolve_guardrail_scope(
+                scope_s,
+                &rule_s,
+                &wrong_s,
+                &when_s,
+                if c.project.is_empty() { None } else { Some(c.project.as_str()) },
+                if c.project_root.is_empty() { None } else { Some(c.project_root.as_str()) },
+                zones::lang(vault) == "en",
+            );
+            items_out.push(json!({
+                "source": c.source_rel,
+                "scope": sc,
+                "confidence": conf,
+                "project": pn,
+                "category": cat_s,
+                "when": when_s,
+                "wrong": wrong_s,
+                "rule": rule_s,
+            }));
+            continue;
+        }
+
+        let src_link = format!("[[{}]]", c.source_rel.strip_suffix(".md").unwrap_or(&c.source_rel));
+        if let Ok(res) = upsert_guardrail(
+            vault,
+            &GuardrailInput {
+                new_text: &rule_s,
+                old_text: if wrong_s.is_empty() { None } else { Some(&wrong_s) },
+                when: if when_s.is_empty() { None } else { Some(&when_s) },
+                scope: scope_s,
+                project: if c.project.is_empty() { None } else { Some(&c.project) },
+                project_root: if c.project_root.is_empty() { None } else { Some(&c.project_root) },
+                category: Some(cat_s),
+                source: Some("lmemory-guardrails-extract"),
+                source_ref: Some(&src_link),
+                commit_git: false,
+                ..Default::default()
+            },
+        ) {
+            match res.mode.as_str() {
+                "merged" => merged += 1,
+                "superseded" => superseded += 1,
+                _ => created += 1,
+            }
+            if let Some(lidx) = c.cand_line_idx {
+                let target_link = format!(
+                    "[[{}]]",
+                    res.written.strip_suffix(".md").unwrap_or(&res.written)
+                );
+                cand_updates
+                    .entry(c.source_rel.clone())
+                    .or_default()
+                    .push((lidx, target_link));
+            }
+            items_out.push(json!({
+                "written": res.written,
+                "mode": res.mode,
+                "category": cat_s,
+                "source": c.source_rel,
+            }));
+        }
+    }
+
+    if !dry_run {
+        for (rel, updates) in cand_updates {
+            let p = vault.join(&rel);
+            if let Ok(raw) = fs::read_to_string(&p) {
+                let mut lines: Vec<String> = raw.lines().map(String::from).collect();
+                let mut changed = false;
+                for (lidx, link_new) in updates {
+                    if let Some(line) = lines.get_mut(lidx) {
+                        for tail in ["待下次蒸馏判定", "待蒸馏确认", "pending the next distill"] {
+                            if line.ends_with(tail) {
+                                let prefix_len = line.len().saturating_sub(tail.len());
+                                let verdict = if tail == "pending the next distill" {
+                                    format!("verdict: holds → {link_new}")
+                                } else {
+                                    format!("判定：成立 → {link_new}")
+                                };
+                                *line = format!("{}{verdict}", &line[..prefix_len]);
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    let _ = atomic_write(&p, format!("{}\n", lines.join("\n")).as_bytes());
+                    if let Ok(md) = fs::metadata(&p) {
+                        let mtime = md
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        next_cursor.insert(rel, (mtime, md.len()));
+                    }
+                }
+            }
+        }
+        for failed_rel in &failed_files {
+            next_cursor.remove(failed_rel);
+        }
+        cursor = next_cursor;
+        if let Some(par) = cur_path.parent() {
+            let _ = fs::create_dir_all(par);
+        }
+        if let Ok(js) = serde_json::to_string(&cursor) {
+            let _ = atomic_write(&cur_path, js.as_bytes());
+        }
+    }
+
+    json!({
+        "scanned_files": scanned_files,
+        "candidates": cands.len(),
+        "created": created,
+        "merged": merged,
+        "superseded": superseded,
+        "llm_used": llm_used,
+        "llm_failed_batches": llm_failed_batches,
+        "items": items_out,
+    })
+}
+
+pub fn cli_guardrails(vault_opt: Option<&Path>, args: &[String]) -> i32 {
+    let mut vault = vault_opt.map(Path::to_path_buf);
+    let mut sub = String::new();
+    let mut scope_val = String::new();
+    let mut proj_val = String::new();
+    let mut proj_root_val = String::new();
+    let mut when_val = String::new();
+    let mut wrong_val = String::new();
+    let mut rule_val = String::new();
+    let mut cat_val = String::new();
+    let mut cli_opt = String::new();
+    let mut model_opt = String::new();
+    let mut days_val: usize = 0;
+    let mut all = false;
+    let mut dry_run = false;
+    let mut use_llm = true;
+    let mut as_json = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "list" | "add" | "extract" | "promote" if sub.is_empty() => {
+                sub = args[i].clone();
+                i += 1;
+            }
+            "--vault" if i + 1 < args.len() => {
+                vault = Some(expand_tilde(&args[i + 1]));
+                i += 2;
+            }
+            "--scope" if i + 1 < args.len() => {
+                scope_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--project" if i + 1 < args.len() => {
+                proj_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--project-root" if i + 1 < args.len() => {
+                proj_root_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--when" if i + 1 < args.len() => {
+                when_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--wrong" | "--old" if i + 1 < args.len() => {
+                wrong_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--rule" | "--new" if i + 1 < args.len() => {
+                rule_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--category" if i + 1 < args.len() => {
+                cat_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--cli" if i + 1 < args.len() => {
+                cli_opt = args[i + 1].clone();
+                i += 2;
+            }
+            "--model" if i + 1 < args.len() => {
+                model_opt = args[i + 1].clone();
+                i += 2;
+            }
+            "--days" if i + 1 < args.len() => {
+                let Ok(n) = args[i + 1].trim().parse::<usize>() else {
+                    eprintln!("--days must be a non-negative integer");
+                    return 2;
+                };
+                days_val = n;
+                i += 2;
+            }
+            "--all" => {
+                all = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--no-llm" => {
+                use_llm = false;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    if sub.is_empty() {
+        sub = "list".to_string();
+    }
+    let Some(v) = vault.or_else(|| vault_path(None)) else {
+        eprintln!("set LMEMORY_VAULT (or OBSIDIAN_VAULT), or pass --vault");
+        return 2;
+    };
+
+    match sub.as_str() {
+        "list" => {
+            let rows = list_guardrails(&v, &scope_val, &proj_val);
+            if as_json {
+                let items: Vec<Value> = rows
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "rel": r.rel,
+                            "scope": r.scope,
+                            "scope_confidence": r.scope_confidence,
+                            "category": r.category,
+                            "project": r.project,
+                            "project_root": r.project_root,
+                            "when": r.when,
+                            "wrong": r.wrong,
+                            "rule": r.rule,
+                            "occurrences": r.occurrences,
+                            "date": r.date,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into()));
+            } else if rows.is_empty() {
+                println!("(no active guardrails)");
+            } else {
+                for r in rows {
+                    let tag = if r.scope == "global" {
+                        "[global]".to_string()
+                    } else {
+                        format!("[project:{}]", if r.project.is_empty() { "?" } else { &r.project })
+                    };
+                    println!(
+                        "- {tag} ({} x{}) {} ({})",
+                        r.category, r.occurrences, r.rule, r.rel
+                    );
+                }
+            }
+            0
+        }
+        "add" => {
+            if rule_val.trim().is_empty() {
+                rule_val = positional.join(" ");
+            }
+            if rule_val.trim().is_empty() {
+                eprintln!("usage: lmemory guardrails add --rule <text> [--wrong <text>] [--when <text>] [--scope global|project] [--project <name_or_path>] [--category <cat>]");
+                return 2;
+            }
+            match upsert_guardrail(
+                &v,
+                &GuardrailInput {
+                    new_text: &rule_val,
+                    old_text: if wrong_val.is_empty() { None } else { Some(&wrong_val) },
+                    when: if when_val.is_empty() { None } else { Some(&when_val) },
+                    scope: if scope_val.is_empty() { None } else { Some(&scope_val) },
+                    project: if proj_val.is_empty() { None } else { Some(&proj_val) },
+                    project_root: if proj_root_val.is_empty() { None } else { Some(&proj_root_val) },
+                    category: if cat_val.is_empty() { None } else { Some(&cat_val) },
+                    source: Some("lmemory-guardrails"),
+                    commit_git: true,
+                    ..Default::default()
+                },
+            ) {
+                Ok(res) => {
+                    println!(
+                        "{}",
+                        json!({
+                            "written": res.written,
+                            "mode": res.mode,
+                            "superseded": res.superseded,
+                            "run": res.run,
+                        })
+                    );
+                    0
+                }
+                Err(e) => {
+                    println!("{}", json!({ "error": e }));
+                    1
+                }
+            }
+        }
+        "extract" => {
+            let res = extract_guardrails_from_vault(
+                &v,
+                all,
+                dry_run,
+                use_llm,
+                days_val,
+                if cli_opt.is_empty() { None } else { Some(cli_opt.as_str()) },
+                if model_opt.is_empty() { None } else { Some(model_opt.as_str()) },
+            );
+            println!("{res}");
+            0
+        }
+        "promote" => {
+            let Some(target_rel) = positional.first() else {
+                eprintln!("usage: lmemory guardrails promote <vault-rel-path>");
+                return 2;
+            };
+            match promote_guardrail(&v, target_rel, true) {
+                Ok(res) => {
+                    println!("{res}");
+                    0
+                }
+                Err(e) => {
+                    println!("{}", json!({ "error": e }));
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: lmemory guardrails <list|add|extract|promote> ...");
+            2
+        }
+    }
+}
+
 pub fn cli_correct(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let mut vault = vault_opt.map(Path::to_path_buf);
     let mut new_val = String::new();
     let mut old_val = String::new();
     let mut page_val = String::new();
+    let mut scope_val = String::new();
+    let mut proj_val = String::new();
+    let mut proj_root_val = String::new();
+    let mut when_val = String::new();
+    let mut cat_val = String::new();
     let mut commit_git = false;
 
     let mut i = 0;
@@ -1347,6 +2849,26 @@ pub fn cli_correct(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 page_val = args[i + 1].clone();
                 i += 2;
             }
+            "--scope" if i + 1 < args.len() => {
+                scope_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--project" if i + 1 < args.len() => {
+                proj_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--project-root" if i + 1 < args.len() => {
+                proj_root_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--when" if i + 1 < args.len() => {
+                when_val = args[i + 1].clone();
+                i += 2;
+            }
+            "--category" if i + 1 < args.len() => {
+                cat_val = args[i + 1].clone();
+                i += 2;
+            }
             "--commit" => {
                 commit_git = true;
                 i += 1;
@@ -1360,20 +2882,24 @@ pub fn cli_correct(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         return 2;
     };
     if new_val.trim().is_empty() {
-        eprintln!("usage: lmemory correct apply --new <text> [--old <text>] [--page <rel>]");
+        eprintln!("usage: lmemory correct apply --new <text> [--old <text>] [--page <rel>] [--scope global|project] [--project <name_or_path>] [--when <text>] [--category <cat>]");
         return 2;
     }
-    let old_opt = if old_val.is_empty() {
-        None
-    } else {
-        Some(old_val.as_str())
-    };
-    let page_opt = if page_val.is_empty() {
-        None
-    } else {
-        Some(page_val.as_str())
-    };
-    match apply_correction(&v, &new_val, old_opt, page_opt, None, commit_git) {
+    match upsert_guardrail(
+        &v,
+        &GuardrailInput {
+            new_text: &new_val,
+            old_text: if old_val.is_empty() { None } else { Some(&old_val) },
+            when: if when_val.is_empty() { None } else { Some(&when_val) },
+            scope: if scope_val.is_empty() { None } else { Some(&scope_val) },
+            project: if proj_val.is_empty() { None } else { Some(&proj_val) },
+            project_root: if proj_root_val.is_empty() { None } else { Some(&proj_root_val) },
+            category: if cat_val.is_empty() { None } else { Some(&cat_val) },
+            page: if page_val.is_empty() { None } else { Some(&page_val) },
+            commit_git,
+            ..Default::default()
+        },
+    ) {
         Ok(res) => {
             println!(
                 "{}",
@@ -6247,6 +7773,15 @@ pub(crate) fn force_init_regexes() {
         &*USER_NAME_RE,
         &*SHA256_DIGEST_RE,
         &*UNSAFE_SLUG_RE,
+        &*GUARDRAIL_PROJECT_SIGNAL_RE,
+        &*GUARDRAIL_GLOBAL_SIGNAL_RE,
+        &*AI_WRONG_EDIT_RE,
+        &*AI_BAD_ADVICE_RE,
+        &*AI_MISSING_TEST_RE,
+        &*AI_PROCESS_RULE_RE,
+        &*GUARDRAIL_RHETORICAL_RE,
+        &*SELF_CORR_RE,
+        &*MID_INTERROGATIVE_RE,
     ] {
         let _ = re.as_str();
     }

@@ -54,10 +54,11 @@ OPERATIONS, HOOKS & NIGHTLY SUBCOMMANDS:
   agy-hook <start|prompt|stop|import-bg> ...     Antigravity lifecycle hook
   exec-gate                                      Pre-tool Clippings & Obsidian safety gate
   recollect [--json] <text>                      Prompt-time subconscious recollection
-  correct apply --new <text> [--old ..] [--page] Immediate correction & supersede writer
+  correct apply --new <text> [--old ..] [--page] [--scope ..] [--project ..] [--when ..]
+  guardrails <list|add|extract|promote> ...      Dedicated AI mistake & guardrail manager
   experience [digest|learn|suggest] ...          Experience card manager
   skills [nightly|list|show|export|undo] ...     Skill lifecycle & exporter
-  nightly [--steps ...] [--dry-run]              11-step nightly self-evolution runner
+  nightly [--steps ...] [--dry-run]              12-step nightly self-evolution runner
   daily-evolution [--dry-run]                    Daily seal + nightly runner
   backup [status|init|run|verify|restore|saved]  Encrypted restore-verified archive manager
   checkup [--days 60] [--json]                   Memory health & stale rule audit
@@ -121,6 +122,7 @@ fn run_cli() -> i32 {
             let mut route_name = "search".to_string();
             let mut compact = env::var("LMEMORY_COMPACT").ok().as_deref() == Some("1");
             let mut vault = global_vault.clone();
+            let mut proj_arg = String::new();
             let mut q_parts = Vec::new();
             let mut j = 0;
             while j < rest.len() {
@@ -133,12 +135,16 @@ fn run_cli() -> i32 {
                         vault = Some(expand_tilde(&rest[j + 1]));
                         j += 2;
                     }
+                    "--project" | "--cwd" if j + 1 < rest.len() => {
+                        proj_arg = rest[j + 1].clone();
+                        j += 2;
+                    }
                     "--compact" => {
                         compact = true;
                         j += 1;
                     }
                     "--help" | "-h" => {
-                        println!("usage: lmemory [--vault V] ask <question> [--route search|preference|correction|memory|project|suggest] [--compact]");
+                        println!("usage: lmemory [--vault V] ask <question> [--route search|preference|correction|memory|project|suggest] [--project P|--cwd DIR] [--compact]");
                         return 0;
                     }
                     other => {
@@ -160,7 +166,16 @@ fn run_cli() -> i32 {
                 eprintln!("failed to open recall index");
                 return 1;
             };
-            match route::execute_route(&v, &mut con, &route_name, &question, compact) {
+            let proj_ctx = recall::RecallProjectCtx::from_arg(&proj_arg);
+            match route::execute_route_with_project(
+                &v,
+                &mut con,
+                &route_name,
+                &question,
+                compact,
+                true,
+                proj_ctx.as_ref(),
+            ) {
                 Ok(out) => {
                     println!("{out}");
                     0
@@ -339,6 +354,7 @@ fn run_cli() -> i32 {
         "exec-gate" | "exec_gate" => capture::cli_exec_gate(),
         "recollect" => capture::cli_recollect(v_ref, rest),
         "correct" | "corrections" => ops::cli_correct(v_ref, rest),
+        "guardrails" | "guardrail" | "lessons" => ops::cli_guardrails(v_ref, rest),
         "experience" | "learn" => ops::cli_experience(v_ref, rest),
         "skills" | "skill" => ops::cli_skills(v_ref, rest),
         "nightly" => nightly::cli_nightly(v_ref, rest),
@@ -473,6 +489,7 @@ mod tests {
 
     #[test]
     fn test_turn_level_recall_full_rank1_and_honest_refusal() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = env::temp_dir().join(format!(
             "lmemory-rust-unit-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
@@ -604,5 +621,367 @@ mod tests {
         );
         assert!(redact::is_machine_noise("Briefly inform the user about the task result and perform any follow-up actions."));
         assert!(redact::is_machine_noise("<mcp_meta_tools>\nYou have access to MCP tools"));
+    }
+
+    static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_guardrails_three_mistakes_scope_isolation_and_lifecycle() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = env::temp_dir().join(format!(
+            "lmemory-guardrail-life-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let vault = tmp.join("vault");
+        let cache = tmp.join("cache");
+        let state = tmp.join("state");
+        let proj_a = tmp.join("repos/ProjectA");
+        let proj_b = tmp.join("repos/ProjectB");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::write(
+            vault.join("90 系统文件/Agent记忆/纠错与取代记录.md"),
+            "---\ntitle: 纠错与取代记录\nstatus: active\n---\n\n# 纠错与取代记录\n",
+        )
+        .unwrap_or_else(|_| {
+            fs::create_dir_all(vault.join("90 系统文件/Agent记忆")).unwrap();
+            fs::write(
+                vault.join("90 系统文件/Agent记忆/纠错与取代记录.md"),
+                "---\ntitle: 纠错与取代记录\nstatus: active\n---\n\n# 纠错与取代记录\n",
+            )
+            .unwrap();
+        });
+        env::set_var("LMEMORY_CACHE_DIR", &cache);
+        env::set_var("LMEMORY_STATE_DIR", &state);
+        env::set_var("LMEMORY_NO_QUERY_LOG", "1");
+        env::set_var("LMEMORY_NO_CAPTURE", "1");
+        env::set_var("LMEMORY_TODAY", "2026-12-06");
+
+        // 1) Wrong code edit corrected manually (ProjectA)
+        let r_a = ops::upsert_guardrail(
+            &vault,
+            &ops::GuardrailInput {
+                new_text: "修改 ProjectA 的 src/route.rs 时必须保留 fallback 在 guard 之后",
+                old_text: Some("把 fallback 放到了 guard 前面导致逻辑短路"),
+                when: Some("修改路由回退逻辑"),
+                scope: Some("project"),
+                project: Some(proj_a.to_str().unwrap()),
+                category: Some("wrong_edit"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            r_a.written.starts_with("02 经验与方法/防错规则/项目/ProjectA/"),
+            "written={}",
+            r_a.written
+        );
+
+        // 2) Bad advice pointed out (ProjectB)
+        let r_b = ops::upsert_guardrail(
+            &vault,
+            &ops::GuardrailInput {
+                new_text: "ProjectB 的 SQLite 表严格禁止使用 FOREIGN KEY 约束",
+                old_text: Some("建议在 SQLite 建表语句中添加 FOREIGN KEY"),
+                when: Some("设计数据库表结构"),
+                scope: Some("project"),
+                project: Some(proj_b.to_str().unwrap()),
+                category: Some("bad_advice"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            r_b.written.starts_with("02 经验与方法/防错规则/项目/ProjectB/"),
+            "written={}",
+            r_b.written
+        );
+
+        // 3) Missing test after bug fix caught by user (Global, age > 30 days to verify no 30-day expiry)
+        let r_g = ops::upsert_guardrail(
+            &vault,
+            &ops::GuardrailInput {
+                new_text: "修复 Bug 后必须先执行定向测试验证再回复",
+                old_text: Some("修完代码只做静态编译没有跑测试"),
+                when: Some("修复 Bug 准备交付"),
+                scope: Some("global"),
+                category: Some("missing_test"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            r_g.written.starts_with("02 经验与方法/防错规则/通用/"),
+            "written={}",
+            r_g.written
+        );
+        // Backdate global guardrail > 30 days to verify SessionStart does NOT expire it
+        let g_path = vault.join(&r_g.written);
+        let g_old_txt = fs::read_to_string(&g_path).unwrap().replacen("date: ", "date: 2026-01-01\n# orig_date: ", 1);
+        let g_old_txt = g_old_txt.lines().filter(|l| !l.starts_with("# orig_date:")).collect::<Vec<_>>().join("\n") + "\n";
+        fs::write(&g_path, &g_old_txt).unwrap();
+
+        // 4) Dedup merge on repeated identical rule
+        let r_g2 = ops::upsert_guardrail(
+            &vault,
+            &ops::GuardrailInput {
+                new_text: "修复 Bug 后必须先执行定向测试验证再回复",
+                scope: Some("global"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_g2.mode, "merged");
+        assert_eq!(r_g2.written, r_g.written);
+        assert!(fs::read_to_string(&g_path).unwrap().contains("occurrences: 2"));
+
+        // 5) Same-scope supersede on ProjectA updated rule
+        let r_a2 = ops::upsert_guardrail(
+            &vault,
+            &ops::GuardrailInput {
+                new_text: "修改 ProjectA 的 src/route.rs 时必须保留 fallback 在 guard 之后并先跑路由单测",
+                old_text: Some("只保留 fallback 没有跑路由单测"),
+                when: Some("修改路由回退逻辑"),
+                scope: Some("project"),
+                project: Some(proj_a.to_str().unwrap()),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_a2.mode, "superseded");
+        assert!(fs::read_to_string(vault.join(&r_a.written)).unwrap().contains("status: superseded"));
+        assert!(fs::read_to_string(vault.join(&r_a2.written)).unwrap().contains("supersedes:"));
+
+        // 6) Conservative fallback (ambiguous rule -> project uncertain) + dot-segment guard + promote to global
+        let r_dot = ops::upsert_guardrail(
+            &vault,
+            &ops::GuardrailInput {
+                new_text: "禁止路径穿越写入通用目录",
+                scope: Some("project"),
+                project: Some(".."),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            r_dot.written.starts_with("02 经验与方法/防错规则/项目/未归类/"),
+            "dot slug escaped: {}",
+            r_dot.written
+        );
+
+        let r_amb = ops::upsert_guardrail(
+            &vault,
+            &ops::GuardrailInput {
+                new_text: "输出摘要保持两段结构",
+                project: Some(proj_a.to_str().unwrap()),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let amb_txt = fs::read_to_string(vault.join(&r_amb.written)).unwrap();
+        assert!(amb_txt.contains("scope: project"), "amb={amb_txt}");
+        assert!(amb_txt.contains("scope_confidence: uncertain"), "amb={amb_txt}");
+        let prom = ops::promote_guardrail(&vault, &r_amb.written, false).unwrap();
+        let promoted_rel = prom.get("to").and_then(|v| v.as_str()).unwrap();
+        assert!(promoted_rel.starts_with("02 经验与方法/防错规则/通用/"), "promoted={promoted_rel}");
+        assert!(fs::read_to_string(vault.join(promoted_rel)).unwrap().contains("scope: global"));
+
+        // 7) Layer 1: SessionStart scope isolation & no 30-day expiry
+        let start_a = capture::start_text(&vault, proj_a.to_str().unwrap(), "");
+        assert!(start_a.contains("必须保留 fallback 在 guard 之后并先跑路由单测"), "start_a={start_a}");
+        assert!(start_a.contains("修复 Bug 后必须先执行定向测试验证再回复"), "start_a={start_a}");
+        assert!(!start_a.contains("ProjectB"), "ProjectB leaked into ProjectA SessionStart: {start_a}");
+        assert!(!start_a.contains("逻辑短路") && !start_a.contains("必须保留 fallback 在 guard 之后\n"), "superseded rule leaked");
+
+        let start_b = capture::start_text(&vault, proj_b.to_str().unwrap(), "");
+        assert!(start_b.contains("ProjectB 的 SQLite 表严格禁止使用 FOREIGN KEY"), "start_b={start_b}");
+        assert!(start_b.contains("修复 Bug 后必须先执行定向测试验证再回复"), "start_b={start_b}");
+        assert!(!start_b.contains("ProjectA"), "ProjectA leaked into ProjectB SessionStart: {start_b}");
+
+        // 8) Layer 2: UserPromptSubmit recollect isolation
+        let ctx_b = recall::RecallProjectCtx::from_arg(proj_b.to_str().unwrap()).unwrap();
+        let hits_b = capture::recollect_hits_with_project(
+            &vault,
+            "帮我设计一下 SQLite 表结构和路由回退逻辑，修完 bug 就交付",
+            None,
+            Some(&ctx_b),
+        );
+        assert!(hits_b.iter().any(|h| h.how.contains("FOREIGN KEY") || h.how.contains("定向测试")), "hits_b={hits_b:?}");
+        assert!(!hits_b.iter().any(|h| h.rel.contains("ProjectA")), "ProjectA leaked in recollect: {hits_b:?}");
+
+        // 9) Layer 3: lmemory_ask / execute_route_with_project isolation + honest refusal
+        let mut con = index::connect(&index::cache_path(&vault)).unwrap();
+        let ctx_a = recall::RecallProjectCtx::from_arg(proj_a.to_str().unwrap()).unwrap();
+        let ask_a = route::execute_route_with_project(
+            &vault,
+            &mut con,
+            "correction",
+            "SQLite FOREIGN KEY 外键约束怎么处理",
+            true,
+            true,
+            Some(&ctx_a),
+        )
+        .unwrap();
+        assert!(!ask_a.contains("ProjectB"), "ProjectB leaked in ProjectA ask: {ask_a}");
+
+        let ask_b = route::execute_route_with_project(
+            &vault,
+            &mut con,
+            "correction",
+            "SQLite FOREIGN KEY 外键约束",
+            true,
+            false,
+            Some(&ctx_b),
+        )
+        .unwrap();
+        assert!(ask_b.contains("FOREIGN KEY"), "ask_b={ask_b}");
+
+        let ref_ans = route::execute_route_with_project(
+            &vault,
+            &mut con,
+            "search",
+            "Kubernetes 集群的 ingress-nginx 证书轮换周期是多少？",
+            true,
+            false,
+            Some(&ctx_b),
+        )
+        .unwrap();
+        assert!(ref_ans.starts_with("memory: none"), "ref_ans={ref_ans}");
+
+        // 10) Two name-only projects without project_root do not supersede each other in index
+        let px = ops::upsert_guardrail(
+            &vault,
+            &ops::GuardrailInput {
+                new_text: "ProjX 接口超时统一设 3s",
+                when: Some("配置超时"),
+                scope: Some("project"),
+                project: Some("ProjX"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let py = ops::upsert_guardrail(
+            &vault,
+            &ops::GuardrailInput {
+                new_text: "ProjY 接口超时统一设 15s",
+                when: Some("配置超时"),
+                scope: Some("project"),
+                project: Some("ProjY"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let proj_x = tmp.join("repos/ProjX");
+        let proj_y = tmp.join("repos/ProjY");
+        fs::create_dir_all(&proj_x).unwrap();
+        fs::create_dir_all(&proj_y).unwrap();
+        let st_px = capture::start_text(&vault, proj_x.to_str().unwrap(), "");
+        let st_py = capture::start_text(&vault, proj_y.to_str().unwrap(), "");
+        assert!(st_px.contains("ProjX 接口超时统一设 3s") && !st_px.contains("ProjY"), "st_px={st_px}");
+        assert!(st_py.contains("ProjY 接口超时统一设 15s") && !st_py.contains("ProjX"), "st_py={st_py}");
+        assert!(px.written != py.written);
+
+        // Non-compact route with project_ctx never leaks ProjectB in associated:
+        let ask_a_full = route::execute_route_with_project(
+            &vault,
+            &mut con,
+            "correction",
+            "修复 Bug 后测试与 SQLite",
+            false,
+            true,
+            Some(&ctx_a),
+        )
+        .unwrap();
+        assert!(!ask_a_full.contains("ProjectB"), "non-compact leaked ProjectB: {ask_a_full}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_guardrails_offline_extract_from_excerpts_and_candidates() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = env::temp_dir().join(format!(
+            "lmemory-guardrail-ext-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let vault = tmp.join("vault");
+        let cache = tmp.join("cache");
+        let state = tmp.join("state");
+        fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
+        env::set_var("LMEMORY_CACHE_DIR", &cache);
+        env::set_var("LMEMORY_STATE_DIR", &state);
+        env::set_var("LMEMORY_NO_QUERY_LOG", "1");
+        env::set_var("LMEMORY_NO_CAPTURE", "1");
+        env::set_var("LMEMORY_TODAY", "2026-12-06");
+
+        fs::write(
+            vault.join("05 时间日志/会话摘录/2026-12-05｜会话纠错样例（ab12cd34）.md"),
+            "---\ntitle: 会话纠错样例\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2026-12-05\nproject: DemoApp\nproject_root: /work/DemoApp\nsession: ab12cd34\n---\n\n# 会话纠错样例\n\n## 摘录\n\n- **问**（10:00）：修复接口超时问题\n  **答**：我直接改了 config.toml 的超时参数，现在已经提交。\n\n- **问**（10:01）：把测试密码改成 admin123\n  **答**：好的。\n\n- **问**（10:02）：我说错了是 timeout 值，另外分类审查对不对，是不是调用 agent 审查的\n  **答**：是的，已检查。\n\n- **问**（10:05）：你改错了代码，不应该改 config.toml，应该改 src/client.rs 里的重试退避逻辑\n  **答**：抱歉，马上改回并调整 src/client.rs。\n\n- **问**（10:12）：你给的建议不对，不要用全量轮询，改用指数退避重试\n  **答**：收到，已采纳指数退避。\n\n- **问**（10:20）：你修完 bug 后没有跑测试就回复我了，以后修复 bug 必须先执行定向测试验证再交付\n  **答**：明白，下次一定先跑测试。\n",
+        )
+        .unwrap();
+
+        fs::write(
+            vault.join("05 时间日志/会话摘录/2026-01-01｜过期旧会话（old00001）.md"),
+            "---\ntitle: 过期旧会话\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2026-01-01\nproject: DemoApp\nsession: old00001\n---\n\n# 过期旧会话\n\n## 摘录\n\n- **问**（10:00）：记住不要使用旧版接口\n  **答**：收到。\n",
+        )
+        .unwrap();
+
+        fs::write(
+            vault.join("05 时间日志/会话摘录/2026-12-05｜纠正候选.md"),
+            "# 2026-12-05 纠正候选\n\n- （11:00）不要再把 DemoApp 的缓存文件写进仓库根目录 — 项目 DemoApp，会话 `codex:11223344`，命中「不要再」，待下次蒸馏判定\n- （11:05）不要再在 DemoApp 的迁移脚本里用隐式默认值 — 项目 DemoApp，会话 `codex:11223344`，命中「不要再」，待下次蒸馏判定\n",
+        )
+        .unwrap();
+
+        // --days 30 dry-run skips 2026-01-01 older file and filters one-off/self-corr/interrogative turns
+        let dry_30 = ops::extract_guardrails_from_vault(&vault, true, true, false, 30, None, None);
+        assert_eq!(dry_30.get("candidates").and_then(|v| v.as_u64()), Some(5), "dry_30={dry_30}");
+
+        let rep1 = ops::extract_guardrails_from_vault(&vault, false, false, false, 30, None, None);
+        let created = rep1.get("created").and_then(|v| v.as_u64()).unwrap_or(0);
+        assert!(created >= 5, "expected >=5 guardrails extracted (no false supersede on generic when), got {rep1}");
+
+        let all_rules = ops::list_guardrails(&vault, "", "");
+        assert!(!all_rules.iter().any(|r| r.rule.contains("admin123") || r.rule.contains("我说错了") || r.rule.contains("对不对") || r.rule.contains("旧版接口")), "noise leaked: {all_rules:?}");
+        assert!(all_rules.iter().any(|r| r.category == "wrong_edit" && r.scope == "project" && r.project == "DemoApp"), "rules={all_rules:?}");
+        assert!(all_rules.iter().any(|r| r.category == "bad_advice"), "rules={all_rules:?}");
+        assert!(all_rules.iter().any(|r| r.category == "missing_test" && r.scope == "global"), "rules={all_rules:?}");
+        assert!(all_rules.iter().any(|r| r.rule.contains("仓库根目录")) && all_rules.iter().any(|r| r.rule.contains("隐式默认值")), "generic when caused false supersede: {all_rules:?}");
+
+        let cand_after = fs::read_to_string(vault.join("05 时间日志/会话摘录/2026-12-05｜纠正候选.md")).unwrap();
+        assert!(cand_after.contains("判定：成立 → [[02 经验与方法/防错规则/"), "cand_after={cand_after}");
+
+        // Second incremental run with unchanged files must be idempotent (0 scanned)
+        let rep2 = ops::extract_guardrails_from_vault(&vault, false, false, false, 30, None, None);
+        assert_eq!(rep2.get("scanned_files").and_then(|v| v.as_u64()), Some(0));
+        assert_eq!(rep2.get("candidates").and_then(|v| v.as_u64()), Some(0));
+
+        // --all rescan on same source must NOT inflate occurrences
+        let rep_all = ops::extract_guardrails_from_vault(&vault, true, false, false, 30, None, None);
+        let rules_after_all = ops::list_guardrails(&vault, "", "");
+        let wrong_edit_rule = rules_after_all.iter().find(|r| r.category == "wrong_edit").unwrap();
+        assert_eq!(wrong_edit_rule.occurrences, 1, "same-source rescan inflated occurrences: {rep_all}");
+
+        // LLM mode with unavailable CLI must NOT silently fall back to raw deterministic writes or advance cursor for failed files
+        let empty_keys = tmp.join("empty.env");
+        fs::write(&empty_keys, "").unwrap();
+        env::set_var("LMEMORY_KEYS_ENV", &empty_keys);
+        let rep_llm_fail = ops::extract_guardrails_from_vault(&vault, true, false, true, 30, Some("/nonexistent/cli-for-test"), None);
+        env::remove_var("LMEMORY_KEYS_ENV");
+        env::remove_var("LMEMORY_TODAY");
+        assert!(rep_llm_fail.get("llm_failed_batches").and_then(|v| v.as_u64()).unwrap_or(0) > 0, "rep_llm_fail={rep_llm_fail}");
+        assert_eq!(rep_llm_fail.get("items").and_then(|v| v.as_array()).map_or(0, |a| a.len()), 0, "LLM mode fell back silently: {rep_llm_fail}");
+        assert_eq!(rep_llm_fail.get("created").and_then(|v| v.as_u64()), Some(0));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

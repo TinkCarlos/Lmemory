@@ -1131,10 +1131,26 @@ struct DistillDecision {
     ts: String,
 }
 
+#[derive(Clone, Deserialize)]
+struct DistillGuardrail {
+    #[serde(default)]
+    when: String,
+    #[serde(default)]
+    wrong: String,
+    #[serde(default)]
+    rule: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    category: String,
+}
+
 #[derive(Deserialize)]
 struct DistillResponse {
     #[serde(default)]
     decisions: Vec<DistillDecision>,
+    #[serde(default)]
+    guardrails: Vec<DistillGuardrail>,
 }
 
 fn distill_turns_if_requested(
@@ -1146,9 +1162,9 @@ fn distill_turns_if_requested(
     prior_covers: usize,
     cli_opt: Option<&str>,
     model_opt: Option<&str>,
-) -> Result<(String, usize), String> {
+) -> Result<(String, usize, Vec<DistillGuardrail>), String> {
     if turns.len() <= prior_covers {
-        return Ok((prior_digest.to_string(), turns.len()));
+        return Ok((prior_digest.to_string(), turns.len(), Vec::new()));
     }
     let mut bullets: Vec<String> = prior_digest
         .lines()
@@ -1156,6 +1172,7 @@ fn distill_turns_if_requested(
         .filter(|l| l.starts_with("- "))
         .map(String::from)
         .collect();
+    let mut guardrails_out: Vec<DistillGuardrail> = Vec::new();
     let mut covered = prior_covers;
 
     let mut idx = prior_covers;
@@ -1183,7 +1200,7 @@ fn distill_turns_if_requested(
             bullets.join("\n")
         };
         let prompt = format!(
-            "请从以下项目「{}」的真实编程对话分段中提炼「明确拍板的决定」与「改了主意的纠正」，命令、路径、标识符、数字与外文专有术语按原样保留，严格只输出 JSON 对象 {{\"decisions\": [{{\"entity\": \"对象\", \"val\": \"新决定\", \"old\": \"被取代旧做法或空串\", \"ts\": \"HH:MM\"}}]}}（最多 8 条；纯问答/只读核查/未确认建议输出空数组）。\n\n已知前序状态：\n{}\n\n本段对话（第 {}..{} 轮）：\n{}",
+            "请从以下项目「{}」的真实编程对话分段中提炼两类内容：\n1) `decisions`：「明确拍板的决定」与「改了主意的纠正」；\n2) `guardrails`：「AI 犯错被人工纠正/需要改进/需要遵循的防错规则」（包括改错代码被纠正、给出错误建议被指出、修 bug 后没跑测试被发现、以及任何人工明确要求以后遵守的规范）。拿不准是否跨项目通用时 `scope` 必须填 `\"project\"`，仅明确适用于所有项目的通用工程准则填 `\"global\"`。\n命令、路径、标识符、数字与外文专有术语按原样保留，严格只输出 JSON 对象 {{\"decisions\": [{{\"entity\": \"对象\", \"val\": \"新决定\", \"old\": \"被取代旧做法或空串\", \"ts\": \"HH:MM\"}}], \"guardrails\": [{{\"when\": \"触发场景\", \"wrong\": \"AI错误做法\", \"rule\": \"正确做法或规则\", \"scope\": \"project|global\", \"category\": \"wrong_edit|bad_advice|missing_test|process_rule\"}}]}}（每类最多 8 条；无明确内容输出空数组）。\n\n已知前序状态：\n{}\n\n本段对话（第 {}..{} 轮）：\n{}",
             if project.is_empty() { "未命名" } else { project },
             state_ctx,
             start_idx + 1,
@@ -1227,12 +1244,17 @@ fn distill_turns_if_requested(
                             bullets.push(line);
                         }
                     }
+                    for g in parsed.guardrails.into_iter().take(8) {
+                        if !g.rule.trim().is_empty() {
+                            guardrails_out.push(g);
+                        }
+                    }
                 }
                 covered = idx;
             }
             Err(e) => {
                 if covered > prior_covers {
-                    return Ok((bullets.join("\n"), covered));
+                    return Ok((bullets.join("\n"), covered, guardrails_out));
                 }
                 return Err(e);
             }
@@ -1248,7 +1270,7 @@ fn distill_turns_if_requested(
         arrows.extend(plain.into_iter().skip(skip));
         bullets = arrows;
     }
-    Ok((bullets.join("\n"), covered))
+    Ok((bullets.join("\n"), covered, guardrails_out))
 }
 
 fn render_excerpt_page(
@@ -1419,10 +1441,10 @@ fn write_session_day_pages(
     cli_opt: Option<&str>,
     model_opt: Option<&str>,
     dry_run: bool,
-) -> (usize, bool, bool) {
-    // Returns (written_pages_count, distilled_ok, distill_failed)
+) -> (usize, bool, bool, usize) {
+    // Returns (written_pages_count, distilled_ok, distill_failed, guardrails_upserted)
     if day_turns.is_empty() {
-        return (0, false, false);
+        return (0, false, false, 0);
     }
     let day_str = day.format("%Y-%m-%d").to_string();
     let sid_tag = short_sid_tag(&sess.agent, &sess.session_id);
@@ -1456,6 +1478,7 @@ fn write_session_day_pages(
 
     let mut distilled_now = false;
     let mut distill_failed = false;
+    let mut extracted_guardrails: Vec<DistillGuardrail> = Vec::new();
     if do_distill && !dry_run && day_turns.len() >= 2 && digest_covers < day_turns.len() {
         match distill_turns_if_requested(
             vault,
@@ -1467,12 +1490,13 @@ fn write_session_day_pages(
             cli_opt,
             model_opt,
         ) {
-            Ok((new_dig, cov)) => {
+            Ok((new_dig, cov, guards)) => {
                 if !new_dig.is_empty() {
                     digest_body = new_dig;
                     digest_covers = cov;
                     distilled_now = true;
                 }
+                extracted_guardrails = guards;
             }
             Err(err) => {
                 distill_failed = true;
@@ -1510,7 +1534,7 @@ fn write_session_day_pages(
     }
 
     if dry_run {
-        return (chunks.len(), false, false);
+        return (chunks.len(), false, false, 0);
     }
 
     let _ = fs::create_dir_all(folder);
@@ -1571,7 +1595,43 @@ fn write_session_day_pages(
         }
     }
 
-    (written_paths.len(), distilled_now, distill_failed)
+    let mut guardrails_written = 0usize;
+    if !extracted_guardrails.is_empty() {
+        let src_rel = written_paths
+            .first()
+            .and_then(|p| p.strip_prefix(vault).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let src_link = if src_rel.is_empty() {
+            String::new()
+        } else {
+            format!("[[{}]]", src_rel.strip_suffix(".md").unwrap_or(&src_rel))
+        };
+        for g in &extracted_guardrails {
+            if crate::ops::upsert_guardrail(
+                vault,
+                &crate::ops::GuardrailInput {
+                    new_text: g.rule.trim(),
+                    old_text: if g.wrong.trim().is_empty() { None } else { Some(g.wrong.trim()) },
+                    when: if g.when.trim().is_empty() { None } else { Some(g.when.trim()) },
+                    scope: if g.scope.trim().is_empty() { None } else { Some(g.scope.trim()) },
+                    project: if project.is_empty() { None } else { Some(&project) },
+                    project_root: if proj_root.is_empty() { None } else { Some(&proj_root) },
+                    category: if g.category.trim().is_empty() { None } else { Some(g.category.trim()) },
+                    source: Some("lmemory-distill"),
+                    source_ref: if src_link.is_empty() { None } else { Some(&src_link) },
+                    commit_git: false,
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+            {
+                guardrails_written += 1;
+            }
+        }
+    }
+
+    (written_paths.len(), distilled_now, distill_failed, guardrails_written)
 }
 
 fn index_existing_imported_pages(folder: &Path) -> HashMap<(String, String), Vec<PathBuf>> {
@@ -2210,6 +2270,7 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let mut turns_total = 0usize;
     let mut distilled_cnt = 0usize;
     let mut distill_failed_cnt = 0usize;
+    let mut guardrails_cnt = 0usize;
     let mut distill_attempt = 0usize;
     let mut agent_counts: BTreeMap<String, usize> = BTreeMap::new();
     let total_slices = deduped_slices.len();
@@ -2233,7 +2294,7 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 sess.agent, day
             ));
         }
-        let (pw, dist_ok, dist_err) = write_session_day_pages(
+        let (pw, dist_ok, dist_err, gw) = write_session_day_pages(
             &v,
             &folder,
             en,
@@ -2247,6 +2308,7 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             dry_run,
         );
         pages_written += pw;
+        guardrails_cnt += gw;
         if dist_ok {
             distilled_cnt += 1;
         }
@@ -2275,6 +2337,7 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         "agents": agent_counts,
         "distilled": distilled_cnt,
         "distill_failed": distill_failed_cnt,
+        "guardrails": guardrails_cnt,
     });
     println!("{out}");
     0

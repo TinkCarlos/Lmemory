@@ -820,6 +820,48 @@ fn try_historical_quoted_recall(
     })
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RecallProjectCtx {
+    pub project_root: String,
+    pub project_name: String,
+}
+
+impl RecallProjectCtx {
+    pub fn from_arg(raw: &str) -> Option<Self> {
+        let t = raw.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if t.contains('/') || t.contains('\\') || t.starts_with('~') {
+            let root = crate::config::project_root(t);
+            let name = Path::new(&root)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            Some(Self {
+                project_root: root,
+                project_name: name,
+            })
+        } else {
+            Some(Self {
+                project_root: String::new(),
+                project_name: t.to_string(),
+            })
+        }
+    }
+
+    pub fn matches_doc(&self, doc_project: &str, doc_project_root: &str) -> bool {
+        let root_ok = !self.project_root.is_empty()
+            && !doc_project_root.is_empty()
+            && doc_project_root.eq_ignore_ascii_case(&self.project_root);
+        let name_ok = !self.project_name.is_empty()
+            && !doc_project.is_empty()
+            && doc_project.eq_ignore_ascii_case(&self.project_name);
+        root_ok || name_ok
+    }
+}
+
 pub fn recall(
     vault: &Path,
     con: &mut Connection,
@@ -829,6 +871,30 @@ pub fn recall(
     lines_budget: usize,
     refresh_first: bool,
     gate: bool,
+) -> RecallResult {
+    recall_with_project(
+        vault,
+        con,
+        query,
+        scope_rel,
+        limit,
+        lines_budget,
+        refresh_first,
+        gate,
+        None,
+    )
+}
+
+pub fn recall_with_project(
+    vault: &Path,
+    con: &mut Connection,
+    query: &str,
+    scope_rel: &str,
+    limit: usize,
+    lines_budget: usize,
+    refresh_first: bool,
+    gate: bool,
+    project_ctx: Option<&RecallProjectCtx>,
 ) -> RecallResult {
     let stats = if refresh_first {
         index::refresh(vault, con, false).unwrap_or_default()
@@ -1151,12 +1217,12 @@ pub fn recall(
         doc_base_scores.entry(rid).or_insert(tm.turn_score * 0.25);
     }
 
-    // Guarantee active `correction` and `rule` pages are always evaluated (~95 pages total, <0.1ms)
+    // Guarantee active `correction`, `guardrail`, and `rule` pages are always evaluated (~95 pages total, <0.1ms)
     // so short authoritative rules never fall outside `docs_fts LIMIT 90` on broad queries!
     if let Ok(mut rule_stmt) = con.prepare(
         "SELECT rid, name_norm, title_raw FROM docs_meta
          WHERE kb_kind = '' AND tier <> 'dead'
-           AND ((doc_type = 'correction' AND status = 'active') OR tier = 'rule')",
+           AND ((doc_type IN ('correction', 'guardrail') AND status = 'active') OR tier = 'rule')",
     ) {
         if let Ok(rows) = rule_stmt.query_map([], |r| {
             Ok((
@@ -1331,7 +1397,7 @@ pub fn recall(
 
     let mut meta_stmt = con
         .prepare(
-            "SELECT rel, canon_rel, tier, status, doc_type, date, project, title_raw, how, name_norm,
+            "SELECT rel, canon_rel, tier, status, doc_type, scope, date, project, project_root, title_raw, how, name_norm,
                     kb_kind, kb_signals, source_url, is_undistilled
              FROM docs_meta WHERE rid = ?1",
         )
@@ -1352,8 +1418,10 @@ pub fn recall(
             tier,
             status,
             doc_type,
+            doc_scope,
             date,
             project,
+            doc_project_root,
             title_raw,
             how,
             name_norm,
@@ -1376,7 +1444,9 @@ pub fn recall(
                 r.get::<_, String>(10)?,
                 r.get::<_, String>(11)?,
                 r.get::<_, String>(12)?,
-                r.get::<_, i64>(13)? != 0,
+                r.get::<_, String>(13)?,
+                r.get::<_, String>(14)?,
+                r.get::<_, i64>(15)? != 0,
             ))
         }) else {
             continue;
@@ -1384,6 +1454,19 @@ pub fn recall(
 
         if !in_scope(&rel) {
             continue;
+        }
+        // Strict scope isolation for project-scoped guardrails (never leak across projects unless explicitly named)
+        let mut guardrail_matches_ctx = false;
+        if doc_type == "guardrail" && doc_scope == "project" {
+            if let Some(ctx) = project_ctx {
+                let matched = ctx.matches_doc(&project, &doc_project_root);
+                let explicitly_asked = !project.is_empty()
+                    && query.to_lowercase().contains(&project.to_lowercase());
+                if !matched && !explicitly_asked {
+                    continue;
+                }
+                guardrail_matches_ctx = matched;
+            }
         }
         // Skip machine-generated logs unless explicitly scoped
         if scope_clean.is_empty() && status == "generated" {
@@ -1550,6 +1633,9 @@ pub fn recall(
         };
         if doc_type == "correction" && status == "active" {
             tier_mult = tier_mult.max(1.48);
+        }
+        if doc_type == "guardrail" && status == "active" {
+            tier_mult = tier_mult.max(if guardrail_matches_ctx { 1.62 } else { 1.55 });
         }
         if status == "provisional"
             || rel.ends_with("纠正候选.md")
@@ -2330,6 +2416,7 @@ pub fn cli_recall(args: &[String]) -> i32 {
     let mut vault: Option<PathBuf> = None;
     let mut query = String::new();
     let mut scope = String::new();
+    let mut proj_arg = String::new();
     let mut limit = DEFAULT_LIMIT;
     let mut lines = 1usize;
     let mut as_json = false;
@@ -2349,6 +2436,10 @@ pub fn cli_recall(args: &[String]) -> i32 {
             }
             "--scope" if i + 1 < args.len() => {
                 scope = args[i + 1].clone();
+                i += 2;
+            }
+            "--project" | "--cwd" if i + 1 < args.len() => {
+                proj_arg = args[i + 1].clone();
                 i += 2;
             }
             "--limit" if i + 1 < args.len() => {
@@ -2405,7 +2496,8 @@ pub fn cli_recall(args: &[String]) -> i32 {
     if rebuild {
         let _ = index::refresh(&v, &mut con, true);
     }
-    let res = recall(&v, &mut con, &query, &scope, limit, lines, true, true);
+    let proj_ctx = RecallProjectCtx::from_arg(&proj_arg);
+    let res = recall_with_project(&v, &mut con, &query, &scope, limit, lines, true, true, proj_ctx.as_ref());
     if as_json {
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
     } else {

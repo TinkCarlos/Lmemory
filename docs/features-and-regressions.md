@@ -1,6 +1,7 @@
 # Lmemory 现有功能与回归清单
 
 ## 版本记录
+- `v2.2.7-dev / 20261206-guardrails` → `2026-12-06 16:40 +08:00` → 新增 `REG-21`（独立防错规则存储、保守项目归类与提升、同作用域去重合并/取代、`import --distill`/`guardrails extract`/`nightly` 离线提取、三层跨项目隔离与无 30 天过期限制） → 基于本仓库
 - `v2.2.6-dev / 20261202-npx-live-progress` → `2026-12-02 18:43 +08:00` → 新增 `REG-19`（`npx dsh-lmemory` 7 阶段实时进度与 `spawn` 异步流式 `stderr` 读取、Python `import_sessions.py` `--all`/`--distill-max 0`/`--cli`/`recall_index.py --rebuild` 对齐及超时清理） → 基于本仓库
 - `v2.2.5-dev / 20261202-npx-auto-host-vault` → `2026-12-02 15:35 +08:00` → 新增 `REG-18`（`npx dsh-lmemory` 移除记忆库目录提问，改为首个选中工具根目录自动建 `lmemory` 真库、其余选中工具根目录建共享软链，非空目录零破坏与 `LMEMORY_VAULT`/`--vault` 专属覆盖） → 基于本仓库
 - `v2.2.4-dev / 20261202-npx-interactive-installer` → `2026-12-02 12:36 +08:00` → 新增 `REG-17`（零依赖 `npx` 安装器 `bin/lmemory-install.mjs`，覆盖 `realpath` 软链入口、5 端探测多选与 `.lmemory-bak` 备份、管道/TTY 交互输入、`chmod 600` 密钥合并与隔离 `HOME` 实测） → 基于本仓库
@@ -19,11 +20,11 @@
 | `F02` | 多粒度混合检索与拒答门控（`recall`） | 文档级 FTS5 + 问答轮次级 `turns_fts` + 标识符/路径硬锚点 + 归一化字符子串容错（兼容 `1Mde` 等粘连词）+ 新旧冲突裁决 + `asked_only` 只问未答过滤 + 库外锚点缺失诚实拒答；`--compact` 下 Rank #1 展开完整匹配轮次回答（`1000–1200` 字、不因空行截断），Rank #2/#3 保持 `<=160` 字 | 重写升级中（纯 Rust） |
 | `F03` | 本地无脱敏存储与读取 | 默认关闭 `<redacted>` 掩码与机密页路径禁言，完整保存并展示本地对话与笔记原文（`LMEMORY_REDACT=1` 可选兼容开关） | 待实施（纯 Rust） |
 | `F04` | 多端历史会话导入（`import` / `import-claude-mem` / `pi-backfill`） | 原生解析 Claude Code、Codex、Cursor、**Antigravity**、Pi 转录与 `claude-mem`；剥离 `# Files mentioned by the user:` / `<USER_REQUEST>` 包装头，过滤 `<heartbeat>` / `Delegated task node:` / `<hook_prompt>` / `lmemory-llm-*` 机器噪声；支持 `#不记` 清理、分叉会话去重、长回答保留与增量断点蒸馏 | 重写升级中（纯 Rust） |
-| `F05` | MCP 服务（`mcp` stdio & Streamable HTTP） | 支持 `lmemory_ask`、`lmemory_status`、`lmemory_note`、`lmemory_correct`、`lmemory_learn`、`lmemory_skill`、`lmemory_changes`、`lmemory_topics`；紧凑 Schema `<=1500` 字节；HTTP 支持 Bearer/多用户分库、`/healthz`、`/metrics` | 重写升级中（纯 Rust） |
-| `F06` | 宿主生命周期钩子（`capture` / `agy-hook` / `exec-gate` / `recollect`） | 会话启动紧凑注入 `memory_facts`（`<=400` 字）、提问前下意识召回与纠正候选捕获、上下文压缩自动重注入、回合结束异步本地同步、`Clippings` 与 Obsidian 进程保护 | 重写升级中（纯 Rust） |
-| `F07` | 纠错、笔记、经验卡与技能（`correct` / `note` / `experience` / `skills`） | 当场纠错标记 `superseded` 或行内 `⚠ 已改`，记录 `记忆变更记录.md` 与 Git `[lmemory-run]` 可回滚提交；经验卡数字/专名脱钩校验、冷热降权与技能晋升/退役/导出 | 重写升级中（纯 Rust） |
+| `F05` | MCP 服务（`mcp` stdio & Streamable HTTP） | 支持 `lmemory_ask`（含 `project`/`cwd`）、`lmemory_status`、`lmemory_note`、`lmemory_correct`（含 `scope`/`project`/`when`/`category`）、`lmemory_learn`、`lmemory_skill`、`lmemory_changes`、`lmemory_topics`；紧凑 Schema `<=1500` 字节；HTTP 支持 Bearer/多用户分库、`/healthz`、`/metrics` | 已实现并本地验证（纯 Rust） |
+| `F06` | 宿主生命周期钩子（`capture` / `agy-hook` / `exec-gate` / `recollect`） | 会话启动优先注入当前项目 + 通用高频防错规则（无 30 天过期）及 `memory_facts`、提问前按 `cwd` 作用域防错提醒与纠正候选捕获、上下文压缩自动重注入、回合结束异步本地同步、`Clippings` 与 Obsidian 进程保护 | 已实现并本地验证（纯 Rust） |
+| `F07` | 纠错、防错规则、笔记、经验卡与技能（`correct` / `guardrails` / `note` / `experience` / `skills`） | 当场防错落盘至 `02 经验与方法/防错规则/{通用,项目/<proj>}/`、同作用域去重合并与取代、保守项目归类与 `promote` 提升、兼容旧页 `superseded`/`⚠ 已改`、离线提取与 Git `[lmemory-run]` 可回滚提交；经验卡数字/专名脱钩校验、冷热降权与技能晋升/退役/导出 | 已实现并本地验证（纯 Rust） |
 | `F08` | 只读可视化、诊断与演示（`view` / `why` / `doctor` / `demo` / `kb`） | `127.0.0.1` 只读 Web 界面（含 CSP 与 Host 校验）、8 段中英文检索解释、环境自检、无依赖演示与参考资料库管理 | 重写升级中（纯 Rust） |
-| `F09` | 模型通道与夜间 11 步维护（`llm` / `nightly`） | 支持 21 家 HTTP API 与已登录本地 CLI（配额上限 + 连续 2 次失败 15 分钟熔断）、钥匙页自动迁移、夜间 11 步串联及桌面通知、OpenSSL 加密备份与恢复校验 | 重写升级中（纯 Rust） |
+| `F09` | 模型通道与夜间 12 步维护（`llm` / `nightly`） | 支持 21 家 HTTP API 与已登录本地 CLI（配额上限 + 连续 2 次失败 15 分钟熔断）、钥匙页自动迁移、夜间 12 步（含 `extract_guardrails`）串联及桌面通知、OpenSSL 加密备份与恢复校验 | 已实现并本地验证（纯 Rust） |
 
 ---
 
@@ -50,3 +51,4 @@
 | `REG-17` | 缺少一条 `npx` 命令的多端交互安装与历史初始化入口；Node 多段 `readline` 管道读取会丢失后续交互行 | `package.json` 未注册 `bin` 与 `optional` `peerDependenciesMeta`；每题新建并关闭 `readline` 耗尽管道缓冲区 | `node --test tests/test_npx_installer.mjs` 4/4 全绿，`npx --yes --package . dsh-lmemory --yes --dry-run` 与 `scripts/release_pack.sh` 通过 |
 | `REG-18` | `npx dsh-lmemory` 选完工具后仍向用户提问记忆库路径，且未在各工具根目录自动建库/跨端软链；覆盖安装时若不认已有记忆库，会新建空库并把各工具指过去 | `defaultVaultPath()` 回退 `OBSIDIAN_VAULT` / `~/.config/lmemory/vault` / `~/Documents/第二大脑` 且调用 `promptText(t.vaultPrompt)` | `node --test tests/test_npx_installer.mjs` 全绿，隔离 `HOME` 实测交互模式（无目录提问、`.pi/agent/lmemory` 真库、`.codex/lmemory` 软链）、`--yes --dry-run` 以及已有记忆库时沿用（不建空库/软链、不灌模板）测试通过 |
 | `REG-19` | `npx dsh-lmemory` 选完策略后终端长时空白无进度（尤其 Python 回退提炼 100 条或 `0` 不限时无反馈、600s 硬超时，且 `0` 会被切片为 `[:0]` 提炼 0 条） | `bin/lmemory-install.mjs` 无阶段提示且用阻塞 `spawnSync` 吞掉子进程输出；`src/import.rs` 与 `import_sessions.py` 无 `[progress]` 流式输出；Python 缺 `--all`/`--cli`/`recall_index.py --rebuild` 与 `--distill-max 0` 支持 | `node --test tests/test_npx_installer.mjs` 6/6 全绿、`cargo test` 定向通过、Rust 与打包后 Python 回退双链路隔离 `HOME` 实测实时打印 `[1/7]`–`[7/7]` 与 `[progress]` 细项并正常退出 `0` |
+| `REG-21` | AI 改错代码、建议不对、漏跑测试等人工纠正混在普通会话摘录里，跨项目易串扰且 `SessionStart` 30 天后过期 | 缺少独立防错规则目录、缺少 `scope` 隔离过滤及离线抽取流水线，项目级纠错写入共享台账导致跨项目泄露 | `test_guardrails_three_mistakes_scope_isolation_and_lifecycle`、`test_guardrails_offline_extract_from_excerpts_and_candidates` 与 `./target/release/lmemory` CLI/MCP stdio 实跑全部通过（独立落盘、去重取代、三层跨项目隔离、通用规则无 30 天过期、紧凑 Schema `<=1500B`） |

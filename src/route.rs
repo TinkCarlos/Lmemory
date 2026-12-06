@@ -2,7 +2,7 @@ use crate::canonical;
 use crate::config::{env_flag_on, expand_tilde, no_query_log, sha256_hex, state_dir, strict_mode, ROUTES};
 use crate::index;
 use crate::markdown::split_frontmatter;
-use crate::recall::{self, KbHit, RecallResult, COMPACT_LIMIT, DEFAULT_LIMIT};
+use crate::recall::{self, KbHit, RecallProjectCtx, RecallResult, COMPACT_LIMIT, DEFAULT_LIMIT};
 use crate::redact::{is_secret_page, redact};
 use crate::tokenize::{compact_norm, fold_latin};
 use crate::zones;
@@ -19,11 +19,53 @@ pub const RECEIPT_VERSION: &str = "knowledge-route-v2";
 fn scope_for_route(vault: &Path, route: &str) -> String {
     match route {
         "preference" => zones::real(vault, "02 经验与方法/Agent/用户偏好与工作约束.md"),
-        "correction" => zones::real(vault, "90 系统文件/Agent记忆/纠错与取代记录.md"),
+        "correction" => zones::guardrails_rel(vault),
         "memory" => zones::real(vault, "90 系统文件/Agent记忆/可靠记忆索引.md"),
         "project" => zones::real(vault, "01 项目"),
         _ => String::new(),
     }
+}
+
+fn hit_belongs_to_other_project(
+    vault: &Path,
+    rel: &str,
+    query: &str,
+    project_ctx: Option<&RecallProjectCtx>,
+    only_guardrail: bool,
+) -> bool {
+    let Some(ctx) = project_ctx else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(vault.join(rel)) else {
+        return false;
+    };
+    let (meta, _) = split_frontmatter(&raw);
+    let doc_type = meta.get("type").map(String::as_str).unwrap_or("");
+    let doc_scope = meta.get("scope").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    if only_guardrail {
+        if doc_type != "guardrail" || doc_scope != "project" {
+            return false;
+        }
+    } else if doc_scope == "global" {
+        return false;
+    }
+    let doc_proj = meta.get("project").map(String::as_str).unwrap_or("");
+    let doc_root = meta.get("project_root").map(String::as_str).unwrap_or("");
+    if only_guardrail {
+        if ctx.matches_doc(doc_proj, doc_root) {
+            return false;
+        }
+    } else {
+        if doc_proj.is_empty() && doc_root.is_empty() {
+            return false;
+        }
+        if ctx.matches_doc(doc_proj, doc_root) {
+            return false;
+        }
+    }
+    let explicitly_asked = !doc_proj.is_empty()
+        && query.to_lowercase().contains(&doc_proj.to_lowercase());
+    !explicitly_asked
 }
 
 fn log_query(route: &str, query: &str, status: &str, top: &str, conf: &str, pages: &[String]) {
@@ -264,6 +306,18 @@ pub fn execute_route_opts(
     compact: bool,
     refresh_first: bool,
 ) -> Result<String, String> {
+    execute_route_with_project(vault, con, route, query, compact, refresh_first, None)
+}
+
+pub fn execute_route_with_project(
+    vault: &Path,
+    con: &mut Connection,
+    route: &str,
+    query: &str,
+    compact: bool,
+    refresh_first: bool,
+    project_ctx: Option<&RecallProjectCtx>,
+) -> Result<String, String> {
     if route == "status" {
         return Ok(run_status_route(vault));
     }
@@ -321,10 +375,10 @@ pub fn execute_route_opts(
     match canonical::try_lock(vault, query, &alias_rows) {
         Ok(Some(hit)) => {
             let scope_rel = scope_for_route(vault, route);
-            if scope_rel.is_empty()
+            let scope_ok = scope_rel.is_empty()
                 || hit.rel == scope_rel
-                || hit.rel.starts_with(&format!("{scope_rel}/"))
-            {
+                || hit.rel.starts_with(&format!("{scope_rel}/"));
+            if scope_ok && !hit_belongs_to_other_project(vault, &hit.rel, query, project_ctx, true) {
                 let mut out = Vec::new();
                 if compact {
                     out.push("memory: direct".to_string());
@@ -375,7 +429,7 @@ pub fn execute_route_opts(
     let lines_budget = if single_file_scope { 4 } else { 1 };
 
     let mut widened = false;
-    let mut res: RecallResult = recall::recall(
+    let mut res: RecallResult = recall::recall_with_project(
         vault,
         con,
         query,
@@ -384,9 +438,34 @@ pub fn execute_route_opts(
         lines_budget,
         refresh_first,
         true,
+        project_ctx,
     );
+    if route == "correction" && (res.hits.is_empty() || res.confidence == "none") {
+        let legacy_corr = zones::real(vault, "90 系统文件/Agent记忆/纠错与取代记录.md");
+        let legacy_res = recall::recall_with_project(
+            vault,
+            con,
+            query,
+            &legacy_corr,
+            limit,
+            4,
+            false,
+            true,
+            project_ctx,
+        );
+        if !legacy_res.hits.is_empty() && legacy_res.confidence != "none" {
+            res = legacy_res;
+        }
+    }
     if (res.hits.is_empty() || res.confidence == "none") && !scope_rel.is_empty() {
-        let wide_res = recall::recall(vault, con, query, "", limit, 1, false, true);
+        let mut wide_res =
+            recall::recall_with_project(vault, con, query, "", limit, 1, false, true, project_ctx);
+        if route == "correction" && project_ctx.is_some() {
+            wide_res.hits.retain(|h| !hit_belongs_to_other_project(vault, &h.rel, query, project_ctx, false));
+            if wide_res.hits.is_empty() {
+                wide_res.confidence = "none".to_string();
+            }
+        }
         if !wide_res.hits.is_empty() && wide_res.confidence != "none" {
             widened = true;
             res = wide_res;
@@ -394,6 +473,11 @@ pub fn execute_route_opts(
             res.kb = wide_res.kb;
             res.kb_confidence = wide_res.kb_confidence;
         }
+    }
+    if project_ctx.is_some() && !res.assoc.is_empty() {
+        let only_g = route != "correction";
+        res.assoc
+            .retain(|a| !hit_belongs_to_other_project(vault, &a.rel, query, project_ctx, only_g));
     }
 
     let strict = strict_mode(vault);
@@ -710,6 +794,7 @@ pub fn execute_route_opts(
 pub fn cli_route(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let mut vault = vault_opt.map(Path::to_path_buf);
     let mut compact = env::var("LMEMORY_COMPACT").ok().as_deref() == Some("1");
+    let mut proj_arg = String::new();
     let mut pos: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -720,6 +805,10 @@ pub fn cli_route(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             }
             "--vault" if i + 1 < args.len() => {
                 vault = Some(expand_tilde(&args[i + 1]));
+                i += 2;
+            }
+            "--project" | "--cwd" if i + 1 < args.len() => {
+                proj_arg = args[i + 1].clone();
                 i += 2;
             }
             other => {
@@ -756,7 +845,8 @@ pub fn cli_route(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         return 1;
     };
 
-    match execute_route(&v, &mut con, route_name, &query, compact) {
+    let proj_ctx = RecallProjectCtx::from_arg(&proj_arg);
+    match execute_route_with_project(&v, &mut con, route_name, &query, compact, true, proj_ctx.as_ref()) {
         Ok(text) => {
             println!("{text}");
             0

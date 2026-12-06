@@ -36,6 +36,7 @@ use walkdir::WalkDir;
 pub const NIGHTLY_STEPS: &[&str] = &[
     "import_sessions",
     "import_claude_mem",
+    "extract_guardrails",
     "compile_subconscious",
     "learn_mentions",
     "reconsolidate",
@@ -1683,6 +1684,17 @@ fn execute_nightly_step(
             "import_claude_mem" => {
                 json!({"step": step, "state": "dry-run", "chars": 0, "est_tokens": 0, "writes": []})
             }
+            "extract_guardrails" => {
+                let v = ops::extract_guardrails_from_vault(vault, false, true, false, 0, cli_opt, model_opt);
+                json!({
+                    "step": step,
+                    "state": "dry-run",
+                    "chars": 0,
+                    "est_tokens": 0,
+                    "writes": ["02 经验与方法/防错规则/…"],
+                    "detail": v,
+                })
+            }
             "compile_subconscious" => {
                 let v = ops::compile_subconscious_vault(vault, true).unwrap_or_else(|_| json!({}));
                 json!({
@@ -1818,6 +1830,29 @@ fn execute_nightly_step(
             } else {
                 ("ok".to_string(), String::new(), None)
             }
+        }
+        "extract_guardrails" => {
+            let rep = ops::extract_guardrails_from_vault(vault, false, false, true, 0, cli_opt, model_opt);
+            let c = rep.get("created").and_then(|v| v.as_u64()).unwrap_or(0);
+            let m = rep.get("merged").and_then(|v| v.as_u64()).unwrap_or(0);
+            let s = rep.get("superseded").and_then(|v| v.as_u64()).unwrap_or(0);
+            let fail_b = rep.get("llm_failed_batches").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cands = rep.get("candidates").and_then(|v| v.as_u64()).unwrap_or(0);
+            let st = if fail_b == 0 {
+                "ok"
+            } else if c + m + s > 0 {
+                "partial"
+            } else if cands > 0 {
+                "failed"
+            } else {
+                "ok"
+            };
+            let detail = if fail_b > 0 {
+                format!("created={c}, merged={m}, superseded={s}, failed_batches={fail_b}")
+            } else {
+                format!("created={c}, merged={m}, superseded={s}")
+            };
+            (st.to_string(), detail, None)
         }
         "compile_subconscious" => match ops::compile_subconscious_vault(vault, false) {
             Ok(_) => ("ok".to_string(), String::new(), None),

@@ -598,10 +598,14 @@ pub struct ExtractedFact {
     pub hm: String,
     pub rel: String,
     pub line_no: usize,
+    pub scope: String,
+    pub fact_kind: String,
+    pub occurrences: usize,
 }
 
 pub fn extract_facts_from_page(
     rel: &str,
+    canon_rel: &str,
     meta: &BTreeMap<String, String>,
     full_text: &str,
     tier: &str,
@@ -610,9 +614,117 @@ pub fn extract_facts_from_page(
     if tier == "dead" || DEAD_STATUSES.contains(&status.to_lowercase().as_str()) {
         return Vec::new();
     }
+    let doc_type = meta.get("type").map(|s| s.as_str()).unwrap_or("");
     let project_root = meta.get("project_root").cloned().unwrap_or_default();
     let day = meta.get("date").cloned().unwrap_or_default();
-    let is_excerpt = meta.get("type").map(|s| s.as_str()) == Some("session-excerpt");
+
+    if doc_type == "guardrail" {
+        let scope = meta
+            .get("scope")
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if canon_rel.starts_with("02 经验与方法/防错规则/通用/") {
+                    "global".to_string()
+                } else {
+                    "project".to_string()
+                }
+            });
+        let eff_root = if scope == "global" {
+            String::new()
+        } else {
+            project_root
+        };
+        let eff_entity = if scope == "global" {
+            String::new()
+        } else {
+            meta.get("project").cloned().unwrap_or_default()
+        };
+        let occ = meta
+            .get("occurrences")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let mut rule_val = String::new();
+        let mut wrong_val = String::new();
+        let mut rule_line = 1usize;
+        let normalized = full_text.replace("\r\n", "\n");
+        let mut in_fm = normalized.starts_with("---\n");
+        for (idx0, line) in normalized.split('\n').enumerate() {
+            let lno = idx0 + 1;
+            if in_fm {
+                if idx0 > 0 && line.trim() == "---" {
+                    in_fm = false;
+                }
+                continue;
+            }
+            let s = line.trim();
+            if let Some(r) = s
+                .strip_prefix("- 正确规则：")
+                .or_else(|| s.strip_prefix("- Rule:"))
+                .or_else(|| s.strip_prefix("- 现在："))
+                .or_else(|| s.strip_prefix("- Now:"))
+            {
+                if rule_val.is_empty() {
+                    rule_val = r.trim().to_string();
+                    rule_line = lno;
+                }
+            } else if let Some(w) = s
+                .strip_prefix("- 曾犯错误：")
+                .or_else(|| s.strip_prefix("- Mistake:"))
+                .or_else(|| s.strip_prefix("- 原来："))
+                .or_else(|| s.strip_prefix("- Was:"))
+            {
+                if wrong_val.is_empty() {
+                    wrong_val = w.trim().to_string();
+                }
+            }
+        }
+        if rule_val.is_empty() {
+            rule_val = meta
+                .get("how")
+                .cloned()
+                .unwrap_or_default()
+                .trim_start_matches("[通用]")
+                .trim_start_matches("[项目]")
+                .trim_start_matches("[global]")
+                .trim_start_matches("[project]")
+                .trim_start_matches("现在：")
+                .trim()
+                .to_string();
+        }
+        if rule_val.is_empty() {
+            return Vec::new();
+        }
+        let slot_src = meta
+            .get("when")
+            .filter(|s| !s.trim().is_empty())
+            .map(String::as_str)
+            .unwrap_or(&rule_val);
+        let slot_key: String = compact_norm(slot_src).chars().take(24).collect();
+        return vec![ExtractedFact {
+            project_root: eff_root,
+            entity: eff_entity,
+            slot: if slot_key.is_empty() {
+                compact_norm(&rule_val).chars().take(24).collect()
+            } else {
+                slot_key
+            },
+            value: rule_val,
+            old_value: wrong_val,
+            status: "active".to_string(),
+            confidence: "high".to_string(),
+            day,
+            hm: "00:00".to_string(),
+            rel: rel.to_string(),
+            line_no: rule_line,
+            scope,
+            fact_kind: "guardrail".to_string(),
+            occurrences: occ,
+        }];
+    }
+
+    let is_excerpt = doc_type == "session-excerpt";
     let normalized = full_text.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
 
@@ -679,8 +791,11 @@ pub fn extract_facts_from_page(
                 hm,
                 rel: rel.to_string(),
                 line_no: lno,
+                scope: "project".to_string(),
+                fact_kind: "fact".to_string(),
+                occurrences: 1,
             });
-        } else if is_excerpt || meta.get("type").map(|s| s.as_str()) == Some("correction") {
+        } else if is_excerpt || doc_type == "correction" {
             let slot_key: String = compact_norm(bullet).chars().take(24).collect();
             if slot_key.len() >= 4 {
                 out.push(ExtractedFact {
@@ -695,6 +810,9 @@ pub fn extract_facts_from_page(
                     hm: "00:00".to_string(),
                     rel: rel.to_string(),
                     line_no: lno,
+                    scope: "project".to_string(),
+                    fact_kind: "fact".to_string(),
+                    occurrences: 1,
                 });
             }
         }
