@@ -1,11 +1,12 @@
 use crate::config::{cache_dir, state_dir};
+use crate::embed;
 use crate::kb::{classify_page, kb_auto_on, load_kb_config};
 use crate::markdown::{
-    extract_facts_from_page, extract_how, extract_wikilinks, first_heading, parse_page_turns,
-    split_frontmatter, tier_of, ExtractedFact, ParsedTurn,
+    extract_facts_from_page, extract_how, extract_wikilinks, first_heading, parse_page_passages,
+    parse_page_turns, split_frontmatter, tier_of, ExtractedFact, ParsedPassage, ParsedTurn,
 };
 use crate::redact::{is_secret_page, redact};
-use crate::tokenize::{compact_norm, fts_token_stream, tokens};
+use crate::tokenize::{compact_norm, fts_token_stream, subword_tokens, tokens};
 use crate::zones::{self, ZoneTable};
 use chrono::Utc;
 use rayon::prelude::*;
@@ -13,12 +14,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
-pub const SCHEMA_VERSION: &str = "recall-rust-v4";
+pub const SCHEMA_VERSION: &str = "recall-rust-v5";
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct RefreshStats {
@@ -51,20 +53,24 @@ pub fn cache_path(vault: &Path) -> PathBuf {
     dir.join(format!("recall-{}.sqlite", vault_hash12(vault)))
 }
 
+fn sha1_hex16(s: &str) -> String {
+    let mut h = Sha1::new();
+    h.update(s.as_bytes());
+    hex::encode(h.finalize())[..16].to_string()
+}
+
 fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     match err {
         rusqlite::Error::SqliteFailure(e, msg) => {
-            matches!(
-                e.code,
-                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            ) || msg.as_deref().map_or(false, |m| {
-                let low = m.to_lowercase();
-                low.contains("locked") || low.contains("busy")
-            })
+            matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                || msg.as_deref().is_some_and(|m| {
+                    let l = m.to_lowercase();
+                    l.contains("locked") || l.contains("busy")
+                })
         }
         other => {
-            let low = other.to_string().to_lowercase();
-            low.contains("database is locked") || low.contains("database table is locked") || low.contains("busy")
+            let l = other.to_string().to_lowercase();
+            l.contains("locked") || l.contains("busy")
         }
     }
 }
@@ -72,17 +78,11 @@ fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
 fn connect_once(db_path: &Path) -> rusqlite::Result<Connection> {
     let con = Connection::open(db_path)?;
     con.busy_timeout(std::time::Duration::from_millis(15_000))?;
-    // Only request WAL write lock when the database is not already in WAL mode.
-    let cur_mode: String = con
-        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
-        .unwrap_or_default();
+    let cur_mode: String = con.query_row("PRAGMA journal_mode;", [], |r| r.get(0)).unwrap_or_default();
     if !cur_mode.eq_ignore_ascii_case("wal") {
         con.execute_batch("PRAGMA journal_mode = WAL;")?;
     }
-    con.execute_batch(
-        "PRAGMA synchronous = NORMAL;
-         PRAGMA temp_store = MEMORY;",
-    )?;
+    con.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;")?;
     ensure_schema(&con)?;
     Ok(con)
 }
@@ -91,12 +91,11 @@ pub fn connect(db_path: &Path) -> rusqlite::Result<Connection> {
     if let Some(p) = db_path.parent() {
         let _ = fs::create_dir_all(p);
     }
-    const MAX_RETRIES: u64 = 4;
-    let mut attempt: u64 = 0;
+    let mut attempt = 0u64;
     loop {
         match connect_once(db_path) {
             Ok(con) => return Ok(con),
-            Err(err) if is_sqlite_busy(&err) && attempt < MAX_RETRIES => {
+            Err(err) if is_sqlite_busy(&err) && attempt < 4 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100 * attempt));
             }
@@ -106,182 +105,96 @@ pub fn connect(db_path: &Path) -> rusqlite::Result<Connection> {
 }
 
 fn schema_version_matches(con: &Connection) -> rusqlite::Result<bool> {
-    let cur_schema: Option<String> = con
-        .query_row(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'",
-            [],
-            |r| r.get(0),
-        )
+    let has_meta: Option<String> = con
+        .query_row("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'", [], |r| r.get(0))
         .optional()?;
-    if cur_schema.is_some() {
-        let v: Option<String> = con
-            .query_row("SELECT v FROM meta WHERE k='schema'", [], |r| r.get(0))
-            .optional()?;
+    if has_meta.is_some() {
+        let v: Option<String> = con.query_row("SELECT v FROM meta WHERE k='schema'", [], |r| r.get(0)).optional()?;
         return Ok(v.as_deref() == Some(SCHEMA_VERSION));
     }
     Ok(false)
 }
 
-/// Strict zero-foreign-key SQLite schema (per global engineering rule: 数据库设计禁止使用外键约束).
+/// Zero-FK SQLite schema (`recall-rust-v5`) with passages, subwords FTS5, and quantized embeddings.
 fn ensure_schema(con: &Connection) -> rusqlite::Result<()> {
-    // Pure read-only fast path: skip all DDL write locks when schema version is already current.
     if schema_version_matches(con)? {
         return Ok(());
     }
-
     con.execute_batch("BEGIN IMMEDIATE;")?;
     let init_res: rusqlite::Result<()> = (|| {
         if schema_version_matches(con)? {
             return Ok(());
         }
+        for tbl in [
+            "meta", "files", "docs_meta", "docs_fts", "turns", "turns_fts", "passages", "passages_fts",
+            "embeddings", "term_stats", "doc_terms", "memory_facts", "edges", "names", "cocite", "origin",
+        ] {
+            con.execute_batch(&format!("DROP TABLE IF EXISTS {tbl};"))?;
+        }
         con.execute_batch(
-            "DROP TABLE IF EXISTS meta;
-             DROP TABLE IF EXISTS files;
-             DROP TABLE IF EXISTS docs_meta;
-             DROP TABLE IF EXISTS docs_fts;
-             DROP TABLE IF EXISTS turns;
-             DROP TABLE IF EXISTS turns_fts;
-             DROP TABLE IF EXISTS term_stats;
-             DROP TABLE IF EXISTS doc_terms;
-             DROP TABLE IF EXISTS memory_facts;
-             DROP TABLE IF EXISTS edges;
-             DROP TABLE IF EXISTS names;
-             DROP TABLE IF EXISTS cocite;
-             DROP TABLE IF EXISTS origin;",
+            "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE files (rel TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, rid INTEGER NOT NULL);
+             CREATE TABLE docs_meta (
+                rid INTEGER PRIMARY KEY, rel TEXT NOT NULL UNIQUE, canon_rel TEXT NOT NULL,
+                tier TEXT NOT NULL, status TEXT NOT NULL, doc_type TEXT NOT NULL, scope TEXT NOT NULL,
+                date TEXT NOT NULL, project TEXT NOT NULL, project_root TEXT NOT NULL, session_id TEXT NOT NULL,
+                title_raw TEXT NOT NULL, how TEXT NOT NULL, name_norm TEXT NOT NULL,
+                kb_kind TEXT NOT NULL, kb_signals TEXT NOT NULL, source_url TEXT NOT NULL, is_undistilled INTEGER NOT NULL
+             );
+             CREATE VIRTUAL TABLE docs_fts USING fts5 (title, triggers, body, tokenize = 'unicode61');
+             CREATE TABLE turns (
+                turn_id INTEGER PRIMARY KEY, rid INTEGER NOT NULL, turn_idx INTEGER NOT NULL,
+                day TEXT NOT NULL, hm TEXT NOT NULL, project TEXT NOT NULL,
+                ask_raw TEXT NOT NULL, ans_raw TEXT NOT NULL, ask_norm TEXT NOT NULL,
+                ask_line INTEGER NOT NULL, ans_line INTEGER NOT NULL, is_refusal INTEGER NOT NULL, is_digest INTEGER NOT NULL
+             );
+             CREATE INDEX idx_turns_rid ON turns(rid);
+             CREATE INDEX idx_turns_ask_norm ON turns(ask_norm);
+             CREATE VIRTUAL TABLE turns_fts USING fts5 (ask_toks, ans_toks, tokenize = 'unicode61');
+             CREATE TABLE passages (
+                passage_id INTEGER PRIMARY KEY, rid INTEGER NOT NULL, unit_kind TEXT NOT NULL,
+                turn_idx INTEGER NOT NULL, line_start INTEGER NOT NULL, line_end INTEGER NOT NULL,
+                heading TEXT NOT NULL, text_raw TEXT NOT NULL, text_norm TEXT NOT NULL,
+                is_refusal INTEGER NOT NULL, day TEXT NOT NULL, project TEXT NOT NULL
+             );
+             CREATE INDEX idx_passages_rid ON passages(rid);
+             CREATE VIRTUAL TABLE passages_fts USING fts5 (heading, body, subwords, tokenize = 'unicode61');
+             CREATE TABLE embeddings (
+                unit_kind TEXT NOT NULL, unit_id INTEGER NOT NULL, rid INTEGER NOT NULL,
+                model TEXT NOT NULL, content_hash TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL,
+                PRIMARY KEY (unit_kind, unit_id)
+             );
+             CREATE INDEX idx_emb_rid ON embeddings(rid);
+             CREATE TABLE doc_terms (rid INTEGER NOT NULL, term TEXT NOT NULL, in_title INTEGER NOT NULL, PRIMARY KEY (rid, term)) WITHOUT ROWID;
+             CREATE INDEX idx_doc_terms_term ON doc_terms(term);
+             CREATE TABLE term_stats (term TEXT PRIMARY KEY, df INTEGER NOT NULL);
+             CREATE TABLE memory_facts (
+                fact_id INTEGER PRIMARY KEY AUTOINCREMENT, project_root TEXT NOT NULL, entity TEXT NOT NULL,
+                slot TEXT NOT NULL, value TEXT NOT NULL, old_value TEXT NOT NULL,
+                supersedes_id INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, confidence TEXT NOT NULL,
+                day TEXT NOT NULL, hm TEXT NOT NULL, rel TEXT NOT NULL, line_no INTEGER NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'project', fact_kind TEXT NOT NULL DEFAULT 'fact',
+                occurrences INTEGER NOT NULL DEFAULT 1, aliases TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX idx_facts_proj ON memory_facts(project_root, status, day DESC);
+             CREATE INDEX idx_facts_guardrail ON memory_facts(fact_kind, scope, project_root, status);
+             CREATE TABLE edges (rel TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL);
+             CREATE INDEX idx_edges_rel ON edges(rel);
+             CREATE INDEX idx_edges_kind_key ON edges(kind, key);
+             CREATE TABLE names (key TEXT NOT NULL, rel TEXT NOT NULL);
+             CREATE INDEX idx_names_key ON names(key);
+             CREATE TABLE cocite (a TEXT NOT NULL, b TEXT NOT NULL, w REAL NOT NULL, PRIMARY KEY (a, b));
+             CREATE TABLE origin (rel TEXT PRIMARY KEY, dir TEXT NOT NULL, score REAL NOT NULL, why TEXT NOT NULL, hard TEXT NOT NULL);",
         )?;
-
-        con.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (
-                k TEXT PRIMARY KEY,
-                v TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS files (
-                rel TEXT PRIMARY KEY,
-                mtime_ns INTEGER NOT NULL,
-                size INTEGER NOT NULL,
-                rid INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS docs_meta (
-                rid INTEGER PRIMARY KEY,
-                rel TEXT NOT NULL UNIQUE,
-                canon_rel TEXT NOT NULL,
-                tier TEXT NOT NULL,
-                status TEXT NOT NULL,
-                doc_type TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                date TEXT NOT NULL,
-                project TEXT NOT NULL,
-                project_root TEXT NOT NULL,
-                session_id TEXT NOT NULL,
-                title_raw TEXT NOT NULL,
-                how TEXT NOT NULL,
-                name_norm TEXT NOT NULL,
-                kb_kind TEXT NOT NULL,
-                kb_signals TEXT NOT NULL,
-                source_url TEXT NOT NULL,
-                is_undistilled INTEGER NOT NULL
-             );
-             CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5 (
-                title,
-                triggers,
-                body,
-                tokenize = 'unicode61'
-             );
-             CREATE TABLE IF NOT EXISTS turns (
-                turn_id INTEGER PRIMARY KEY,
-                rid INTEGER NOT NULL,
-                turn_idx INTEGER NOT NULL,
-                day TEXT NOT NULL,
-                hm TEXT NOT NULL,
-                project TEXT NOT NULL,
-                ask_raw TEXT NOT NULL,
-                ans_raw TEXT NOT NULL,
-                ask_norm TEXT NOT NULL,
-                ask_line INTEGER NOT NULL,
-                ans_line INTEGER NOT NULL,
-                is_refusal INTEGER NOT NULL,
-                is_digest INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_turns_rid ON turns(rid);
-             CREATE INDEX IF NOT EXISTS idx_turns_ask_norm ON turns(ask_norm);
-             CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5 (
-                ask_toks,
-                ans_toks,
-                tokenize = 'unicode61'
-             );
-             CREATE TABLE IF NOT EXISTS doc_terms (
-                rid INTEGER NOT NULL,
-                term TEXT NOT NULL,
-                in_title INTEGER NOT NULL,
-                PRIMARY KEY (rid, term)
-             ) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS idx_doc_terms_term ON doc_terms(term);
-             CREATE TABLE IF NOT EXISTS term_stats (
-                term TEXT PRIMARY KEY,
-                df INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS memory_facts (
-                fact_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_root TEXT NOT NULL,
-                entity TEXT NOT NULL,
-                slot TEXT NOT NULL,
-                value TEXT NOT NULL,
-                old_value TEXT NOT NULL,
-                supersedes_id INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL,
-                confidence TEXT NOT NULL,
-                day TEXT NOT NULL,
-                hm TEXT NOT NULL,
-                rel TEXT NOT NULL,
-                line_no INTEGER NOT NULL,
-                scope TEXT NOT NULL DEFAULT 'project',
-                fact_kind TEXT NOT NULL DEFAULT 'fact',
-                occurrences INTEGER NOT NULL DEFAULT 1
-             );
-             CREATE INDEX IF NOT EXISTS idx_facts_proj ON memory_facts(project_root, status, day DESC);
-             CREATE INDEX IF NOT EXISTS idx_facts_guardrail ON memory_facts(fact_kind, scope, project_root, status);
-             CREATE TABLE IF NOT EXISTS edges (
-                rel TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                key TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_edges_rel ON edges(rel);
-             CREATE INDEX IF NOT EXISTS idx_edges_kind_key ON edges(kind, key);
-             CREATE TABLE IF NOT EXISTS names (
-                key TEXT NOT NULL,
-                rel TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_names_key ON names(key);
-             CREATE TABLE IF NOT EXISTS cocite (
-                a TEXT NOT NULL,
-                b TEXT NOT NULL,
-                w REAL NOT NULL,
-                PRIMARY KEY (a, b)
-             );
-             CREATE TABLE IF NOT EXISTS origin (
-                rel TEXT PRIMARY KEY,
-                dir TEXT NOT NULL,
-                score REAL NOT NULL,
-                why TEXT NOT NULL,
-                hard TEXT NOT NULL
-             );",
-        )?;
-        con.execute(
-            "INSERT OR REPLACE INTO meta(k, v) VALUES ('schema', ?1)",
-            params![SCHEMA_VERSION],
-        )?;
+        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('schema', ?1)", params![SCHEMA_VERSION])?;
         Ok(())
     })();
     match init_res {
         Ok(()) => con.execute_batch("COMMIT;"),
-        Err(e) => {
-            let _ = con.execute_batch("ROLLBACK;");
-            Err(e)
-        }
+        Err(e) => { let _ = con.execute_batch("ROLLBACK;"); Err(e) }
     }
 }
 
-#[derive(Debug)]
 struct ScannedFile {
     rel: String,
     path: PathBuf,
@@ -289,32 +202,16 @@ struct ScannedFile {
     size: i64,
 }
 
-#[derive(Debug)]
 struct ParsedDoc {
-    rel: String,
-    canon_rel: String,
-    mtime_ns: i64,
-    size: i64,
-    tier: String,
-    status: String,
-    doc_type: String,
-    scope: String,
-    date: String,
-    project: String,
-    project_root: String,
-    session_id: String,
-    title_raw: String,
-    how: String,
-    name_norm: String,
-    kb_kind: String,
-    kb_signals: String,
-    source_url: String,
-    is_undistilled: bool,
-    fts_title: String,
-    fts_triggers: String,
-    fts_body: String,
+    rel: String, canon_rel: String, mtime_ns: i64, size: i64,
+    tier: String, status: String, doc_type: String, scope: String,
+    date: String, project: String, project_root: String, session_id: String,
+    title_raw: String, how: String, name_norm: String,
+    kb_kind: String, kb_signals: String, source_url: String, is_undistilled: bool,
+    fts_title: String, fts_triggers: String, fts_body: String,
     unique_terms: Vec<(String, bool)>,
     turns: Vec<(ParsedTurn, String, String)>,
+    passages: Vec<(ParsedPassage, String, String, String)>, // (passage, fts_head, fts_body, fts_subwords)
     edges: Vec<(&'static str, String)>,
     name_keys: Vec<String>,
     facts: Vec<ExtractedFact>,
@@ -337,9 +234,7 @@ pub fn page_card_hashes(bytes: &[u8]) -> HashSet<String> {
     out.insert(hex::encode(h1.finalize())[..16].to_string());
     if let Ok(text) = std::str::from_utf8(bytes) {
         let (_, body) = split_frontmatter(text);
-        let mut h2 = Sha1::new();
-        h2.update(body.trim().as_bytes());
-        out.insert(hex::encode(h2.finalize())[..16].to_string());
+        out.insert(sha1_hex16(body.trim()));
     }
     out
 }
@@ -347,47 +242,26 @@ pub fn page_card_hashes(bytes: &[u8]) -> HashSet<String> {
 pub fn load_answer_cards_map(vault: &Path) -> HashMap<String, Vec<AnswerCard>> {
     let mut map: HashMap<String, Vec<AnswerCard>> = HashMap::new();
     let sys_dir = zones::path(vault, "90 系统文件");
-    if !sys_dir.is_dir() {
-        return map;
-    }
+    if !sys_dir.is_dir() { return map; }
     for e in WalkDir::new(sys_dir).max_depth(2).into_iter().flatten() {
-        if !e.file_type().is_file() {
+        let name = e.file_name().to_string_lossy();
+        if !e.file_type().is_file() || !name.starts_with("下意识问答") || !name.ends_with(".jsonl") {
             continue;
         }
-        let name = e.file_name().to_string_lossy();
-        if name.starts_with("下意识问答") && name.ends_with(".jsonl") {
-            if let Ok(raw) = fs::read_to_string(e.path()) {
-                for line in raw.lines() {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                        if v.get("empty").and_then(|x| x.as_bool()) == Some(true) {
-                            continue;
-                        }
-                        if let (Some(rel), Some(sha), Some(q), Some(a)) = (
-                            v.get("rel").and_then(|x| x.as_str()),
-                            v.get("sha").and_then(|x| x.as_str()),
-                            v.get("q").and_then(|x| x.as_str()),
-                            v.get("a").and_then(|x| x.as_str()),
-                        ) {
-                            let alts = v
-                                .get("alts")
-                                .and_then(|x| x.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|item| item.as_str().map(str::trim))
-                                        .filter(|s| !s.is_empty())
-                                        .map(String::from)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let real_rel = zones::real(vault, rel);
-                            map.entry(real_rel).or_default().push(AnswerCard {
-                                sha: sha.to_string(),
-                                q: q.to_string(),
-                                alts,
-                                a: a.to_string(),
-                            });
-                        }
-                    }
+        if let Ok(raw) = fs::read_to_string(e.path()) {
+            for line in raw.lines() {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue; };
+                if v.get("empty").and_then(|x| x.as_bool()) == Some(true) { continue; }
+                if let (Some(rel), Some(sha), Some(q), Some(a)) = (
+                    v.get("rel").and_then(|x| x.as_str()), v.get("sha").and_then(|x| x.as_str()),
+                    v.get("q").and_then(|x| x.as_str()), v.get("a").and_then(|x| x.as_str()),
+                ) {
+                    let alts = v.get("alts").and_then(|x| x.as_array()).map(|arr| {
+                        arr.iter().filter_map(|i| i.as_str().map(str::trim)).filter(|s| !s.is_empty()).map(String::from).collect()
+                    }).unwrap_or_default();
+                    map.entry(zones::real(vault, rel)).or_default().push(AnswerCard {
+                        sha: sha.to_string(), q: q.to_string(), alts, a: a.to_string(),
+                    });
                 }
             }
         }
@@ -397,35 +271,21 @@ pub fn load_answer_cards_map(vault: &Path) -> HashMap<String, Vec<AnswerCard>> {
 
 fn load_trigger_overlays(vault: &Path) -> HashMap<String, Vec<String>> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    // 1. Canonical sources PSV
     for row in crate::canonical::load_rows(vault) {
-        let entry = map.entry(row.rel).or_default();
-        for a in row.aliases {
-            entry.push(a);
-        }
+        map.entry(row.rel).or_default().extend(row.aliases);
     }
-    // 2. Any `下意识触发词*.psv` under `90 系统文件`
     let sys_dir = zones::path(vault, "90 系统文件");
     if sys_dir.is_dir() {
         for e in WalkDir::new(sys_dir).into_iter().flatten() {
-            if !e.file_type().is_file() {
+            let fname = e.file_name().to_string_lossy();
+            if !e.file_type().is_file() || !fname.starts_with("下意识触发词") || !fname.ends_with(".psv") {
                 continue;
             }
-            let fname = e.file_name().to_string_lossy();
-            if fname.starts_with("下意识触发词") && fname.ends_with(".psv") {
-                if let Ok(raw) = fs::read_to_string(e.path()) {
-                    for line in raw.lines() {
-                        let s = line.trim();
-                        if s.is_empty() || s.starts_with('#') {
-                            continue;
-                        }
-                        if let Some((r, words)) = s.split_once('|') {
-                            let real_rel = zones::real(vault, r.trim());
-                            let entry = map.entry(real_rel).or_default();
-                            for w in words.split(';').map(str::trim).filter(|w| !w.is_empty()) {
-                                entry.push(w.to_string());
-                            }
-                        }
+            if let Ok(raw) = fs::read_to_string(e.path()) {
+                for line in raw.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+                    if let Some((r, words)) = line.split_once('|') {
+                        let entry = map.entry(zones::real(vault, r.trim())).or_default();
+                        entry.extend(words.split(';').map(str::trim).filter(|w| !w.is_empty()).map(String::from));
                     }
                 }
             }
@@ -436,49 +296,20 @@ fn load_trigger_overlays(vault: &Path) -> HashMap<String, Vec<String>> {
 
 fn scan_vault_files(vault: &Path) -> Vec<ScannedFile> {
     let mut files = Vec::new();
-    for entry in WalkDir::new(vault)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let name = e.file_name().to_string_lossy();
-            if name.starts_with('.') {
-                return false;
-            }
-            !matches!(
-                name.as_ref(),
-                "迁移备份" | "node_modules" | "target" | "__pycache__"
-            )
-        })
-        .flatten()
-    {
-        if !entry.file_type().is_file() {
+    for entry in WalkDir::new(vault).follow_links(false).into_iter().filter_entry(|e| {
+        if e.depth() == 0 { return true; }
+        let name = e.file_name().to_string_lossy();
+        !name.starts_with('.') && !matches!(name.as_ref(), "迁移备份" | "node_modules" | "target" | "__pycache__")
+    }).flatten() {
+        if !entry.file_type().is_file() || entry.path().extension().and_then(|s| s.to_str()) != Some("md") {
             continue;
         }
-        if entry.path().extension().and_then(|s| s.to_str()) != Some("md") {
-            continue;
-        }
-        let Ok(rel_path) = entry.path().strip_prefix(vault) else {
-            continue;
-        };
-        let rel = rel_path.to_string_lossy().replace('\\', "/");
-        let Ok(md) = entry.metadata() else {
-            continue;
-        };
-        let mtime_ns = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        let size = md.len() as i64;
+        let Ok(rel_path) = entry.path().strip_prefix(vault) else { continue; };
+        let Ok(md) = entry.metadata() else { continue; };
+        let mtime_ns = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i64).unwrap_or(0);
         files.push(ScannedFile {
-            rel,
-            path: entry.path().to_path_buf(),
-            mtime_ns,
-            size,
+            rel: rel_path.to_string_lossy().replace('\\', "/"),
+            path: entry.path().to_path_buf(), mtime_ns, size: md.len() as i64,
         });
     }
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -486,13 +317,8 @@ fn scan_vault_files(vault: &Path) -> Vec<ScannedFile> {
 }
 
 fn parse_one_file(
-    sf: &ScannedFile,
-    vault: &Path,
-    ztable: &ZoneTable,
-    kb_cfg: &crate::kb::KbConfig,
-    auto_kb: bool,
-    trig_overlays: &HashMap<String, Vec<String>>,
-    cards_map: &HashMap<String, Vec<AnswerCard>>,
+    sf: &ScannedFile, vault: &Path, ztable: &ZoneTable, kb_cfg: &crate::kb::KbConfig,
+    auto_kb: bool, trig_overlays: &HashMap<String, Vec<String>>, cards_map: &HashMap<String, Vec<AnswerCard>>,
 ) -> Option<ParsedDoc> {
     let raw_bytes = fs::read(&sf.path).ok()?;
     let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
@@ -504,62 +330,29 @@ fn parse_one_file(
     let date = meta.get("date").cloned().unwrap_or_default();
     let project = meta.get("project").cloned().unwrap_or_default();
     let project_root = meta.get("project_root").cloned().unwrap_or_default();
-    let scope = meta
-        .get("scope")
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if canon_rel.starts_with("02 经验与方法/防错规则/通用/") {
-                "global".to_string()
-            } else if canon_rel.starts_with("02 经验与方法/防错规则/项目/") || !project_root.is_empty() {
-                "project".to_string()
-            } else {
-                String::new()
-            }
-        });
+    let scope = meta.get("scope").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        if canon_rel.starts_with("02 经验与方法/防错规则/通用/") { "global".into() }
+        else if canon_rel.starts_with("02 经验与方法/防错规则/项目/") || !project_root.is_empty() { "project".into() }
+        else { String::new() }
+    });
     let session_id = meta.get("session").cloned().unwrap_or_default();
-
-    let stem = Path::new(&sf.rel)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&sf.rel);
-    let title_raw = meta
-        .get("title")
-        .filter(|s| !s.trim().is_empty())
-        .cloned()
-        .unwrap_or_else(|| {
-            let h = first_heading(body);
-            if h.is_empty() {
-                stem.to_string()
-            } else {
-                h
-            }
-        });
-    let how = extract_how(&canon_rel, &meta, body, ztable.lang);
+    let stem = Path::new(&sf.rel).file_stem().and_then(|s| s.to_str()).unwrap_or(&sf.rel);
+    let title_raw = meta.get("title").filter(|s| !s.trim().is_empty()).cloned()
+        .unwrap_or_else(|| { let h = first_heading(body); if h.is_empty() { stem.to_string() } else { h } });
+    let how = extract_how(&canon_rel, &meta, body, &ztable.lang);
     let name_norm = compact_norm(&format!("{stem} {title_raw}"));
-    let (kb_kind, kb_signals, origin_score, source_url) =
-        classify_page(vault, kb_cfg, auto_kb, &sf.rel, &canon_rel, &meta, body);
-
+    let (kb_kind, kb_signals, origin_score, source_url) = classify_page(vault, kb_cfg, auto_kb, &sf.rel, &canon_rel, &meta, body);
     let secret = is_secret_page(&canon_rel, &meta);
     let is_undistilled = doc_type == "session-excerpt"
-        && (how.contains("还没提炼")
-            || how.contains("not distilled yet")
-            || status == "还没提炼"
+        && (how.contains("还没提炼") || how.contains("not distilled yet") || status == "还没提炼"
             || (!meta.contains_key("digest_turns") && !raw_text.contains("## 定了什么")));
 
     let mut trigger_parts = Vec::new();
-    if let Some(tt) = meta.get("topic_terms") {
-        trigger_parts.push(tt.clone());
+    for k in ["topic_terms", "aliases"] {
+        if let Some(v) = meta.get(k) { trigger_parts.push(v.clone()); }
     }
-    if let Some(al) = meta.get("aliases") {
-        trigger_parts.push(al.clone());
-    }
-    if !project.is_empty() {
-        trigger_parts.push(project.clone());
-    }
-    if let Some(ov) = trig_overlays.get(&sf.rel) {
-        trigger_parts.extend(ov.iter().cloned());
-    }
+    if !project.is_empty() { trigger_parts.push(project.clone()); }
+    if let Some(ov) = trig_overlays.get(&sf.rel) { trigger_parts.extend(ov.iter().cloned()); }
     if !secret {
         if let Some(cards) = cards_map.get(&sf.rel) {
             let hashes = page_card_hashes(&raw_bytes);
@@ -571,127 +364,67 @@ fn parse_one_file(
             }
         }
     }
-
     let fts_title = fts_token_stream(&format!("{stem} {title_raw}"));
     let fts_triggers = fts_token_stream(&trigger_parts.join(" "));
-    let fts_body = if secret {
-        String::new()
-    } else {
-        fts_token_stream(&redact(body))
-    };
+    let fts_body = if secret { String::new() } else { fts_token_stream(&redact(body)) };
 
-    // Unique terms for fast DF & title-hit lookup (only live personal memory pages contribute to DF)
-    let mut title_set: HashSet<String> = tokens(&format!("{stem} {title_raw} {}", trigger_parts.join(" ")))
-        .into_iter()
-        .collect();
     let mut all_terms: HashMap<String, bool> = HashMap::new();
-    for t in title_set.drain() {
+    for t in tokens(&format!("{stem} {title_raw} {}", trigger_parts.join(" "))) {
         all_terms.insert(t, true);
     }
     if !secret {
-        for t in tokens(body) {
-            all_terms.entry(t).or_insert(false);
-        }
+        for t in tokens(body) { all_terms.entry(t).or_insert(false); }
     }
     let unique_terms: Vec<(String, bool)> = all_terms.into_iter().collect();
 
-    let turns = if secret {
-        Vec::new()
-    } else {
-        parse_page_turns(&meta, &raw_text)
-            .into_iter()
-            .map(|pt| {
-                let ask_t = fts_token_stream(&format!("{} {}", project, pt.ask_raw));
-                let ans_t = fts_token_stream(&pt.ans_raw);
-                (pt, ask_t, ans_t)
-            })
-            .collect()
+    let raw_turns = if secret { Vec::new() } else { parse_page_turns(&meta, &raw_text) };
+    let passages = if secret { Vec::new() } else {
+        parse_page_passages(&meta, &raw_text, &raw_turns).into_iter().map(|pp| {
+            let fh = fts_token_stream(&format!("{} {}", project, pp.heading));
+            let fb = fts_token_stream(&pp.text_raw);
+            let fsub = subword_tokens(&format!("{} {}", pp.heading, pp.text_raw)).join(" ");
+            (pp, fh, fb, fsub)
+        }).collect()
     };
+    let turns = raw_turns.into_iter().map(|pt| {
+        let ask_t = fts_token_stream(&format!("{} {}", project, pt.ask_raw));
+        let ans_t = fts_token_stream(&pt.ans_raw);
+        (pt, ask_t, ans_t)
+    }).collect();
 
-    // Graph edges & name keys
     let mut edges = Vec::new();
-    if !session_id.is_empty() {
-        edges.push(("session", session_id.clone()));
-    }
-    if date.len() == 10 {
-        edges.push(("day", date.clone()));
-    }
+    if !session_id.is_empty() { edges.push(("session", session_id.clone())); }
+    if date.len() == 10 { edges.push(("day", date.clone())); }
     for key_name in ["supersedes", "replaces", "superseded_by", "replaced_by"] {
         if let Some(val) = meta.get(key_name) {
-            for target in extract_wikilinks(val) {
-                edges.push(("supersedes", compact_norm(&target)));
-            }
+            for target in extract_wikilinks(val) { edges.push(("supersedes", compact_norm(&target))); }
             for raw_item in val.split(';') {
-                let clean = raw_item
-                    .trim()
-                    .trim_start_matches("[[")
-                    .trim_end_matches("]]")
-                    .trim();
-                if !clean.is_empty() {
-                    edges.push(("supersedes", compact_norm(clean)));
-                }
+                let clean = raw_item.trim().trim_start_matches("[[").trim_end_matches("]]").trim();
+                if !clean.is_empty() { edges.push(("supersedes", compact_norm(clean))); }
             }
         }
     }
     if !secret {
-        for wl in extract_wikilinks(body) {
-            edges.push(("link", compact_norm(&wl)));
-        }
+        for wl in extract_wikilinks(body) { edges.push(("link", compact_norm(&wl))); }
     }
-    edges.sort();
-    edges.dedup();
+    edges.sort(); edges.dedup();
 
     let mut name_keys = vec![
-        compact_norm(&sf.rel),
-        compact_norm(sf.rel.trim_end_matches(".md")),
-        compact_norm(stem),
-        compact_norm(&title_raw),
+        compact_norm(&sf.rel), compact_norm(sf.rel.trim_end_matches(".md")),
+        compact_norm(stem), compact_norm(&title_raw),
     ];
-    name_keys.retain(|k| !k.is_empty());
-    name_keys.sort();
-    name_keys.dedup();
+    name_keys.retain(|k| !k.is_empty()); name_keys.sort(); name_keys.dedup();
 
-    let facts = if secret || !kb_kind.is_empty() {
-        Vec::new()
-    } else {
+    let facts = if secret || !kb_kind.is_empty() { Vec::new() } else {
         extract_facts_from_page(&sf.rel, &canon_rel, &meta, &raw_text, &tier, &status)
     };
-    let folder = sf
-        .rel
-        .rsplit_once('/')
-        .map(|(d, _)| d.to_string())
-        .unwrap_or_default();
+    let folder = sf.rel.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
 
     Some(ParsedDoc {
-        rel: sf.rel.clone(),
-        canon_rel,
-        mtime_ns: sf.mtime_ns,
-        size: sf.size,
-        tier,
-        status,
-        doc_type,
-        scope,
-        date,
-        project,
-        project_root,
-        session_id,
-        title_raw,
-        how,
-        name_norm,
-        kb_kind,
-        kb_signals,
-        source_url,
-        is_undistilled,
-        fts_title,
-        fts_triggers,
-        fts_body,
-        unique_terms,
-        turns,
-        edges,
-        name_keys,
-        facts,
-        folder,
-        origin_score,
+        rel: sf.rel.clone(), canon_rel, mtime_ns: sf.mtime_ns, size: sf.size,
+        tier, status, doc_type, scope, date, project, project_root, session_id,
+        title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undistilled,
+        fts_title, fts_triggers, fts_body, unique_terms, turns, passages, edges, name_keys, facts, folder, origin_score,
     })
 }
 
@@ -699,11 +432,11 @@ fn delete_doc_by_rid(con: &Connection, rid: i64, rel: &str) -> rusqlite::Result<
     con.execute("DELETE FROM files WHERE rel = ?1", params![rel])?;
     con.execute("DELETE FROM docs_meta WHERE rid = ?1", params![rid])?;
     con.execute("DELETE FROM docs_fts WHERE rowid = ?1", params![rid])?;
-    con.execute(
-        "DELETE FROM turns_fts WHERE rowid IN (SELECT turn_id FROM turns WHERE rid = ?1)",
-        params![rid],
-    )?;
+    con.execute("DELETE FROM turns_fts WHERE rowid IN (SELECT turn_id FROM turns WHERE rid = ?1)", params![rid])?;
     con.execute("DELETE FROM turns WHERE rid = ?1", params![rid])?;
+    con.execute("DELETE FROM passages_fts WHERE rowid IN (SELECT passage_id FROM passages WHERE rid = ?1)", params![rid])?;
+    con.execute("DELETE FROM passages WHERE rid = ?1", params![rid])?;
+    con.execute("DELETE FROM embeddings WHERE rid = ?1", params![rid])?;
     con.execute("DELETE FROM doc_terms WHERE rid = ?1", params![rid])?;
     con.execute("DELETE FROM memory_facts WHERE rel = ?1", params![rel])?;
     con.execute("DELETE FROM edges WHERE rel = ?1", params![rel])?;
@@ -714,119 +447,142 @@ fn delete_doc_by_rid(con: &Connection, rid: i64, rel: &str) -> rusqlite::Result<
 
 fn sync_cocite_jsonl(vault: &Path, con: &Connection) -> rusqlite::Result<()> {
     let p = state_dir().join(format!("cocite-{}.jsonl", legacy_vault_sha12(vault)));
-    let Ok(md) = fs::metadata(&p) else {
-        return Ok(());
-    };
-    let sig = format!(
-        "{}:{}",
-        md.len(),
-        md.modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let prev: Option<String> = con
-        .query_row("SELECT v FROM meta WHERE k='cocite_sig'", [], |r| r.get(0))
-        .optional()?;
-    if prev.as_deref() == Some(sig.as_str()) {
-        return Ok(());
-    }
+    let Ok(md) = fs::metadata(&p) else { return Ok(()); };
+    let sig = format!("{}:{}", md.len(), md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0));
+    let prev: Option<String> = con.query_row("SELECT v FROM meta WHERE k='cocite_sig'", [], |r| r.get(0)).optional()?;
+    if prev.as_deref() == Some(sig.as_str()) { return Ok(()); }
     con.execute("DELETE FROM cocite", [])?;
     if let Ok(raw) = fs::read_to_string(&p) {
-        let mut stmt =
-            con.prepare("INSERT OR REPLACE INTO cocite(a, b, w) VALUES (?1, ?2, ?3)")?;
+        let mut stmt = con.prepare("INSERT OR REPLACE INTO cocite(a, b, w) VALUES (?1, ?2, ?3)")?;
         for line in raw.lines() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                if let (Some(a), Some(b), Some(w)) = (
-                    v.get("a").and_then(|x| x.as_str()),
-                    v.get("b").and_then(|x| x.as_str()),
-                    v.get("w").and_then(|x| x.as_f64()),
-                ) {
+                if let (Some(a), Some(b), Some(w)) = (v.get("a").and_then(|x| x.as_str()), v.get("b").and_then(|x| x.as_str()), v.get("w").and_then(|x| x.as_f64())) {
                     let (x, y) = if a <= b { (a, b) } else { (b, a) };
                     let _ = stmt.execute(params![x, y, w]);
                 }
             }
         }
     }
-    con.execute(
-        "INSERT OR REPLACE INTO meta(k, v) VALUES ('cocite_sig', ?1)",
-        params![sig],
-    )?;
+    con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('cocite_sig', ?1)", params![sig])?;
     Ok(())
 }
 
 fn recompute_causal_fact_supersedes(con: &Connection) -> rusqlite::Result<()> {
-    // Reset active status then apply causal arrow & newer-timestamp superseding within the same project_root
     con.execute("UPDATE memory_facts SET status = 'active', supersedes_id = 0", [])?;
     let mut stmt = con.prepare(
-        "SELECT fact_id, project_root, entity, slot, value, old_value, day, hm, rel, line_no, scope, fact_kind
-         FROM memory_facts
-         ORDER BY day ASC, hm ASC, line_no ASC, fact_id ASC",
+        "SELECT fact_id, project_root, entity, slot, value, old_value, day, hm, scope, fact_kind
+         FROM memory_facts ORDER BY day ASC, hm ASC, line_no ASC, fact_id ASC",
     )?;
-    let rows: Vec<(i64, String, String, String, String, String, String, String, String, i64, String, String)> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-                r.get(10)?,
-                r.get(11)?,
-            ))
-        })?
-        .filter_map(Result::ok)
-        .collect();
+    let rows: Vec<(i64, String, String, String, String, String, String, String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?
+        .filter_map(Result::ok).collect();
     drop(stmt);
 
-    let mut superseded: Vec<(i64, i64)> = Vec::new(); // (old_fact_id, new_fact_id)
+    let mut superseded = Vec::new();
     for i in 0..rows.len() {
-        let (fid_new, ref proj_new, ref ent_new, ref slot_new, ref val_new, ref old_val_new, ref day_new, ref hm_new, _, _, ref scope_new, ref kind_new) =
-            rows[i];
-        let old_norm = compact_norm(old_val_new);
-        let new_norm = compact_norm(val_new);
+        let (fid_new, ref proj_new, ref ent_new, ref slot_new, ref val_new, ref old_val_new, ref day_new, ref hm_new, ref scope_new, ref kind_new) = rows[i];
+        let (old_norm, new_norm) = (compact_norm(old_val_new), compact_norm(val_new));
         for j in 0..i {
-            let (fid_old, ref proj_old, ref ent_old, ref slot_old, ref val_old, _, ref day_old, ref hm_old, _, _, ref scope_old, ref kind_old) =
-                rows[j];
-            if kind_old != kind_new || scope_old != scope_new {
-                continue;
-            }
+            let (fid_old, ref proj_old, ref ent_old, ref slot_old, ref val_old, _, ref day_old, ref hm_old, ref scope_old, ref kind_old) = rows[j];
+            if kind_old != kind_new || scope_old != scope_new { continue; }
             if scope_new != "global" {
                 if !proj_old.is_empty() && !proj_new.is_empty() {
-                    if !proj_old.eq_ignore_ascii_case(proj_new) {
-                        continue;
-                    }
+                    if !proj_old.eq_ignore_ascii_case(proj_new) { continue; }
                 } else if proj_old != proj_new || !ent_old.eq_ignore_ascii_case(ent_new) {
                     continue;
                 }
             }
             let prev_val_norm = compact_norm(val_old);
             let same_slot = !slot_new.is_empty() && slot_new == slot_old;
-            let arrow_replaces = !old_norm.is_empty()
-                && old_norm.chars().count() >= 3
-                && prev_val_norm.contains(&old_norm);
-            let exact_dup = new_norm == prev_val_norm;
-            if exact_dup
-                || arrow_replaces
-                || (same_slot && (day_new, hm_new) > (day_old, hm_old))
-            {
+            let arrow_replaces = !old_norm.is_empty() && old_norm.chars().count() >= 3 && prev_val_norm.contains(&old_norm);
+            if new_norm == prev_val_norm || arrow_replaces || (same_slot && (day_new, hm_new) > (day_old, hm_old)) {
                 superseded.push((fid_old, fid_new));
             }
         }
     }
     for (old_id, new_id) in superseded {
-        con.execute(
-            "UPDATE memory_facts SET status = 'superseded', supersedes_id = ?2 WHERE fact_id = ?1",
-            params![old_id, new_id],
-        )?;
+        con.execute("UPDATE memory_facts SET status = 'superseded', supersedes_id = ?2 WHERE fact_id = ?1", params![old_id, new_id])?;
     }
     Ok(())
+}
+
+/// Incrementally embed any passage rows missing an up-to-date vector for the active embedding model.
+pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutated: bool) {
+    let model = embed::model_tag();
+    if model.is_empty() { return; }
+    let explicit_budget = env::var("LMEMORY_EMBED_BUDGET").ok().and_then(|s| s.trim().parse::<usize>().ok());
+    if !rebuild && !files_mutated && explicit_budget.is_none() {
+        let has_any: bool = con.query_row("SELECT EXISTS(SELECT 1 FROM embeddings WHERE model = ?1 LIMIT 1)", params![model], |r| r.get(0)).unwrap_or(false);
+        if has_any { return; }
+    }
+    let Ok(mut stmt) = con.prepare(
+        "SELECT p.passage_id, p.rid, p.heading, p.text_raw, e.content_hash, e.model
+         FROM passages p
+         JOIN docs_meta dm ON dm.rid = p.rid
+         LEFT JOIN embeddings e ON e.unit_kind = 'passage' AND e.unit_id = p.passage_id
+         WHERE p.is_refusal = 0 AND dm.tier <> 'dead'
+         ORDER BY CASE dm.tier WHEN 'rule' THEN 0 WHEN 'topic' THEN 1 WHEN 'project' THEN 2 WHEN 'inbox' THEN 3 WHEN 'log' THEN 4 ELSE 5 END ASC,
+                  dm.date DESC, p.passage_id DESC",
+    ) else { return; };
+
+    let mut pending: Vec<(i64, i64, String, String)> = Vec::new();
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?,
+        ))
+    }) {
+        for (pid, rid, heading, text_raw, prev_h, prev_m) in rows.flatten() {
+            let full = if heading.is_empty() { text_raw } else { format!("{heading}: {text_raw}") };
+            let chash = sha1_hex16(&full);
+            if prev_h.as_deref() != Some(chash.as_str()) || prev_m.as_deref() != Some(model.as_str()) {
+                pending.push((pid, rid, chash, full));
+            }
+        }
+    }
+    drop(stmt);
+    if pending.is_empty() { return; }
+
+    let budget = explicit_budget.unwrap_or_else(|| {
+        if rebuild || pending.len() <= 256 { 0 } else { 128 }
+    });
+    if budget > 0 && pending.len() > budget {
+        pending.truncate(budget);
+    }
+
+    let show_prog = env::var("LMEMORY_PROGRESS").ok().as_deref() == Some("1") && pending.len() > 64;
+    if show_prog {
+        eprintln!("[progress] embedding {} passages ({model})...", pending.len());
+    }
+    for chunk in pending.chunks(64) {
+        let texts: Vec<String> = chunk.iter().map(|x| x.3.clone()).collect();
+        let Some(vecs) = embed::embed_passages(&texts) else { return; };
+        if vecs.len() != chunk.len() { return; }
+        match con.transaction() {
+            Ok(tx) => {
+                let mut ok = true;
+                match tx.prepare_cached(
+                    "INSERT OR REPLACE INTO embeddings(unit_kind, unit_id, rid, model, content_hash, dim, vec)
+                     VALUES ('passage', ?1, ?2, ?3, ?4, ?5, ?6)",
+                ) {
+                    Ok(mut ins) => {
+                        for ((pid, rid, chash, _), vec_bytes) in chunk.iter().zip(vecs) {
+                            let dim = vec_bytes.len() as i64;
+                            if let Err(e) = ins.execute(params![pid, rid, model, chash, dim, vec_bytes]) {
+                                eprintln!("embedding insert failed: {e}");
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => { eprintln!("embedding prepare failed: {e}"); ok = false; }
+                }
+                if !ok { break; }
+                if let Err(e) = tx.commit() { eprintln!("embedding commit failed: {e}"); break; }
+            }
+            Err(e) => { eprintln!("embedding transaction failed: {e}"); break; }
+        }
+    }
 }
 
 pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusqlite::Result<RefreshStats> {
@@ -839,341 +595,186 @@ pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusql
     let mut existing: HashMap<String, (i64, i64, i64)> = HashMap::new();
     {
         let mut stmt = con.prepare("SELECT rel, mtime_ns, size, rid FROM files")?;
-        for row in stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })? {
-            if let Ok((rel, mt, sz, rid)) = row {
-                existing.insert(rel, (mt, sz, rid));
-            }
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))? {
+            if let Ok((rel, mt, sz, rid)) = row { existing.insert(rel, (mt, sz, rid)); }
         }
     }
 
     let seen_rels: HashSet<&str> = scanned.iter().map(|f| f.rel.as_str()).collect();
-    let removed_list: Vec<(String, i64)> = existing
-        .iter()
+    let removed_list: Vec<(String, i64)> = existing.iter()
         .filter(|(rel, _)| !seen_rels.contains(rel.as_str()))
-        .map(|(rel, &(_, _, rid))| (rel.clone(), rid))
-        .collect();
+        .map(|(rel, &(_, _, rid))| (rel.clone(), rid)).collect();
 
-    let mut to_parse = Vec::new();
-    let mut added = 0usize;
-    let mut changed = 0usize;
+    let (mut to_parse, mut added, mut changed) = (Vec::new(), 0usize, 0usize);
     for sf in &scanned {
         match existing.get(&sf.rel) {
-            None => {
-                added += 1;
-                to_parse.push(sf);
-            }
-            Some(&(mt, sz, _)) if mt != sf.mtime_ns || sz != sf.size => {
-                changed += 1;
-                to_parse.push(sf);
-            }
+            None => { added += 1; to_parse.push(sf); }
+            Some(&(mt, sz, _)) if mt != sf.mtime_ns || sz != sf.size => { changed += 1; to_parse.push(sf); }
             _ => {}
         }
     }
 
-    let any_mutation = !removed_list.is_empty() || !to_parse.is_empty();
-    if any_mutation {
+    if !removed_list.is_empty() || !to_parse.is_empty() {
         let ztable = ZoneTable::load(vault);
         let kb_cfg = load_kb_config(vault);
         let auto_kb = kb_auto_on(vault);
         let trig_overlays = load_trigger_overlays(vault);
         let cards_map = load_answer_cards_map(vault);
-
-        let parsed_docs: Vec<ParsedDoc> = to_parse
-            .par_iter()
-            .filter_map(|sf| {
-                parse_one_file(sf, vault, &ztable, &kb_cfg, auto_kb, &trig_overlays, &cards_map)
-            })
+        let parsed_docs: Vec<ParsedDoc> = to_parse.par_iter()
+            .filter_map(|sf| parse_one_file(sf, vault, &ztable, &kb_cfg, auto_kb, &trig_overlays, &cards_map))
             .collect();
 
-        let mut next_rid: i64 = con
-            .query_row("SELECT COALESCE(MAX(rid), 0) FROM files", [], |r| r.get(0))
-            .unwrap_or(0)
-            + 1;
-        let mut next_turn_id: i64 = con
-            .query_row("SELECT COALESCE(MAX(turn_id), 0) FROM turns", [], |r| r.get(0))
-            .unwrap_or(0)
-            + 1;
+        let mut next_rid = con.query_row("SELECT COALESCE(MAX(rid), 0) FROM files", [], |r| r.get::<_, i64>(0)).unwrap_or(0) + 1;
+        let mut next_turn_id = con.query_row("SELECT COALESCE(MAX(turn_id), 0) FROM turns", [], |r| r.get::<_, i64>(0)).unwrap_or(0) + 1;
+        let mut next_pass_id = con.query_row("SELECT COALESCE(MAX(passage_id), 0) FROM passages", [], |r| r.get::<_, i64>(0)).unwrap_or(0) + 1;
+        let exp_dir = zones::experience_rel(vault);
+        let sk_dir = zones::skills_rel(vault);
 
         let tx = con.transaction()?;
-        for (rel, rid) in &removed_list {
-            delete_doc_by_rid(&tx, *rid, rel)?;
-        }
+        for (rel, rid) in &removed_list { delete_doc_by_rid(&tx, *rid, rel)?; }
 
         for pd in &parsed_docs {
             let rid = if let Some(&(_, _, old_rid)) = existing.get(&pd.rel) {
                 delete_doc_by_rid(&tx, old_rid, &pd.rel)?;
                 old_rid
             } else {
-                let id = next_rid;
-                next_rid += 1;
-                id
+                let id = next_rid; next_rid += 1; id
             };
 
-            tx.execute(
-                "INSERT INTO files(rel, mtime_ns, size, rid) VALUES (?1, ?2, ?3, ?4)",
-                params![pd.rel, pd.mtime_ns, pd.size, rid],
-            )?;
+            tx.execute("INSERT INTO files(rel, mtime_ns, size, rid) VALUES (?1, ?2, ?3, ?4)", params![pd.rel, pd.mtime_ns, pd.size, rid])?;
             tx.execute(
                 "INSERT INTO docs_meta(rid, rel, canon_rel, tier, status, doc_type, scope, date, project, project_root, session_id, title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undistilled)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-                params![
-                    rid,
-                    pd.rel,
-                    pd.canon_rel,
-                    pd.tier,
-                    pd.status,
-                    pd.doc_type,
-                    pd.scope,
-                    pd.date,
-                    pd.project,
-                    pd.project_root,
-                    pd.session_id,
-                    pd.title_raw,
-                    pd.how,
-                    pd.name_norm,
-                    pd.kb_kind,
-                    pd.kb_signals,
-                    pd.source_url,
-                    if pd.is_undistilled { 1 } else { 0 }
-                ],
+                params![rid, pd.rel, pd.canon_rel, pd.tier, pd.status, pd.doc_type, pd.scope, pd.date, pd.project, pd.project_root,
+                        pd.session_id, pd.title_raw, pd.how, pd.name_norm, pd.kb_kind, pd.kb_signals, pd.source_url, i64::from(pd.is_undistilled)],
             )?;
-            tx.execute(
-                "INSERT INTO docs_fts(rowid, title, triggers, body) VALUES (?1, ?2, ?3, ?4)",
-                params![rid, pd.fts_title, pd.fts_triggers, pd.fts_body],
-            )?;
+            tx.execute("INSERT INTO docs_fts(rowid, title, triggers, body) VALUES (?1, ?2, ?3, ?4)", params![rid, pd.fts_title, pd.fts_triggers, pd.fts_body])?;
 
-            // Skip experience cards & skills from general factual DF stats
-            let exp_dir = zones::experience_rel(vault);
-            let sk_dir = zones::skills_rel(vault);
-            let in_factual_pool = pd.tier != "dead"
-                && pd.kb_kind.is_empty()
-                && !pd.rel.starts_with(&format!("{exp_dir}/"))
-                && !pd.rel.starts_with(&format!("{sk_dir}/"));
-            if in_factual_pool {
-                let mut dt_stmt = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO doc_terms(rid, term, in_title) VALUES (?1, ?2, ?3)",
-                )?;
-                for (term, in_title) in &pd.unique_terms {
-                    dt_stmt.execute(params![rid, term, if *in_title { 1 } else { 0 }])?;
-                }
+            if pd.tier != "dead" && pd.kb_kind.is_empty() && !pd.rel.starts_with(&format!("{exp_dir}/")) && !pd.rel.starts_with(&format!("{sk_dir}/")) {
+                let mut dt = tx.prepare_cached("INSERT OR REPLACE INTO doc_terms(rid, term, in_title) VALUES (?1, ?2, ?3)")?;
+                for (term, in_t) in &pd.unique_terms { dt.execute(params![rid, term, i64::from(*in_t)])?; }
             }
 
             {
-                let mut t_stmt = tx.prepare_cached(
+                let mut ts = tx.prepare_cached(
                     "INSERT INTO turns(turn_id, rid, turn_idx, day, hm, project, ask_raw, ans_raw, ask_norm, ask_line, ans_line, is_refusal, is_digest)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?;
-                let mut tfts_stmt = tx.prepare_cached(
-                    "INSERT INTO turns_fts(rowid, ask_toks, ans_toks) VALUES (?1, ?2, ?3)",
-                )?;
-                for (pt, ask_toks, ans_toks) in &pd.turns {
-                    let tid = next_turn_id;
-                    next_turn_id += 1;
-                    t_stmt.execute(params![
-                        tid,
-                        rid,
-                        pt.turn_idx as i64,
-                        pd.date,
-                        pt.hm,
-                        pd.project,
-                        pt.ask_raw,
-                        pt.ans_raw,
-                        pt.ask_norm,
-                        pt.ask_line as i64,
-                        pt.ans_line as i64,
-                        if pt.is_refusal { 1 } else { 0 },
-                        if pt.is_digest_bullet { 1 } else { 0 }
-                    ])?;
-                    tfts_stmt.execute(params![tid, ask_toks, ans_toks])?;
+                let mut tfts = tx.prepare_cached("INSERT INTO turns_fts(rowid, ask_toks, ans_toks) VALUES (?1, ?2, ?3)")?;
+                for (pt, at, anst) in &pd.turns {
+                    let tid = next_turn_id; next_turn_id += 1;
+                    ts.execute(params![tid, rid, pt.turn_idx as i64, pd.date, pt.hm, pd.project, pt.ask_raw, pt.ans_raw, pt.ask_norm,
+                                       pt.ask_line as i64, pt.ans_line as i64, i64::from(pt.is_refusal), i64::from(pt.is_digest_bullet)])?;
+                    tfts.execute(params![tid, at, anst])?;
                 }
             }
 
             {
-                let mut e_stmt =
-                    tx.prepare_cached("INSERT INTO edges(rel, kind, key) VALUES (?1, ?2, ?3)")?;
-                for (kind, key) in &pd.edges {
-                    e_stmt.execute(params![pd.rel, kind, key])?;
-                }
-            }
-            {
-                let mut n_stmt =
-                    tx.prepare_cached("INSERT INTO names(key, rel) VALUES (?1, ?2)")?;
-                for k in &pd.name_keys {
-                    n_stmt.execute(params![k, pd.rel])?;
-                }
-            }
-            {
-                let mut f_stmt = tx.prepare_cached(
-                    "INSERT INTO memory_facts(project_root, entity, slot, value, old_value, status, confidence, day, hm, rel, line_no, scope, fact_kind, occurrences)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                let mut ps = tx.prepare_cached(
+                    "INSERT INTO passages(passage_id, rid, unit_kind, turn_idx, line_start, line_end, heading, text_raw, text_norm, is_refusal, day, project)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?;
-                for f in &pd.facts {
-                    f_stmt.execute(params![
-                        f.project_root,
-                        f.entity,
-                        f.slot,
-                        f.value,
-                        f.old_value,
-                        f.status,
-                        f.confidence,
-                        f.day,
-                        f.hm,
-                        f.rel,
-                        f.line_no as i64,
-                        f.scope,
-                        f.fact_kind,
-                        f.occurrences as i64
-                    ])?;
+                let mut pfts = tx.prepare_cached("INSERT INTO passages_fts(rowid, heading, body, subwords) VALUES (?1, ?2, ?3, ?4)")?;
+                for (pp, fh, fb, fsub) in &pd.passages {
+                    let pid = next_pass_id; next_pass_id += 1;
+                    ps.execute(params![pid, rid, pp.unit_kind, pp.turn_idx as i64, pp.line_start as i64, pp.line_end as i64,
+                                       pp.heading, pp.text_raw, compact_norm(&pp.text_raw), i64::from(pp.is_refusal), pd.date, pd.project])?;
+                    pfts.execute(params![pid, fh, fb, fsub])?;
                 }
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO origin(rel, dir, score, why, hard) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![pd.rel, pd.folder, pd.origin_score, pd.kb_signals, pd.kb_kind],
+
+            let mut es = tx.prepare_cached("INSERT INTO edges(rel, kind, key) VALUES (?1, ?2, ?3)")?;
+            for (k, v) in &pd.edges { es.execute(params![pd.rel, k, v])?; }
+            let mut ns = tx.prepare_cached("INSERT INTO names(key, rel) VALUES (?1, ?2)")?;
+            for k in &pd.name_keys { ns.execute(params![k, pd.rel])?; }
+
+            let mut fs_stmt = tx.prepare_cached(
+                "INSERT INTO memory_facts(project_root, entity, slot, value, old_value, status, confidence, day, hm, rel, line_no, scope, fact_kind, occurrences, aliases)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
+            for f in &pd.facts {
+                fs_stmt.execute(params![f.project_root, f.entity, f.slot, f.value, f.old_value, f.status, f.confidence,
+                                        f.day, f.hm, f.rel, f.line_no as i64, f.scope, f.fact_kind, f.occurrences as i64, f.aliases])?;
+            }
+            tx.execute("INSERT OR REPLACE INTO origin(rel, dir, score, why, hard) VALUES (?1, ?2, ?3, ?4, ?5)",
+                       params![pd.rel, pd.folder, pd.origin_score, pd.kb_signals, pd.kb_kind])?;
         }
 
-        // Rebuild exact DF stats table cleanly inside the same transaction
         tx.execute("DELETE FROM term_stats", [])?;
-        tx.execute(
-            "INSERT INTO term_stats(term, df) SELECT term, COUNT(*) FROM doc_terms GROUP BY term",
-            [],
-        )?;
-
+        tx.execute("INSERT INTO term_stats(term, df) SELECT term, COUNT(*) FROM doc_terms GROUP BY term", [])?;
         recompute_causal_fact_supersedes(&tx)?;
-
-        let built_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        tx.execute(
-            "INSERT OR REPLACE INTO meta(k, v) VALUES ('built_at', ?1)",
-            params![built_at],
-        )?;
+        tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('built_at', ?1)", params![Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()])?;
         tx.commit()?;
     }
 
+    sync_missing_embeddings(con, force_rebuild, added + changed + !removed_list.is_empty() as usize > 0);
     let _ = sync_cocite_jsonl(vault, con);
 
     let mut tiers = BTreeMap::new();
-    let mut stmt = con.prepare("SELECT tier, COUNT(*) FROM docs_meta GROUP BY tier")?;
-    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)))? {
-        if let Ok((t, c)) = row {
-            tiers.insert(t, c);
+    if let Ok(mut stmt) = con.prepare("SELECT tier, COUNT(*) FROM docs_meta GROUP BY tier") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?))) {
+            for (t, c) in rows.flatten() { tiers.insert(t, c); }
         }
     }
-    let docs: usize = con
-        .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
-        .unwrap_or(0);
-    let built_at: String = con
-        .query_row("SELECT v FROM meta WHERE k='built_at'", [], |r| r.get(0))
-        .unwrap_or_default();
+    let docs = con.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap_or(0);
+    let built_at = con.query_row("SELECT v FROM meta WHERE k='built_at'", [], |r| r.get(0)).unwrap_or_default();
 
     Ok(RefreshStats {
         cache: cache_path(vault).to_string_lossy().to_string(),
-        built_at,
-        tiers,
-        added,
-        changed,
-        removed: removed_list.len(),
-        docs,
+        built_at, tiers, added, changed, removed: removed_list.len(), docs,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn concurrent_connect_and_query_during_refresh_zero_busy_errors() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("lmemory-idx-conc-{nanos}"));
-        let vault = root.join("vault");
-        let db_path = root.join("recall.sqlite");
+        let (vault, db_path) = (root.join("vault"), root.join("recall.sqlite"));
         fs::create_dir_all(vault.join("02 经验与方法")).unwrap();
         for i in 0..16 {
-            fs::write(
-                vault.join(format!("02 经验与方法/doc-{i}.md")),
-                format!("---\ntitle: Concurrent Doc {i}\nstatus: active\n---\n\n# Concurrent Doc {i}\n\nSQLite WAL concurrent connect test item {i}.\n"),
-            )
-            .unwrap();
+            fs::write(vault.join(format!("02 经验与方法/doc-{i}.md")),
+                      format!("---\ntitle: Concurrent Doc {i}\nstatus: active\n---\n\n# Concurrent Doc {i}\n\nSQLite WAL concurrent connect test item {i}.\n")).unwrap();
         }
-
         let mut init_con = connect(&db_path).expect("initial connect");
-        let st = refresh(&vault, &mut init_con, false).expect("initial refresh");
-        assert_eq!(st.docs, 16);
+        assert_eq!(refresh(&vault, &mut init_con, false).unwrap().docs, 16);
         drop(init_con);
 
         let done = Arc::new(AtomicBool::new(false));
-        let done_w = Arc::clone(&done);
-        let vault_w = vault.clone();
-        let db_w = db_path.clone();
-
+        let (done_w, vault_w, db_w) = (Arc::clone(&done), vault.clone(), db_path.clone());
         let writer = thread::spawn(move || {
             let mut wcon = connect(&db_w).expect("writer connect");
             for round in 0..15 {
-                let target = vault_w.join("02 经验与方法/doc-0.md");
-                fs::write(
-                    &target,
-                    format!(
-                        "---\ntitle: Concurrent Doc 0\nstatus: active\n---\n\n# Concurrent Doc 0\n\nSQLite WAL concurrent connect round {round} payload {}.\n",
-                        "x".repeat(round * 3 + 1)
-                    ),
-                )
-                .unwrap();
+                fs::write(vault_w.join("02 经验与方法/doc-0.md"),
+                          format!("---\ntitle: Concurrent Doc 0\nstatus: active\n---\n\n# Concurrent Doc 0\n\nSQLite WAL concurrent connect round {round} payload {}.\n", "x".repeat(round * 3 + 1))).unwrap();
                 refresh(&vault_w, &mut wcon, false).expect("writer refresh");
             }
             done_w.store(true, Ordering::Release);
         });
-
         let mut readers = Vec::new();
         for r_idx in 0..6 {
-            let db_r = db_path.clone();
-            let vault_r = vault.clone();
-            let done_r = Arc::clone(&done);
+            let (db_r, vault_r, done_r) = (db_path.clone(), vault.clone(), Arc::clone(&done));
             readers.push(thread::spawn(move || {
                 let mut count = 0usize;
                 while count < 25 || !done_r.load(Ordering::Acquire) {
-                    let mut rcon = connect(&db_r).unwrap_or_else(|e| {
-                        panic!("reader {r_idx} iter {count} Failed to open recall index: {e}")
-                    });
-                    let docs: i64 = rcon
-                        .query_row("SELECT COUNT(*) FROM docs_meta", [], |r| r.get(0))
-                        .unwrap_or_else(|e| panic!("reader {r_idx} query failed: {e}"));
-                    assert!(docs >= 16, "unexpected doc count {docs}");
-                    let res = crate::recall::recall(
-                        &vault_r,
-                        &mut rcon,
-                        "SQLite WAL concurrent connect",
-                        "",
-                        3,
-                        1,
-                        false,
-                        true,
-                    );
-                    assert!(!res.hits.is_empty(), "reader {r_idx} expected recall hits");
+                    let mut rcon = connect(&db_r).unwrap_or_else(|e| panic!("reader {r_idx} Failed to open recall index: {e}"));
+                    let docs: i64 = rcon.query_row("SELECT COUNT(*) FROM docs_meta", [], |r| r.get(0)).unwrap();
+                    assert!(docs >= 16);
+                    let res = crate::recall::recall(&vault_r, &mut rcon, "SQLite WAL concurrent connect", "", 3, 1, false, true);
+                    assert!(!res.hits.is_empty());
                     count += 1;
-                    if count >= 80 {
-                        break;
-                    }
+                    if count >= 80 { break; }
                 }
             }));
         }
-
-        writer.join().expect("writer thread panicked");
-        for r in readers {
-            r.join().expect("reader thread panicked");
-        }
+        writer.join().unwrap();
+        for r in readers { r.join().unwrap(); }
         let _ = fs::remove_dir_all(&root);
     }
 }

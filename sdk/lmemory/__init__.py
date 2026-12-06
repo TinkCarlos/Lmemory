@@ -189,19 +189,28 @@ def status(vault: str | os.PathLike | None = None) -> Answer:
 
 def note(text: str, kind: str = "note", vault: str | os.PathLike | None = None) -> str:
     """Write one line to today's notes page (a clue, not a rule), listed in the change ledger and one git commit."""
+    rbin = _rust_bin()
+    if rbin:
+        cmd = [rbin] + (["--vault", str(Path(vault).expanduser())] if vault else []) + ["note", "--kind", kind, text]
+        proc = subprocess.run(cmd, env=_env(vault), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        if proc.returncode != 0:
+            raise ValueError((proc.stderr or proc.stdout or "note failed").strip())
+        return proc.stdout.strip()
     sys.path.insert(0, str(router_dir()))
     import mcp_server
 
-    saved = os.environ.get("OBSIDIAN_VAULT")
+    saved_lm, saved_ob = os.environ.get("LMEMORY_VAULT"), os.environ.get("OBSIDIAN_VAULT")
     if vault:
-        os.environ["OBSIDIAN_VAULT"] = str(Path(vault).expanduser())
+        vstr = str(Path(vault).expanduser())
+        os.environ["LMEMORY_VAULT"] = os.environ["OBSIDIAN_VAULT"] = vstr
     try:
         msg, err = mcp_server.note({"text": text, "kind": kind})
     finally:  # 不改调用方进程的环境
-        if saved is None:
-            os.environ.pop("OBSIDIAN_VAULT", None)
-        else:
-            os.environ["OBSIDIAN_VAULT"] = saved
+        for k, prev in (("LMEMORY_VAULT", saved_lm), ("OBSIDIAN_VAULT", saved_ob)):
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
     if err:
         raise ValueError(msg)
     return msg

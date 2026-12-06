@@ -132,9 +132,8 @@ def test_import_keeps_asks_and_closing_answers_only_and_redacts(env):
     assert "原来 30 分钟，改成 10 分钟。" in codex_page and "environment_context" not in codex_page
 
 
-def test_cursor_sessions_import_with_their_own_time_and_project(env, tmp_path):
-    project = tmp_path / "work" / "log-svc"
-    project.mkdir(parents=True)
+def test_cursor_sessions_import_with_their_own_time_and_project(env):
+    project = REPO / "extras" / "claude-code"
     _cursor_session(env["cursor"], project, 2)
     out = _run(env, "--days", "7")
     assert out["pages"] == 1 and out["agents"] == ["cursor"]
@@ -147,7 +146,7 @@ def test_cursor_sessions_import_with_their_own_time_and_project(env, tmp_path):
     for noise in ("<user_query>", "<timestamp>", "image_files", "subagent prompt"):
         assert noise not in page
     if os.name != "nt":  # 目录名里的 `-` 有歧义：按磁盘上真实存在的路径还原
-        assert "project: log-svc" in page
+        assert f"project: {project.name}" in page
 
 
 def test_cursor_timestamp_parsing():
@@ -460,7 +459,8 @@ def test_long_session_over_40k_distills_to_final_turn_with_state(env, monkeypatc
     assert any("这段会话前面已经记下" in p and "Postgres 16" in p for p in sent[1:])
     page = next(iter(_pages(env).values()))
     assert "digest_turns: 60" in page
-    assert "超出一页的摘录上限，未展开" in page
+    assert page.count("- **问**（") == 60
+    assert "最后一轮：三明致美导出缺什么？" in page
     assert "要求 DataOps 补齐 H1 Missing 并列出 3 个完整 URL（14:30）" in page
     assert "数据库原来 Postgres 16 → 改成 SQLite（14:30）" in page
 

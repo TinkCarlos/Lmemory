@@ -1,7 +1,8 @@
 # Lmemory 接口文档（CLI / MCP / HTTP / Hooks）
 
 ## 版本记录
-- `v2.2.7-dev / 20261206-guardrails` → `2026-12-06 16:40 +08:00` → 新增独立防错规则子系统与三层作用域隔离召回：`02 经验与方法/防错规则/{通用,项目/<proj>}/`（英文 `02 Methods/Guardrails/{Global,Projects/<proj>}/`）、`lmemory guardrails <list|add|extract|promote>`、增强 `correct apply` / `ask` / `recall` 作用域参数、`MCP lmemory_correct`（`scope`/`project`/`when`/`category`）与 `lmemory_ask`（`project`）且紧凑 Schema 保持 `<=1500` 字节、`nightly` 扩至 12 步（新增 `extract_guardrails`） → 基于本仓库
+- `v2.2.7-dev / 20261206-guardrails` → `2026-12-06 14:35 +08:00` → 新增独立防错规则子系统与三层作用域隔离召回：`02 经验与方法/防错规则/{通用,项目/<proj>}/`（英文 `02 Methods/Guardrails/{Global,Projects/<proj>}/`）、`lmemory guardrails <list|add|extract|promote>`、增强 `correct apply` / `ask` / `recall` 作用域参数、`MCP lmemory_correct`（`scope`/`project`/`when`/`category`）与 `lmemory_ask`（`project`）且紧凑 Schema 保持 `<=1500` 字节、`nightly` 扩至 12 步（新增 `extract_guardrails`） → 基于本仓库
+- `2.2.5 工作区 / 20261202-retrieval` → 2026-12-02 19:10 +08:00 → 补充历史直答的项目、日期校验和多标识逐项证据。 本地工作区验证记录见 `.closed-loop/tasks/20261202-retrieval/`。
 - `v2.2.6-dev / 20261202-npx-live-progress` → `2026-12-02 18:43 +08:00` → 为 `bin/lmemory-install.mjs`、Rust `cli_import` 与 Python `import_sessions.py` 补齐分阶段实时进度与 `LMEMORY_PROGRESS=1` 流式 `stderr` 计数（`stdout` 保持单行 JSON）；`import_sessions.py` 补全 `--all`/`--all-history` 与 `--distill-max 0`（不限）并打通安装器 `--cli` 透传、Python `recall_index.py --rebuild` 及 `tryDownloadRustBinary` 超时控制与动态蒸馏超时清理 → `npx dsh-lmemory` / `import` → 基于本仓库
 - `v2.2.5-dev / 20261202-npx-auto-host-vault` → `2026-12-02 15:35 +08:00` → 更新 `bin/lmemory-install.mjs`：取消交互式记忆库目录提问，改为自动在首个选中工具安装根目录创建 `lmemory` 真库（Pi `~/.pi/agent/lmemory`、Codex `~/.codex/lmemory`、Antigravity `~/.gemini/lmemory`、Claude `~/.claude/lmemory`、Cursor `~/.cursor/lmemory`）并在其余选中工具根目录建共享目录软链（保护已有非空目录；本机已有记忆库（`~/.config/lmemory/vault` 指向的现存非空目录）时直接沿用且不建软链、不灌模板，优先级 `--vault` > `LMEMORY_VAULT` > 沿用已有 > 自动创建；同步备份并更新 `~/.config/lmemory/vault`） → `npx dsh-lmemory` → 基于本仓库
 - `v2.2.4-dev / 20261202-npx-interactive-installer` → `2026-12-02 12:36 +08:00` → 新增零依赖 Node ESM 交互式 `npx` 安装入口 `bin/lmemory-install.mjs`（`package.json` 注册 `dsh-lmemory` / `lmemory-install`），支持 Pi/Codex/Antigravity/Claude/Cursor 探测多选、记忆库初始化、Rust 二进制复用/下载校验/Python 回退、全量导入及提炼模型策略（`auto` / `cli` / `api`） → `npx dsh-lmemory` → 基于本仓库
@@ -47,12 +48,13 @@
 ## 2. MCP 协议接口（JSON-RPC 2.0 over Stdio & Streamable HTTP）
 
 - 支持协议版本：`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`。
-- 默认紧凑 Schema 预算：`LMEMORY_FULL_SCHEMA != "1"` 时 `len(instructions) + len(json.dumps(tools)) <= 1500`。
+- 默认紧凑 Schema 预算：stdio 默认核心工具下（`LMEMORY_FULL_SCHEMA != "1"`）`len(instructions) + len(json.dumps(tools)) <= 1500`（启用 `--http` / `LMEMORY_TOPICS=1` 附加工具时除外）。
 - 工具集：`lmemory_ask`（支持 `query` 及回退别名 `question`，两者均空白时返回 `query is required`，支持可选 `project`/`cwd` 过滤项目防错规则）、`lmemory_status`、`lmemory_note`、`lmemory_correct`（支持可选 `scope`/`project`/`when`/`category` 写入防错规则目录）、`lmemory_learn`、`lmemory_skill`、`lmemory_changes`（HTTP 写/多用户模式）、`lmemory_topics`（`LMEMORY_TOPICS=1`）；核心工具数与紧凑 Schema 字节预算严格保持 `<= 1500` 字节。
 - 回执首行状态契约：
   - `memory: direct`：仅用于 `canonical_lookup` 别名锁命中或单条已验证历史轮次直中。
   - `memory: related`：用于常规排序召回命中（紧凑模式同步输出 `open_page:` 指引，提示客户端在片段不完整时读取列出的原文件核实后再决定是否拒答）；当 `LMEMORY_STRICT=1` 时折叠为 `memory: none` + `recall: none` + `related_pages: ...`，同时保留 `knowledge_base:` 参考资料块。
   - `memory: none`：库外或低于证据门槛时诚实拒答。
+- 带明确项目和日期的历史原话直答须核对对应轮次的日期和项目。分别查询多个大写配置标识时，回执以 `identifier:` 标注各项来源，以 `missing_identifiers:` 列出缺失项。完整证据可从返回的页面和行号回读。
 - Streamable HTTP 端点与安全门控：
   - 非回环地址绑定未配置鉴权时拒绝启动（退出码 `2`）；Token 长度须 `>= 16`。
   - `GET /healthz`（`200`/`503`）、`GET /metrics`（`200`/`401` Prometheus 文本）、`POST /mcp` 或 `POST /mcp/<bank>`（校验 Origin `403`、Bearer `401/403`、`MCP-Protocol-Version` `400`、Body `<= 1MB` `413`、`Content-Type: application/json` `415`、JSON 解析 `400`、通知 `202`、正常响应 `200`）；`GET /mcp` 与 `DELETE` 返回 `405 Allow: POST`。

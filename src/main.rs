@@ -4,6 +4,8 @@ pub mod capture;
 pub mod config;
 pub mod demo;
 pub mod doctor;
+pub mod embed;
+pub mod extract;
 pub mod import;
 pub mod index;
 pub mod kb;
@@ -288,11 +290,16 @@ fn run_cli() -> i32 {
         "demo" => {
             let mut lang = env_lang().to_string();
             let mut keep = false;
+            let mut viewer_sample: Option<std::path::PathBuf> = None;
             let mut j = 0;
             while j < rest.len() {
                 match rest[j].as_str() {
                     "--lang" if j + 1 < rest.len() => {
                         lang = rest[j + 1].clone();
+                        j += 2;
+                    }
+                    "--viewer-sample" if j + 1 < rest.len() => {
+                        viewer_sample = Some(expand_tilde(&rest[j + 1]));
                         j += 2;
                     }
                     "--keep" => {
@@ -302,7 +309,13 @@ fn run_cli() -> i32 {
                     _ => j += 1,
                 }
             }
-            demo::cli_demo(&lang, keep)
+            if let Some(root) = viewer_sample {
+                let v = demo::build_viewer_sample_vault(&root, if lang.is_empty() { "en" } else { &lang });
+                println!("{}", v.display());
+                0
+            } else {
+                demo::cli_demo(&lang, keep)
+            }
         }
         "note" => {
             let mut kind = "note".to_string();
@@ -596,7 +609,7 @@ mod tests {
         assert!(!import::has_no_capture_marker("tag #nocapture_test should not match"));
 
         // Verify MCP compact schema stays strictly <= 1500 bytes (REQ-05 / CASE-03)
-        let (compact_b, full_b) = mcp::compact_schema_budget_check(true, true);
+        let (compact_b, full_b) = mcp::compact_schema_budget_check(true, true, false, false);
         assert!(compact_b <= 1500, "compact schema exceeded 1500 bytes: {compact_b}");
         assert!(full_b > compact_b && full_b > 1500, "full schema too small: {full_b}");
 

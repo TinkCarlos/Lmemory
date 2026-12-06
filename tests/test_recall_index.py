@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,32 @@ def write(root: Path, rel: str, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def test_separate_identifiers_cite_individual_evidence_and_keep_kb_distinct(tmp_path, monkeypatch):
+    repo = Path(__file__).resolve().parents[1]
+    vault = tmp_path / "vault"
+    shutil.copytree(repo / "bench/memory_honesty/vault3", vault)
+    for filename in ("INSTALL.zh.md", "SKILLS.md"):
+        shutil.copyfile(repo / "docs" / filename, vault / filename)
+    monkeypatch.setenv("LMEMORY_CACHE_DIR", str(tmp_path / "cache"))
+    result = r.recall(vault, "HERMES_HOME和WITHDRAW_DAYS分别出现在哪条记录？")
+    for name, field, filename in (("HERMES_HOME", "kb", "INSTALL.zh.md"), ("WITHDRAW_DAYS", "hits", "SKILLS.md")):
+        hit, = result[field]
+        assert (hit["identifier"], hit["rel"]) == (name, filename)
+        (line, excerpt), = r.hit_lines(vault, hit, result["query_tokens"], 1)
+        assert name in excerpt and name in (vault / filename).read_text().splitlines()[line - 1]
+    assert r.recall(vault, "HERMES_HOME和WITHDRAW_DAYS是否在同一条记录？")["confidence"] == "none"
+
+
+def test_quality_threshold_rephrasing_returns_the_existing_rule(tmp_path, monkeypatch):
+    monkeypatch.setenv("LMEMORY_CACHE_DIR", str(tmp_path / "cache"))
+    vault = Path(__file__).resolve().parents[1] / "bench/memory_honesty/vault3"
+    result = r.recall(vault, "标注质量不合格怎么办？")
+    assert result["confidence"] != "none"
+    hit = result["hits"][0]
+    assert hit["rel"] == "团队手册/数据标注.md"
+    assert "整批返工" in hit["how"]
 
 
 @pytest.fixture()
@@ -68,6 +95,12 @@ def test_dated_recall_keeps_existing_imported_sessions(vault, source, eol):
     assert res["history_matches"] == 1
     assert res["hits"][0]["rel"] == rel
     assert res["hits"][0]["turn_quotes"][0][1] == "The rehearsal begins at 09:20 UTC."
+    for context in ("我在2025/02/15 问过", "2026-02-15 我在 Unrecorded 项目问过"):
+        other = r.recall(vault, context + '「When does the rehearsal begin?」')
+        assert other.get("history_matches") == 0
+    for query in ('On 2026-02-15 in unrecorded I asked "When does the rehearsal begin?"',
+                  '2026-02-15，unrecorded 那次我问过「When does the rehearsal begin?」，怎么答？'):
+        assert r.recall(vault, query).get("history_matches") == 0
     if eol == "\r\n" and source == "lmemory-import":
         import sqlite3
         with sqlite3.connect(r.cache_path(vault)) as con:

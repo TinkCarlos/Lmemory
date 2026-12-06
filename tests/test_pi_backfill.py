@@ -303,19 +303,18 @@ def test_pilot_reports_temp_cleanup_even_when_publish_fails(tmp_path, monkeypatc
     assert not list(vault.rglob('*.md'))
 
 
-def test_page_limit_marks_omitted_queued_questions(monkeypatch):
+def test_all_queued_questions_are_preserved():
     from datetime import date
 
     import import_sessions
 
-    monkeypatch.setattr(import_sessions, 'PAGE_MAX', 900)
     ts = datetime.now(timezone.utc).isoformat()
     first = 'word ' * 140
     turn = {'ts': ts, 'ask': first, 'questions': [first, 'Follow-up at the page boundary.'], 'answer': 'Answer.'}
     entry = {'day': date.today(), 'turns': [turn], 'agent': 'pi', 'id': SID, 'project': '-', 'title': 'History'}
     page = import_sessions.render(entry, lang='en', local_only=True)
-    assert '1 queued questions not shown: page limit' in page
-    assert 'Follow-up at the page boundary.' not in page and 'Answer.' in page
+    assert first.rstrip() in page
+    assert 'Follow-up at the page boundary.' in page and 'Answer.' in page
 
 
 def test_noise_user_message_mid_turn_does_not_drop_unanswered_ask():

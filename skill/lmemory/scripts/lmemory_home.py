@@ -1,94 +1,33 @@
-"""Where the memory folder is, for a caller that was not told: `LMEMORY_VAULT`, else `OBSIDIAN_VAULT` (the older name,
-still read), else the path the installer recorded. When both are set, `LMEMORY_VAULT` wins.
-
-Importing this module (`zones.py` does) carries `LMEMORY_VAULT` over to `OBSIDIAN_VAULT`, the name every script and
-child process reads, and drops it, so a parent that hands a child another folder in `OBSIDIAN_VAULT` is not overridden.
-
-The one-line install writes the vault path to `~/.config/lmemory/vault` (one line; `LMEMORY_VAULT_FILE` points
-elsewhere), so an agent, the MCP server or a plugin can route without anyone exporting a variable first.
-"""
-
+"""Minimal path helpers for thin Python shims."""
 from __future__ import annotations
-
 import os
 from pathlib import Path
 
-
-def adopt_env() -> None:
-    """`LMEMORY_VAULT` → `OBSIDIAN_VAULT` in this process (and so in its children)."""
-    raw = os.environ.pop("LMEMORY_VAULT", "").strip()
-    if raw:
-        os.environ["OBSIDIAN_VAULT"] = raw
-
-
-adopt_env()
-
-
-def hook_args(argv: list[str]) -> list[str]:
-    """Pin a generated hook and its children to the same vault as its MCP server."""
-    if argv[:1] == ["--vault"] and len(argv) >= 2:
-        os.environ["LMEMORY_VAULT"] = argv[1]
-        adopt_env()
-        return argv[2:]
-    return argv
-
-
 def vault_file() -> Path:
-    raw = os.environ.get("LMEMORY_VAULT_FILE", "")
+    raw = os.environ.get("LMEMORY_VAULT_FILE", "").strip()
     if raw:
         return Path(raw).expanduser()
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "lmemory" / "vault"
-
-
-def vault_path() -> str:
-    adopt_env()
-    raw = os.environ.get("OBSIDIAN_VAULT", "")
-    if raw:
-        return raw
-    try:
-        line = vault_file().read_text(encoding="utf-8").strip().splitlines()[0].strip()
-    except (OSError, IndexError):
-        return ""
-    return str(Path(line).expanduser()) if line else ""
-
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
+    return cfg / "lmemory" / "vault"
 
 def remember(vault: Path) -> Path:
-    path = vault_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(str(vault) + "\n", encoding="utf-8")
-    return path
+    vf = vault_file()
+    vf.parent.mkdir(parents=True, exist_ok=True)
+    canon = str(Path(vault).expanduser().resolve())
+    vf.write_text(f"{canon}\n", encoding="utf-8")
+    return vf
 
+def vault_path(explicit: str | None = None) -> str:
+    if explicit:
+        return str(Path(explicit).expanduser())
+    for k in ("LMEMORY_VAULT", "OBSIDIAN_VAULT"):
+        v = os.environ.get(k, "").strip()
+        if v:
+            return str(Path(v).expanduser())
+    rec = vault_file()
+    if rec.is_file():
+        return rec.read_text(encoding="utf-8").strip()
+    return ""
 
-_ROOTS: dict[str, str] = {}
-
-
-def project_root(cwd: str) -> str:
-    """Which project a working directory belongs to: its git top level when it is in a repo, else the directory
-    itself, as an absolute path. A folder name alone (`api`, `web`, `app`) is shared by unrelated repos and customers,
-    so it never identifies a project. Empty when there is no cwd."""
-    if not cwd:
-        return ""
-    if cwd in _ROOTS:
-        return _ROOTS[cwd]
-    import subprocess
-
-    path = Path(cwd).expanduser()
-    try:
-        path = path.resolve()
-    except OSError:
-        pass
-    root = str(path)
-    if path.is_dir():
-        try:
-            out = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True,
-                                 text=True, timeout=5)
-            if out.returncode == 0 and out.stdout.strip():
-                root = str(Path(out.stdout.strip()).resolve())
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    root = root.replace("\\", "/").rstrip("/") or "/"
-    if os.name == "nt":
-        root = root.lower()  # Windows 路径不区分大小写
-    _ROOTS[cwd] = root
-    return root
+def state_dir() -> Path:
+    return Path(os.environ.get("LMEMORY_STATE_DIR") or "~/.local/state/lmemory").expanduser()

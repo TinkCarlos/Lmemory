@@ -1,0 +1,578 @@
+use crate::markdown::parse_page_turns;
+use crate::markdown::split_frontmatter;
+use crate::redact::{is_secret_page, redact};
+use crate::tokenize::compact_norm;
+use crate::zones;
+use once_cell::sync::Lazy;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MemoryItem {
+    #[serde(default)]
+    pub kind: String, // decision | fact | preference | guardrail | correction
+    #[serde(default)]
+    pub scope: String, // project | global
+    #[serde(default)]
+    pub entity: String,
+    #[serde(default)]
+    pub slot: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub old_value: String,
+    #[serde(default)]
+    pub when: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub ts: String,
+    #[serde(default)]
+    pub turn_idx: usize,
+    #[serde(default)]
+    pub aliases: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawTurnRef<'a> {
+    pub hm: &'a str,
+    pub ask: &'a str,
+    pub answer: &'a str,
+}
+
+/// Multilingual structural guardrail cue detector across 14+ major language families (excludes ordinary one-off edits like "改成 admin123").
+static MULTI_CORR_CUE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?:以后都|以后一律|下次不要|下次一定|不要再|别再|禁止|严禁|必须先|记住|一律|锁死|纠正|纠错|搞错|说错|弄错|你错了|不对[，,。！!]|这个就不对|这不对|改的还是不对|改错了?|写错了?|改坏了?|删错了?|漏改了?|不是改这里|代码错了|动错了|没跑测试|没有跑测试|没执行测试|没有执行测试|漏跑测试|忘了测试|没验证|没有验证|建议不对|说的不对|方案不对|理解错了?|判断错了?)
+        | \b(?:from\s+now\s+on|that'?s\s+wrong|that\s+is\s+wrong|you\s+got\s+it\s+wrong|don'?t\s+ever|never\s+(?:again|use|modify|push|skip)|stop\s+doing|always\s+(?:use|run|verify)|remember\s+to\s+(?:never|always)|didn'?t\s+run\s+test|forgot\s+to\s+test|must\s+not|wrong\s+edit|bad\s+advice)\b
+        | (?:それは間違い|間違いだ|してはいけない|てはいけない|してはいけません|必ず.{1,24}(?:して|から)|今後は必ず|使わないで|忘れてはいけない)
+        | (?:틀렸|잘못됐|절대\s*하지\s*마|하지\s*마세요|반드시\s*.{1,20}(?:해야|하세요)|대신\s*.{1,20}사용)
+        | \b(?:ne\s+jamais|il\s+faut\s+toujours|nous\s+avons\s+décidé|c'est\s+faux|au\s+lieu\s+de|interdit\s+de)\b
+        | \b(?:niemals|nie\s+wieder|immer\s+zuerst|das\s+ist\s+falsch|wir\s+haben\s+entschieden|stattdessen)\b
+        | \b(?:nunca\s+(?:más|uses|modifiques)|siempre\s+debe|eso\s+está\s+mal|decidimos\s+(?:usar|migrar))\b
+        | \b(?:никогда\s+не|всегда\s+нужно|это\s+неверно|вместо\s+этого|запрещено)\b
+        | (?:يجب\s+عدم|لا\s+تستخدم\s+أبداً|حظر\s+|بدلاً\s+من)
+        | (?:हमेशा\s+.*चाहिए|कभी\s+नहीं|गलत\s+है)
+        | (?:ห้าม|ต้องไม่|เสมอ)
+        | \b(?:không\s+bao\s+giờ|phải\s+luôn|đã\s+quyết\s+định)\b
+        ",
+    )
+    .unwrap()
+});
+
+static OVERRIDE_CUE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:改成|改为|改回|改用|换成|换回|换用|\binstead\s+of\b|\bchange\s+to\b|\bswitch\s+to\b)").unwrap()
+});
+static MID_INTERROGATIVE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?:对不对|是不是|好不好|行不行|可不可以|能不能|有没有)").unwrap());
+
+static RHETORICAL_TAIL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:不是吗|对不对|是不是|难道不是|对吧|好不好|行不行|可不可以|能不能|isn'?t\s+it|right\?)\s*[？?؟¿！!。]*\s*$")
+        .unwrap()
+});
+static SELF_CORR_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"我(?:说错了?|搞错了?|弄错了?|写错了?|理解错了?)").unwrap());
+static ARROW_INLINE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(.+?)\s*(?:→|->)\s*(.+)").unwrap());
+static LEAD_DISCOURSE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?ix)^(?:(?:いや|아니|non|nein|no|нет|不对|不是|错了|啊|嗯|well|actually|also|remember\s+to)[，,、。！!\s:：]+)+")
+        .unwrap()
+});
+
+static AI_MISSING_TEST_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)没跑测试|没有跑测试|没执行测试|忘了测试|漏跑测试|没验证|didn'?t\s+run\s+test|forgot\s+to\s+test|without\s+testing|テストを実行せず|テスト通過後|테스트.*실행").unwrap()
+});
+static AI_WRONG_EDIT_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)改错了?|写错了?|改坏了?|删错了?|wrong\s+edit|edited\s+the\s+wrong|modify\s+.*\s+directly|間違いだ").unwrap()
+});
+static AI_BAD_ADVICE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)建议不对|说的不对|理解错了?|判断错了?|方案不对|说错了?|搞错了?|你错了|bad\s+advice|that'?s\s+wrong|you\s+got\s+it\s+wrong|c'est\s+faux|das\s+ist\s+falsch").unwrap()
+});
+
+static PENDING_CAND_ZH_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^- （(\d{2}:\d{2})）(.*) — 项目 (.*?)，会话 `(?:claude|codex|cursor|antigravity|pi):([0-9A-Za-z?-]+)`，命中「(.*?)」，(.+)$").unwrap()
+});
+static PENDING_CAND_EN_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"^- \((\d{2}:\d{2})\) (.*) — project (.*?), session `(?:claude|codex|cursor|antigravity|pi):([0-9A-Za-z?-]+)`, cue "(.*?)", (.+)$"#).unwrap()
+});
+
+pub fn classify_category(text: &str, explicit: Option<&str>) -> String {
+    if let Some(cat) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return cat.to_lowercase();
+    }
+    if AI_MISSING_TEST_RE.is_match(text) {
+        "missing_test".into()
+    } else if AI_WRONG_EDIT_RE.is_match(text) {
+        "wrong_edit".into()
+    } else if AI_BAD_ADVICE_RE.is_match(text) {
+        "bad_advice".into()
+    } else {
+        "process_rule".into()
+    }
+}
+
+pub fn clean_rule_sentence(raw: &str, max_chars: usize) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stripped = LEAD_DISCOURSE_RE.replace(&flat, "").trim().to_string();
+    let chosen = if stripped.chars().count() >= 6 { stripped } else { flat };
+    if chosen.chars().count() <= max_chars {
+        chosen
+    } else {
+        let cut: String = chosen.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+pub fn detect_override_cue(text: &str) -> bool {
+    detect_correction_cue(text).is_some() || OVERRIDE_CUE_RE.is_match(text) || text.contains('→')
+}
+
+/// Detect a correction/prohibition/override cue in ANY language while rejecting questions & self-corrections.
+pub fn detect_correction_cue(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("[$")
+        || trimmed.starts_with("# Files mentioned")
+        || trimmed.contains("你是主 agent")
+        || trimmed.contains("PASSWORD=")
+        || trimmed.contains("SECRET_KEY=")
+        || trimmed.contains("API_KEY=")
+    {
+        return None;
+    }
+    for raw_sent in text.split_inclusive(&['。', '！', '!', '？', '?', '؟', '\n'][..]) {
+        let s = raw_sent.trim();
+        if s.is_empty() || SELF_CORR_RE.is_match(s) || MID_INTERROGATIVE_RE.is_match(s) || RHETORICAL_TAIL_RE.is_match(s) {
+            continue;
+        }
+        let tp = s.trim_end_matches(&['。', '！', '!', ' '][..]);
+        if tp.ends_with(&['吗', '呢', '么', '？', '?', '؟'][..]) {
+            continue;
+        }
+        if let Some(m) = MULTI_CORR_CUE_RE.find(s) {
+            return Some((classify_category(s, None), m.as_str().to_string()));
+        }
+    }
+    None
+}
+
+/// Deterministic multilingual extraction fallback (no LLM required).
+pub fn extract_from_turns_local(project: &str, turns: &[RawTurnRef<'_>]) -> Vec<MemoryItem> {
+    let mut items = Vec::new();
+    for (idx, t) in turns.iter().enumerate() {
+        let ask = t.ask.trim();
+        if ask.is_empty() || ask.chars().count() > 1000 {
+            continue;
+        }
+        if let Some(caps) = ARROW_INLINE_RE.captures(ask) {
+            let (old_v, new_v) = (clean_rule_sentence(&caps[1], 180), clean_rule_sentence(&caps[2], 240));
+            if !old_v.is_empty() && !new_v.is_empty() {
+                items.push(MemoryItem {
+                    kind: "correction".into(),
+                    scope: "project".into(),
+                    entity: project.to_string(),
+                    slot: compact_norm(&old_v).chars().take(24).collect(),
+                    value: new_v,
+                    old_value: old_v,
+                    when: String::new(),
+                    category: "process_rule".into(),
+                    ts: t.hm.to_string(),
+                    turn_idx: idx,
+                    aliases: String::new(),
+                });
+                continue;
+            }
+        }
+        if let Some((cat, _)) = detect_correction_cue(ask) {
+            let prev = idx.checked_sub(1).and_then(|pi| turns.get(pi));
+            let prev_is_corr = prev.is_some_and(|p| detect_correction_cue(p.ask).is_some());
+            let when = if let Some(p) = prev.filter(|_| !prev_is_corr) {
+                clean_rule_sentence(p.ask, 100)
+            } else {
+                String::new()
+            };
+            let wrong = if let Some(p) = prev.filter(|_| !prev_is_corr) {
+                clean_rule_sentence(p.answer, 140)
+            } else {
+                String::new()
+            };
+            let rule = clean_rule_sentence(ask, 280);
+            items.push(MemoryItem {
+                kind: "guardrail".into(),
+                scope: "project".into(),
+                entity: project.to_string(),
+                slot: compact_norm(if !when.is_empty() { &when } else { &rule }).chars().take(24).collect(),
+                value: rule,
+                old_value: wrong,
+                when,
+                category: cat,
+                ts: t.hm.to_string(),
+                turn_idx: idx,
+                aliases: String::new(),
+            });
+        }
+    }
+    items
+}
+
+#[derive(Deserialize)]
+struct LlmExtractResp {
+    #[serde(default)]
+    items: Vec<MemoryItem>,
+}
+
+/// Unified language-agnostic LLM structured extractor (handles ANY language / code-switching, no pre-filter gate).
+pub fn extract_from_turns_llm(
+    vault: &Path,
+    agent: &str,
+    project: &str,
+    turns: &[RawTurnRef<'_>],
+    prior_bullets: &[String],
+    cli_opt: Option<&str>,
+    model_opt: Option<&str>,
+) -> Result<Vec<MemoryItem>, String> {
+    if turns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut all_items: Vec<MemoryItem> = Vec::new();
+    let mut chunk = String::new();
+    let mut start_idx: usize;
+    let mut idx = 0usize;
+    const SEG_CHARS: usize = 8500;
+
+    while idx < turns.len() {
+        chunk.clear();
+        start_idx = idx;
+        while idx < turns.len() {
+            let t = &turns[idx];
+            let block = format!(
+                "[Turn {} @ {}]\nUser: {}\nAgent: {}\n\n",
+                idx + 1,
+                t.hm,
+                redact(t.ask.trim()),
+                redact(t.answer.trim())
+            );
+            if !chunk.is_empty() && chunk.chars().count() + block.chars().count() > SEG_CHARS {
+                break;
+            }
+            chunk.push_str(&block);
+            idx += 1;
+            if chunk.chars().count() >= SEG_CHARS {
+                break;
+            }
+        }
+        let state_ctx = if prior_bullets.is_empty() && all_items.is_empty() {
+            "(none yet)".to_string()
+        } else {
+            let mut lines = prior_bullets.to_vec();
+            for it in all_items.iter().rev().take(12).rev() {
+                lines.push(format!("- [{}] {}={}", it.entity, it.slot, it.value));
+            }
+            lines.join("\n")
+        };
+        let prompt = format!(
+            "Analyze this coding/assistant conversation segment in ANY language (or mixed languages) for project \"{}\".\n\
+             Extract durable memory items across two categories:\n\
+             1. `decision` / `fact` / `preference` / `correction`: concrete architectural choices, settled configs, user preferences, and intra-session overrides where a later turn replaces an earlier turn (`old_value` -> `value`).\n\
+             2. `guardrail`: mistakes made by the AI (wrong edit, bad advice, skipped test) corrected by the user, or explicit rules/prohibitions to follow in future sessions.\n\
+             Rules:\n\
+             - Preserve the original language of `value`, `old_value`, `when`, and keep ALL commands, paths, identifiers, versions, and numbers verbatim.\n\
+             - Normalize `entity` and `slot` into concise canonical lowercase snake_case keys (e.g. `order_timeout`, `cache_backend`, `db_pool_max`) and put cross-lingual synonyms in `aliases`.\n\
+             - Set `scope` conservatively to `\"project\"` unless clearly a universal cross-project engineering rule (`\"global\"`).\n\
+             - Output ONLY valid JSON: {{\"items\":[{{\"kind\":\"decision|fact|preference|correction|guardrail\",\"scope\":\"project|global\",\"entity\":\"...\",\"slot\":\"...\",\"value\":\"...\",\"old_value\":\"...\",\"when\":\"...\",\"category\":\"wrong_edit|bad_advice|missing_test|process_rule\",\"ts\":\"HH:MM\",\"turn_idx\":1,\"aliases\":\"...\"}}]}} (max 12 items; empty array if none).\n\n\
+             Prior state:\n{}\n\nSegment (turns {}..{}):\n{}",
+            if project.is_empty() { "general" } else { project },
+            state_ctx,
+            start_idx + 1,
+            idx,
+            chunk
+        );
+        let raw = crate::llm::complete_for_agent(Some(vault), &prompt, "distill", Some(agent), cli_opt, model_opt)?;
+        if let (Some(s), Some(e)) = (raw.find('{'), raw.rfind('}')) {
+            if s <= e {
+                if let Ok(parsed) = serde_json::from_str::<LlmExtractResp>(&raw[s..=e]) {
+                    for mut it in parsed.items.into_iter().take(12) {
+                        if it.value.trim().is_empty() { continue; }
+                        if it.scope != "global" { it.scope = "project".into(); }
+                        if it.kind.is_empty() { it.kind = "decision".into(); }
+                        all_items.push(it);
+                    }
+                }
+            }
+        }
+    }
+    Ok(dedupe_intra_session_items(all_items))
+}
+
+/// Intra-session conflict & supersession resolution: later turns override earlier items sharing `(entity, slot)`.
+pub fn dedupe_intra_session_items(items: Vec<MemoryItem>) -> Vec<MemoryItem> {
+    let mut by_slot: HashMap<(String, String), usize> = HashMap::new();
+    let mut out: Vec<MemoryItem> = Vec::new();
+    for mut it in items {
+        let ent_k = compact_norm(&it.entity);
+        let slot_k = compact_norm(&it.slot);
+        if !slot_k.is_empty() {
+            if let Some(&prev_idx) = by_slot.get(&(ent_k.clone(), slot_k.clone())) {
+                let prev = &out[prev_idx];
+                if it.old_value.trim().is_empty() && prev.value != it.value {
+                    it.old_value = prev.value.clone();
+                }
+                out[prev_idx] = it;
+                continue;
+            }
+            by_slot.insert((ent_k, slot_k), out.len());
+        }
+        out.push(it);
+    }
+    out
+}
+
+pub fn format_item_bullet(item: &MemoryItem) -> String {
+    let ts_suf = if item.ts.trim().is_empty() { String::new() } else { format!("（{}）", item.ts.trim()) };
+    let head = if !item.old_value.trim().is_empty() {
+        format!("- 原来 {} → 改成 {}{}", item.old_value.trim(), item.value.trim(), ts_suf)
+    } else if !item.entity.trim().is_empty() && !item.value.contains(&item.entity) {
+        format!("- {}：{}{}", item.entity.trim(), item.value.trim(), ts_suf)
+    } else {
+        format!("- {}{}", item.value.trim(), ts_suf)
+    };
+    let meta = serde_json::json!({
+        "kind": item.kind,
+        "scope": item.scope,
+        "entity": item.entity,
+        "slot": item.slot,
+        "val": item.value,
+        "old": item.old_value,
+        "ts": item.ts,
+        "aliases": item.aliases,
+    });
+    format!("{head} <!-- lmemory-item:{meta} -->")
+}
+
+/// Unified guardrail extractor across all languages (`--no-llm` uses multilingual cue detector; LLM mode evaluates raw turns).
+pub fn extract_guardrails_from_vault(
+    vault: &Path,
+    all: bool,
+    dry_run: bool,
+    use_llm: bool,
+    days: usize,
+    cli_opt: Option<&str>,
+    model_opt: Option<&str>,
+) -> Value {
+    let notes_dir = zones::path(vault, "05 时间日志/会话摘录");
+    if !notes_dir.is_dir() {
+        return serde_json::json!({"scanned_files":0,"candidates":0,"created":0,"merged":0,"superseded":0,"llm_used":false,"llm_failed_batches":0,"items":[]});
+    }
+    let cutoff = (days > 0).then(|| {
+        crate::ops::effective_today().checked_sub_days(chrono::Days::new(days as u64)).unwrap_or(chrono::NaiveDate::MIN)
+    });
+    let cur_path = crate::ops::guardrails_cursor_path(vault);
+    let mut cursor: BTreeMap<String, (i64, u64)> = if all && days == 0 {
+        BTreeMap::new()
+    } else {
+        fs::read_to_string(&cur_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    };
+
+    #[derive(Clone)]
+    struct CandTurn {
+        id: String, source_rel: String, project: String, project_root: String,
+        prev_ask: String, prev_ans: String, user_text: String, category_guess: String, cand_line_idx: Option<usize>,
+    }
+
+    let mut md_files: Vec<PathBuf> = WalkDir::new(&notes_dir).into_iter().flatten()
+        .filter(|e| e.file_type().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+        .map(|e| e.path().to_path_buf()).collect();
+    md_files.sort();
+
+    let (mut cands, mut scanned_files, mut next_cursor) = (Vec::new(), 0usize, cursor.clone());
+    for p in &md_files {
+        let rel = p.strip_prefix(vault).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some(cut) = cutoff {
+            if let Ok(fd) = chrono::NaiveDate::parse_from_str(&fname.chars().take(10).collect::<String>(), "%Y-%m-%d") {
+                if fd < cut { continue; }
+            }
+        }
+        let Ok(md) = fs::metadata(p) else { continue; };
+        let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let size = md.len();
+        if !all && cursor.get(&rel) == Some(&(mtime, size)) { continue; }
+        let Ok(raw) = fs::read_to_string(p) else { continue; };
+        let (meta, _) = split_frontmatter(&raw);
+        if is_secret_page(&zones::canon(vault, &rel), &meta) { continue; }
+        if let Some(cut) = cutoff {
+            if let Some(fd) = meta.get("date").and_then(|d| chrono::NaiveDate::parse_from_str(&d.trim().chars().take(10).collect::<String>(), "%Y-%m-%d").ok()) {
+                if fd < cut { continue; }
+            }
+        }
+        scanned_files += 1;
+        next_cursor.insert(rel.clone(), (mtime, size));
+        let doc_type = meta.get("type").map(String::as_str).unwrap_or("");
+        let proj = meta.get("project").cloned().unwrap_or_default();
+        let proj_root = meta.get("project_root").cloned().unwrap_or_default();
+
+        if doc_type == "correction-candidates" || fname.ends_with("纠正候选.md") || fname.ends_with("Correction candidates.md") {
+            for (lidx, line) in raw.lines().enumerate() {
+                let caps = PENDING_CAND_ZH_RE.captures(line).map(|c| (c[2].to_string(), c[3].to_string(), c[6].to_string()))
+                    .or_else(|| PENDING_CAND_EN_RE.captures(line).map(|c| (c[2].to_string(), c[3].to_string(), c[6].to_string())));
+                let Some((said, c_proj, tail)) = caps else { continue; };
+                if !matches!(tail.as_str(), "待下次蒸馏判定" | "待蒸馏确认" | "pending the next distill") { continue; }
+                if let Some((cat, _)) = detect_correction_cue(&said) {
+                    cands.push(CandTurn {
+                        id: format!("c{}", cands.len()), source_rel: rel.clone(),
+                        project: if matches!(c_proj.as_str(), "未知" | "unknown") { String::new() } else { c_proj },
+                        project_root: String::new(), prev_ask: String::new(), prev_ans: String::new(),
+                        user_text: said, category_guess: cat, cand_line_idx: Some(lidx),
+                    });
+                }
+            }
+            continue;
+        }
+        if doc_type != "session-excerpt" { continue; }
+        let turns: Vec<_> = parse_page_turns(&meta, &raw).into_iter().filter(|t| !t.is_digest_bullet).collect();
+        for (idx, t) in turns.iter().enumerate() {
+            let ask = t.ask_raw.trim();
+            if ask.is_empty() || ask.chars().count() > 1000 { continue; }
+            if let Some((cat, _)) = detect_correction_cue(ask) {
+                let prev = idx.checked_sub(1).and_then(|pi| turns.get(pi));
+                cands.push(CandTurn {
+                    id: format!("t{}", cands.len()), source_rel: rel.clone(), project: proj.clone(),
+                    project_root: proj_root.clone(), prev_ask: prev.map(|pt| pt.ask_raw.clone()).unwrap_or_default(),
+                    prev_ans: prev.map(|pt| pt.ans_raw.clone()).unwrap_or_default(),
+                    user_text: ask.to_string(), category_guess: cat, cand_line_idx: None,
+                });
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct LlmItem {
+        #[serde(default)] id: String, #[serde(default)] keep: bool, #[serde(default)] when: String,
+        #[serde(default)] wrong: String, #[serde(default)] rule: String, #[serde(default)] scope: String, #[serde(default)] category: String,
+    }
+    #[derive(Deserialize)]
+    struct LlmBatchResp { #[serde(default)] items: Vec<LlmItem> }
+
+    let (mut llm_map, mut llm_used, mut llm_failed_batches, mut failed_files) = (HashMap::new(), false, 0usize, HashSet::new());
+    if use_llm && !cands.is_empty() {
+        for chunk in cands.chunks(12) {
+            let mut prompt = String::from(
+                "Evaluate these multilingual developer-AI correction candidates. Set `keep: true` ONLY for real AI mistakes or reusable cross-session guardrails; set `keep: false` for one-off instructions. Preserve original language & exact identifiers. Conservative default `scope: \"project\"`. Output ONLY JSON: {\"items\":[{\"id\":\"...\",\"keep\":true|false,\"when\":\"...\",\"wrong\":\"...\",\"rule\":\"...\",\"scope\":\"project|global\",\"category\":\"wrong_edit|bad_advice|missing_test|process_rule\"}]}\n\n"
+            );
+            for c in chunk {
+                prompt.push_str(&format!(
+                    "- id={} project={} prev_ask={} prev_ans={} user={}\n",
+                    c.id, if c.project.is_empty() { "unknown" } else { &c.project },
+                    clean_rule_sentence(&c.prev_ask, 100), clean_rule_sentence(&c.prev_ans, 120), clean_rule_sentence(&c.user_text, 240)
+                ));
+            }
+            let mut ok = false;
+            if let Ok(reply) = crate::llm::complete(Some(vault), &prompt, "guardrails", cli_opt, model_opt) {
+                if let (Some(s), Some(e)) = (reply.find('{'), reply.rfind('}')) {
+                    if s <= e {
+                        if let Ok(parsed) = serde_json::from_str::<LlmBatchResp>(&reply[s..=e]) {
+                            llm_used = true; ok = true;
+                            for it in parsed.items { if !it.id.is_empty() { llm_map.insert(it.id.clone(), it); } }
+                        }
+                    }
+                }
+            }
+            if !ok {
+                llm_failed_batches += 1;
+                for c in chunk { failed_files.insert(c.source_rel.clone()); }
+            }
+        }
+    }
+
+    let (mut created, mut merged, mut superseded) = (0usize, 0usize, 0usize);
+    let mut items_out: Vec<Value> = Vec::new();
+    let mut cand_updates: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+
+    for c in &cands {
+        let (when_s, wrong_s, rule_s, scope_s, cat_s) = if use_llm {
+            let Some(llm) = llm_map.get(&c.id) else { continue; };
+            if !llm.keep || llm.rule.trim().is_empty() { continue; }
+            (llm.when.trim().to_string(), llm.wrong.trim().to_string(), llm.rule.trim().to_string(),
+             (!llm.scope.trim().is_empty()).then_some(llm.scope.as_str()),
+             if llm.category.trim().is_empty() { c.category_guess.as_str() } else { llm.category.as_str() })
+        } else {
+            let prev_corr = !c.prev_ask.trim().is_empty() && detect_correction_cue(&c.prev_ask).is_some();
+            let w = if !c.prev_ask.trim().is_empty() && !prev_corr { clean_rule_sentence(&c.prev_ask, 100) } else { String::new() };
+            let wr = if !c.prev_ans.trim().is_empty() && !prev_corr { clean_rule_sentence(&c.prev_ans, 140) } else { String::new() };
+            (w, wr, clean_rule_sentence(&c.user_text, 280), None, c.category_guess.as_str())
+        };
+        if dry_run {
+            let (sc, conf, pn, _) = crate::ops::resolve_guardrail_scope(
+                scope_s, &rule_s, &wrong_s, &when_s,
+                (!c.project.is_empty()).then_some(c.project.as_str()),
+                (!c.project_root.is_empty()).then_some(c.project_root.as_str()),
+                zones::lang(vault) == "en",
+            );
+            items_out.push(serde_json::json!({
+                "source": c.source_rel, "scope": sc, "confidence": conf, "project": pn,
+                "category": cat_s, "when": when_s, "wrong": wrong_s, "rule": rule_s,
+            }));
+            continue;
+        }
+        let src_link = format!("[[{}]]", c.source_rel.strip_suffix(".md").unwrap_or(&c.source_rel));
+        if let Ok(res) = crate::ops::upsert_guardrail(vault, &crate::ops::GuardrailInput {
+            new_text: &rule_s, old_text: (!wrong_s.is_empty()).then_some(wrong_s.as_str()),
+            when: (!when_s.is_empty()).then_some(when_s.as_str()), scope: scope_s,
+            project: (!c.project.is_empty()).then_some(c.project.as_str()),
+            project_root: (!c.project_root.is_empty()).then_some(c.project_root.as_str()),
+            category: Some(cat_s), source: Some("lmemory-guardrails-extract"), source_ref: Some(&src_link),
+            commit_git: false, ..Default::default()
+        }) {
+            match res.mode.as_str() { "merged" => merged += 1, "superseded" => superseded += 1, _ => created += 1 }
+            if let Some(lidx) = c.cand_line_idx {
+                cand_updates.entry(c.source_rel.clone()).or_default()
+                    .push((lidx, format!("[[{}]]", res.written.strip_suffix(".md").unwrap_or(&res.written))));
+            }
+            items_out.push(serde_json::json!({"written": res.written, "mode": res.mode, "category": cat_s, "source": c.source_rel}));
+        }
+    }
+
+    if !dry_run {
+        for (rel, updates) in cand_updates {
+            let p = vault.join(&rel);
+            if let Ok(raw) = fs::read_to_string(&p) {
+                let mut lines: Vec<String> = raw.lines().map(String::from).collect();
+                let mut changed = false;
+                for (lidx, link_new) in updates {
+                    if let Some(line) = lines.get_mut(lidx) {
+                        for tail in ["待下次蒸馏判定", "待蒸馏确认", "pending the next distill"] {
+                            if line.ends_with(tail) {
+                                let pfx = &line[..line.len().saturating_sub(tail.len())];
+                                *line = format!("{pfx}{}", if tail == "pending the next distill" { format!("verdict: holds → {link_new}") } else { format!("判定：成立 → {link_new}") });
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    let _ = crate::config::atomic_write(&p, format!("{}\n", lines.join("\n")).as_bytes());
+                    if let Ok(md) = fs::metadata(&p) {
+                        let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+                        next_cursor.insert(rel, (mtime, md.len()));
+                    }
+                }
+            }
+        }
+        for fr in &failed_files { next_cursor.remove(fr); }
+        cursor = next_cursor;
+        if let Some(par) = cur_path.parent() { let _ = fs::create_dir_all(par); }
+        if let Ok(js) = serde_json::to_string(&cursor) { let _ = crate::config::atomic_write(&cur_path, js.as_bytes()); }
+    }
+
+    serde_json::json!({
+        "scanned_files": scanned_files, "candidates": cands.len(), "created": created, "merged": merged,
+        "superseded": superseded, "llm_used": llm_used, "llm_failed_batches": llm_failed_batches, "items": items_out,
+    })
+}

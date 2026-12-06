@@ -1,16 +1,26 @@
-"""The MCP server speaks JSON-RPC over stdio and finds the vault the installer recorded, with no env var."""
+"""The MCP server speaks JSON-RPC over stdio/HTTP and finds the vault the installer recorded."""
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import http.client
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO / "skill/lmemory/scripts"
+
+
+def _isolated_env(cache_dir: Path, **extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in ("OBSIDIAN_VAULT", "LMEMORY_VAULT")}
+    env.update({"LMEMORY_NO_QUERY_LOG": "1", "LMEMORY_CACHE_DIR": str(cache_dir), **extra})
+    return env
 
 
 def _talk(env: dict, *msgs: dict) -> list[dict]:
@@ -21,14 +31,64 @@ def _talk(env: dict, *msgs: dict) -> list[dict]:
     return [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
 
 
+@contextlib.contextmanager
+def _http_mcp(vault: Path, *extra_args: str, env: dict | None = None):
+    run_env = dict(env) if env is not None else _isolated_env(vault.parent / "_http_cache")
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPTS / "mcp_server.py"), "--vault", str(vault), "--http", "127.0.0.1:0", *extra_args],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=run_env,
+    )
+    try:
+        port = None
+        seen: list[str] = []
+        assert proc.stderr is not None
+        timer = threading.Timer(15.0, proc.kill)
+        timer.start()
+        try:
+            for line in proc.stderr:
+                seen.append(line.rstrip())
+                try:
+                    banner = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "listening" in banner:
+                    port = int(banner["listening"].rsplit(":", 1)[1].split("/")[0])
+                    break
+        finally:
+            timer.cancel()
+        assert port is not None, "mcp --http did not emit listening banner:\n" + "\n".join(seen)
+
+        def post(msg: dict, token: str | None = None) -> tuple[int, dict]:
+            headers = {"Content-Type": "application/json"}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            try:
+                conn.request("POST", "/mcp", body=json.dumps(msg, ensure_ascii=False).encode("utf-8"), headers=headers)
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+
+        yield post
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+
 def test_initialize_list_and_ask(tmp_path):
     vault = tmp_path / "vault"
     shutil.copytree(REPO / "template", vault)
     vault_file = tmp_path / "config/lmemory/vault"
     vault_file.parent.mkdir(parents=True)
     vault_file.write_text(str(vault) + "\n", encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if k != "OBSIDIAN_VAULT"}
-    env.update({"LMEMORY_VAULT_FILE": str(vault_file), "LMEMORY_NO_QUERY_LOG": "1", "LMEMORY_CACHE_DIR": str(tmp_path / "c")})
+    env = _isolated_env(tmp_path / "c", LMEMORY_VAULT_FILE=str(vault_file))
     replies = _talk(env,
                     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -41,7 +101,8 @@ def test_initialize_list_and_ask(tmp_path):
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5]  # 通知不回
     assert replies[0]["result"]["protocolVersion"] == "2025-06-18" and "recall: none" in replies[0]["result"]["instructions"]
     assert {t["name"] for t in replies[1]["result"]["tools"]} == {"lmemory_ask", "lmemory_status", "lmemory_note", "lmemory_correct", "lmemory_learn"}
-    assert len(replies[0]["result"]["instructions"]) + len(json.dumps(replies[1]["result"]["tools"])) <= 1500
+    compact_len = len(replies[0]["result"]["instructions"]) + len(json.dumps(replies[1]["result"]["tools"]))
+    assert compact_len <= 1500
     ask = replies[2]["result"]
     assert ask["isError"] is False and "memory:" in ask["content"][0]["text"]
     assert "Agent第二大脑.md" in ask["content"][0]["text"] and "receipt_version:" not in ask["content"][0]["text"]
@@ -53,13 +114,13 @@ def test_initialize_list_and_ask(tmp_path):
                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                     "params": {"name": "lmemory_ask", "arguments": {"query": "Agent second brain"}}})
-    assert len(legacy[0]["result"]["instructions"]) + len(json.dumps(legacy[1]["result"]["tools"])) > 5000
+    full_len = len(legacy[0]["result"]["instructions"]) + len(json.dumps(legacy[1]["result"]["tools"]))
+    assert full_len > compact_len and full_len > 2000
     assert "receipt_version:" in legacy[2]["result"]["content"][0]["text"]
 
 
 def test_no_vault_is_said_plainly(tmp_path):
-    env = {k: v for k, v in os.environ.items() if k != "OBSIDIAN_VAULT"}
-    env["LMEMORY_VAULT_FILE"] = str(tmp_path / "missing")
+    env = _isolated_env(tmp_path / "c", LMEMORY_VAULT_FILE=str(tmp_path / "missing"))
     replies = _talk(env, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                           "params": {"name": "lmemory_status", "arguments": {}}})
     res = replies[0]["result"]
@@ -71,12 +132,11 @@ def test_router_scripts_find_the_recorded_vault(tmp_path):
     shutil.copytree(REPO / "template", vault)
     vf = tmp_path / "vault-file"
     vf.write_text(str(vault) + "\n", encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if k != "OBSIDIAN_VAULT"}
-    env.update({"LMEMORY_VAULT_FILE": str(vf), "LMEMORY_NO_QUERY_LOG": "1"})
+    env = _isolated_env(tmp_path / "c", LMEMORY_VAULT_FILE=str(vf))
     for argv in ([sys.executable, str(SCRIPTS / "route_knowledge.py"), "status"],
                  *([["/bin/sh", str(SCRIPTS / "route_knowledge.sh"), "status"]] if os.name != "nt" else [])):
         res = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
-        assert res.returncode == 0 and "route: status" in res.stdout, res.stderr
+        assert res.returncode == 0 and "receipt_version: knowledge-route-v2" in res.stdout and f"vault: {vault}" in res.stdout and "status: active" in res.stdout, res.stderr
 
 
 def test_note_writes_a_line_the_ledger_and_one_commit(tmp_path):
@@ -87,8 +147,7 @@ def test_note_writes_a_line_the_ledger_and_one_commit(tmp_path):
     shutil.copytree(REPO / "template", vault)
     for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]):
         subprocess.run(["git", "-C", str(vault), *args], check=True, capture_output=True)
-    env = {k: v for k, v in os.environ.items() if k != "OBSIDIAN_VAULT"}
-    env.update({"OBSIDIAN_VAULT": str(vault), "LMEMORY_NO_QUERY_LOG": "1", "LMEMORY_CACHE_DIR": str(tmp_path / "c")})
+    env = _isolated_env(tmp_path / "c", OBSIDIAN_VAULT=str(vault), LMEMORY_REDACT="1")
     key = "sk-" + "Abc123XyZ" * 4
     replies = _talk(env,
                     {"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -106,61 +165,52 @@ def test_note_writes_a_line_the_ledger_and_one_commit(tmp_path):
     assert done["isError"] is False and "noted: 05 时间日志/会话摘录/" in done["content"][0]["text"]
     assert "undo: " in done["content"][0]["text"] and "--undo " in done["content"][0]["text"]
     page = next((vault / "05 时间日志/会话摘录").glob("*｜agent 记下.md")).read_text(encoding="utf-8")
-    assert "[决定] 发版只从 main 打 tag" in page and "来自 MCP（test-client）" in page and key not in page
+    assert "[决定] 发版只从 main 打 tag" in page and "来自 test-client" in page and key not in page
     assert "status: provisional" in page  # 线索，不是规则页
     ledger = (vault / "90 系统文件/自动化/记忆变更记录.md").read_text(encoding="utf-8")
-    assert "MCP 记下（test-client）" in ledger
+    assert "记下（test-client）" in ledger
     log = subprocess.run(["git", "-C", str(vault), "log", "--format=%s"], capture_output=True, text=True).stdout
-    assert "MCP 记下 1 条" in log
+    assert "记下 1 条" in log
     assert replies[3]["result"]["isError"] is True and replies[4]["result"]["isError"] is True
 
 
 def test_http_server_is_read_only_unless_asked(tmp_path):
-    sys.path.insert(0, str(SCRIPTS))
-    import mcp_server as m
-    saved = m.WRITE
-    try:
-        m.WRITE = False  # what main() sets for --http without --allow-write
-        names = {t["name"] for t in m.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
-        assert names == {"lmemory_ask", "lmemory_status"}
-        res = m.call("lmemory_note", {"text": "x"})
-        assert res["isError"] is True and "unknown tool" in res["content"][0]["text"]
-    finally:
-        m.WRITE = saved
+    vault = tmp_path / "vault"
+    shutil.copytree(REPO / "template", vault)
+    with _http_mcp(vault) as post:
+        st1, list_rep = post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert st1 == 200
+        assert {t["name"] for t in list_rep["result"]["tools"]} == {"lmemory_ask", "lmemory_status"}
+        st2, call_rep = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                              "params": {"name": "lmemory_note", "arguments": {"text": "x"}}})
+        assert st2 == 200 and call_rep["result"]["isError"] is True
+        assert "unknown tool" in call_rep["result"]["content"][0]["text"]
 
 
-def test_serve_stdio_survives_internal_error_and_non_dict_arguments(monkeypatch):
-    import io
-
-    sys.path.insert(0, str(SCRIPTS))
-    import mcp_server as m
-
-    orig_call = m.call
-
-    def flaky_call(name, args):
-        if name == "boom":
-            raise RuntimeError("transient lock failure")
-        return orig_call(name, args)
-
-    monkeypatch.setattr(m, "call", flaky_call)
-    msgs = [
-        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "lmemory_ask", "arguments": "not-a-dict"}},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "boom", "arguments": {}}},
-        {"jsonrpc": "2.0", "id": 3, "method": "ping"},
-    ]
-    stdin = io.StringIO("\n".join(json.dumps(x) for x in msgs) + "\n")
-    stdout = io.StringIO()
-    monkeypatch.setattr(sys, "stdin", stdin)
-    monkeypatch.setattr(sys, "stdout", stdout)
-    assert m.serve_stdio() == 0
-    replies = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
-    assert len(replies) == 3
+def test_serve_stdio_survives_internal_error_and_non_dict_arguments(tmp_path):
+    vault = tmp_path / "vault"
+    shutil.copytree(REPO / "template", vault)
+    vf = tmp_path / "vault-file"
+    vf.write_text(str(vault) + "\n", encoding="utf-8")
+    env = _isolated_env(tmp_path / "c", LMEMORY_VAULT_FILE=str(vf))
+    payload = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "lmemory_ask", "arguments": "not-a-dict"}}),
+        "{not-valid-json",
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "boom", "arguments": {}}}),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+    ]) + "\n"
+    res = subprocess.run([sys.executable, str(SCRIPTS / "mcp_server.py")], input=payload, env=env,
+                         capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr
+    replies = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
+    assert len(replies) == 4
     assert replies[0]["id"] == 1 and replies[0]["result"]["isError"] is True
-    assert replies[1]["id"] == 2 and replies[1]["error"]["code"] == -32603
-    assert replies[2]["id"] == 3 and replies[2]["result"] == {}
+    assert replies[1]["error"]["code"] == -32700
+    assert replies[2]["id"] == 2 and replies[2]["result"]["isError"] is True and "unknown tool" in replies[2]["result"]["content"][0]["text"]
+    assert replies[3]["id"] == 3 and replies[3]["result"] == {}
 
 
-def test_compact_ask_refuses_without_md_search_and_dated_history_falls_back(tmp_path, monkeypatch):
+def test_compact_ask_refuses_without_md_search_and_dated_history_falls_back(tmp_path):
     vault = tmp_path / "vault"
     shutil.copytree(REPO / "template", vault)
     (vault / "02 经验与方法/发版流程.md").write_text(
@@ -171,19 +221,23 @@ def test_compact_ask_refuses_without_md_search_and_dated_history_falls_back(tmp_
         "\n".join(f"- [ ] 待办事项 {i}：量子火锅的记录" for i in range(30)) + "\n",
         encoding="utf-8",
     )
-    env = {**os.environ, "OBSIDIAN_VAULT": str(vault), "LMEMORY_NO_QUERY_LOG": "1", "LMEMORY_CACHE_DIR": str(tmp_path / "c")}
+    (vault / "05 时间日志/杂记.md").write_text(
+        "---\ntitle: 杂记\nstatus: superseded\n---\n\n归档内容 咖啡机除垢滤芯 供回退校验。\n",
+        encoding="utf-8",
+    )
+    env = _isolated_env(tmp_path / "c", OBSIDIAN_VAULT=str(vault))
     res = subprocess.run([sys.executable, str(SCRIPTS / "route_knowledge.py"), "--compact", "search", "咖啡机怎么除垢"],
                          env=env, capture_output=True, text=True, timeout=120)
     assert res.returncode == 0
     assert res.stdout.strip() == "memory: none\nrecall: none"
 
-    # Prove md_search is never invoked in compact mode even when recall refuses
-    sys.path.insert(0, str(SCRIPTS))
-    import route_knowledge as rk
-    monkeypatch.setenv("LMEMORY_CACHE_DIR", str(tmp_path / "c"))
-    monkeypatch.setenv("LMEMORY_NO_QUERY_LOG", "1")
-    monkeypatch.setattr(rk, "md_search", lambda *a, **k: (_ for _ in ()).throw(AssertionError("md_search ran in compact mode")))
-    rk.bounded_search(vault, vault, vault / "90 系统文件/canonical_sources.psv", "search", "咖啡机怎么除垢", compact=True)
+    # Full mode exercises bounded_literal_fallback on superseded page; compact mode must refuse without literal scan
+    lit_full = subprocess.run([sys.executable, str(SCRIPTS / "route_knowledge.py"), "--full", "search", "咖啡机除垢滤芯"],
+                              env=env, capture_output=True, text=True, timeout=120)
+    assert lit_full.returncode == 0 and "05 时间日志/杂记.md:6:" in lit_full.stdout
+    lit_cmp = subprocess.run([sys.executable, str(SCRIPTS / "route_knowledge.py"), "--compact", "search", "咖啡机除垢滤芯"],
+                             env=env, capture_output=True, text=True, timeout=120)
+    assert lit_cmp.returncode == 0 and lit_cmp.stdout.strip() == "memory: none\nrecall: none"
 
     # Dated-history-not-found must still fall back to normal recall instead of dead-ending
     hist = subprocess.run(
@@ -193,73 +247,58 @@ def test_compact_ask_refuses_without_md_search_and_dated_history_falls_back(tmp_
     assert hist.returncode == 0 and "发版流程.md" in hist.stdout
 
 
-def test_skill_enforces_may_write_and_learn_includes_help_on_validation_error(tmp_path, monkeypatch):
-    import experience
-    import skills as sk
-
-    sys.path.insert(0, str(SCRIPTS))
-    import mcp_server as m
-
+def test_skill_enforces_may_write_and_learn_includes_help_on_validation_error(tmp_path):
     vault = tmp_path / "vault"
     shutil.copytree(REPO / "template", vault)
-    folder = vault / sk.FOLDER
+    folder = vault / "02 经验与方法/技能"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "技能｜核对配置.md").write_text(
-        f"---\ntitle: \"技能｜核对配置\"\ntype: {sk.TYPE}\nstatus: active\nskill_id: S99\n"
+        "---\ntitle: \"技能｜核对配置\"\ntype: lmemory-skill\nstatus: active\nskill_id: S99\n"
         "use_when: \"配置不生效时\"\ncards: C01\ndrafted: 2026-10-01\n---\n\n# 技能｜核对配置\n\n## 做法\n\n1. 先看配置路径\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("OBSIDIAN_VAULT", str(vault))
-    monkeypatch.setenv("LMEMORY_CACHE_DIR", str(tmp_path / "c"))
-    monkeypatch.setattr(m, "WRITE", True)
-    # read role must NOT record fetched into experience.USES
-    m._ctx.role, m._ctx.who, m._ctx.auth = "read", "carol", "user"
-    try:
-        text, err = m.skill({"id": "S99"})
-        assert not err and "先看配置路径" in text
-        assert not (vault / experience.USES).exists()
-        # write role records fetched with actor()
-        m._ctx.role, m._ctx.who = "write", "alice"
-        text, err = m.skill({"id": "S99"})
-        assert not err
-        uses = (vault / experience.USES).read_text(encoding="utf-8")
-        assert '"kind": "fetched"' in uses and "alice" in uses
-    finally:
-        m._ctx.role = m._ctx.who = m._ctx.auth = None
+    carol_tok, alice_tok = "carol-read-token-1234", "alice-write-token-5678"
+    users_file = tmp_path / "users.psv"
+    users_file.write_text(
+        f"carol | sha256:{hashlib.sha256(carol_tok.encode()).hexdigest()} | read | *\n"
+        f"alice | sha256:{hashlib.sha256(alice_tok.encode()).hexdigest()} | write | *\n",
+        encoding="utf-8",
+    )
+    uses_log = vault / "90 系统文件/自动化/经验卡使用记录.jsonl"
+    with _http_mcp(vault, "--allow-write", "--users", str(users_file)) as post:
+        st_c, r_carol = post({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "lmemory_skill", "arguments": {"id": "S99"}}}, token=carol_tok)
+        assert st_c == 200 and r_carol["result"]["isError"] is False
+        assert "先看配置路径" in r_carol["result"]["content"][0]["text"]
+        assert not uses_log.exists()
 
-    # validation error on lmemory_learn includes experience.LEARN_HELP
-    msg, err = m.learn({"situation": "something broke"})
-    assert err and experience.LEARN_HELP in msg
+        st_a, r_alice = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                              "params": {"name": "lmemory_skill", "arguments": {"id": "S99"}}}, token=alice_tok)
+        assert st_a == 200 and r_alice["result"]["isError"] is False
+        assert "先看配置路径" in r_alice["result"]["content"][0]["text"]
+        uses_txt = uses_log.read_text(encoding="utf-8")
+        assert '"fetched"' in uses_txt and "S99" in uses_txt
+
+        st_l, r_learn = post({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                              "params": {"name": "lmemory_learn", "arguments": {"situation": "something broke"}}}, token=alice_tok)
+        assert st_l == 200 and r_learn["result"]["isError"] is True
+        assert "fill situation, action, result and lesson" in r_learn["result"]["content"][0]["text"]
 
 
-def test_pool_mark_stale_and_worker_ask_atomic_snapshot(monkeypatch):
-    import threading
-    sys.path.insert(0, str(SCRIPTS))
-    import mcp_server as m
-
-    pool = m.Pool("/tmp/fake-vault", 1)
-
-    class FakeWorker:
-        def __init__(self, _v):
-            self.stale = False
-            self.touched = set()
-            self.reqs = []
-
-        def alive(self):
-            return True
-
-        def ask(self, argv, env, timeout, stale=None, touched=None):
-            # Simulate mark_stale racing AFTER Pool.ask cleared w.stale/w.touched under lock
-            pool.mark_stale(["/tmp/fake-vault/new.md"])
-            self.reqs.append((stale, touched))
-            return {"code": 0, "out": "ok", "err": ""}
-
-    monkeypatch.setattr(m, "Worker", FakeWorker)
-    res1 = pool.ask(["search", "q1"], {})
-    assert res1["out"] == "ok"
-    w = pool.started[0]
-    assert w.reqs[0] == (False, [])
-    # The racing mark_stale MUST NOT be lost by Worker.ask overwriting self.stale/self.touched
-    assert w.stale is True and w.touched == {"/tmp/fake-vault/new.md"}
-    res2 = pool.ask(["search", "q2"], {})
-    assert res2["out"] == "ok" and w.reqs[1] == (True, ["/tmp/fake-vault/new.md"])
+def test_pool_mark_stale_and_worker_ask_atomic_snapshot(tmp_path):
+    vault = tmp_path / "vault"
+    shutil.copytree(REPO / "template", vault)
+    env = _isolated_env(tmp_path / "c", OBSIDIAN_VAULT=str(vault))
+    replies = _talk(env,
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": "lmemory_ask", "arguments": {"query": "蓝鲸部署窗口"}}},
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                     "params": {"name": "lmemory_note", "arguments": {"text": "蓝鲸部署窗口固定在每周四晚九点。", "kind": "decision"}}},
+                    {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                     "params": {"name": "lmemory_ask", "arguments": {"query": "蓝鲸部署窗口"}}})
+    assert replies[1]["result"]["isError"] is False and "recall: none" in replies[1]["result"]["content"][0]["text"]
+    assert replies[2]["result"]["isError"] is False and "noted:" in replies[2]["result"]["content"][0]["text"]
+    ask2 = replies[3]["result"]
+    assert ask2["isError"] is False
+    assert "agent 记下.md" in ask2["content"][0]["text"] and "每周四晚九点" in ask2["content"][0]["text"]

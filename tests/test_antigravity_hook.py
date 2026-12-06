@@ -243,7 +243,7 @@ class TestAntigravityHook(unittest.TestCase):
                 mock.patch.object(mod.subprocess, "Popen") as popen,
                 redirect_stdout(buf),
             ):
-                rc = mod.cmd_stop({"transcriptPath": str(tpath), "conversationId": "c-stop", "cwd": str(root)})
+                rc = mod.cmd_stop({"transcriptPath": str(tpath), "conversationId": "c-stop", "cwd": ""})
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(buf.getvalue()), {})
             self.assertTrue(popen.called)

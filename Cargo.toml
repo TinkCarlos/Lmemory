@@ -25,6 +25,8 @@ fs2 = "0.4"
 tiny_http = "0.12"
 ureq = { version = "2.10", features = ["json"] }
 once_cell = "1.20"
+unicode-segmentation = "1.13"
+fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries-native-tls", "hf-hub-native-tls", "fancy-regex"] }
 
 [profile.release]
 opt-level = 3
