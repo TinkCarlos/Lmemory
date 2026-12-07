@@ -32,7 +32,7 @@ lmemory demo --lang zh
 也可以直接运行固定发布版的演示。
 
 ```sh
-uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.3.0 lmemory demo --lang zh
+uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.3.1 lmemory demo --lang zh
 ```
 
 接入客户端可下载 [macOS 与 Linux 安装脚本](https://github.com/TinkCarlos/Lmemory/releases/latest/download/bootstrap.sh)、[Windows 安装脚本](https://github.com/TinkCarlos/Lmemory/releases/latest/download/bootstrap.ps1)或 [Claude Desktop 扩展](https://github.com/TinkCarlos/Lmemory/releases/latest/download/Lmemory.mcpb)。客户端选项见[安装指南](docs/INSTALL.zh.md)。

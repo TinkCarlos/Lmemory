@@ -4,6 +4,14 @@
 
 Nothing yet.
 
+## 2.3.1 — 2026-12-07
+
+Fixes macOS CoreML `$TMPDIR` leaks, deduplicates concurrent `agy-hook` background imports, and defers short-lived local embedding passes.
+
+- **Pin `fastembed` execution provider to CPU (`src/embed.rs`).** Configures `build_text_init_options` and `build_rerank_init_options` with `AutoDevicePolicy::PreferCPU` across `TextEmbedding` and `TextRerank` initializations so macOS CoreML no longer leaks ~366 MB `onnxruntime-*` temporary files per cold start into `$TMPDIR`.
+- **Singleflight non-blocking locking for `agy-hook` (`src/config.rs`, `src/capture.rs`).** Adds `try_acquire_named_lock` using `fs2::lock_contended_error()` so `agy-hook stop|end` and `import-bg` deduplicate concurrent reflection jobs per conversation/transcript.
+- **Deferred hook embeddings (`src/import.rs`, `src/index.rs`).** Adds `refresh_with_embed(..., sync_embed: false)` for `import_single_file_reflect` while preserving `meta('embed_dirty', '1')` until `clear_embed_dirty_if_complete` confirms all active non-refusal passages have embeddings for the current model.
+
 ## 2.3.0 — 2026-12-07
 
 Consolidates the entire runtime engine into native Rust (`src/`), upgrades multilingual recall and post-session guardrail reflection, and ships full Linux/macOS/Windows/Docker CI coverage.
