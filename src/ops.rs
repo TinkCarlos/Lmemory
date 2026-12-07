@@ -1807,27 +1807,115 @@ pub fn apply_skill_actions(
     rep
 }
 
-fn default_auto_sync_dirs() -> Vec<PathBuf> {
-    if let Ok(raw) = env::var("LMEMORY_SKILL_SYNC_DIRS") {
-        let dirs: Vec<PathBuf> = env::split_paths(&raw).filter(|p| !p.as_os_str().is_empty()).collect();
-        if !dirs.is_empty() { return dirs; }
+fn is_safe_auto_slug(slug: &str) -> bool {
+    slug.starts_with(AUTO_SKILL_PREFIX) && !slug.contains('/') && !slug.contains('\\') && !slug.contains("..")
+}
+
+fn read_auto_sync_manifest(dir: &Path) -> Option<Vec<String>> {
+    let raw = fs::read_to_string(dir.join(AUTO_SYNC_MANIFEST)).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    if val.get("by").and_then(|v| v.as_str()) != Some("lmemory-auto-skill-sync") {
+        return None;
     }
-    let h = home_dir();
-    [h.join(".agents/skills"), h.join(".gemini/config/skills"), h.join(".claude/skills"), h.join(".codex/skills")]
-        .into_iter().filter(|d| d.is_dir()).collect()
+    Some(
+        val.get("managed_slugs")
+            .and_then(|a| a.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
+    )
+}
+
+fn write_auto_sync_manifest(dir: &Path, mode: Option<&str>, slugs: &[String]) {
+    let man_json = match mode {
+        Some(m) => json!({"by": "lmemory-auto-skill-sync", "mode": m, "managed_slugs": slugs}),
+        None => json!({"by": "lmemory-auto-skill-sync", "managed_slugs": slugs}),
+    };
+    let _ = atomic_write(
+        &dir.join(AUTO_SYNC_MANIFEST),
+        format!("{}\n", serde_json::to_string_pretty(&man_json).unwrap_or_default()).as_bytes(),
+    );
+}
+
+fn remove_auto_skill_entry(p: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p) else { return false; };
+    if meta.file_type().is_symlink() {
+        fs::remove_file(p).or_else(|_| fs::remove_dir(p)).is_ok()
+    } else if meta.is_dir() {
+        fs::remove_dir_all(p).is_ok()
+    } else {
+        fs::remove_file(p).is_ok()
+    }
+}
+
+fn same_real_dir(a: &Path, b: &Path) -> bool {
+    fs::canonicalize(a).ok().zip(fs::canonicalize(b).ok()).is_some_and(|(pa, pb)| pa == pb)
+}
+
+fn cleanup_stale_auto_entries(dir: &Path, before: &[String], keep: &BTreeMap<String, String>, removed: &mut Vec<String>) {
+    for old_slug in before {
+        if !keep.contains_key(old_slug) && is_safe_auto_slug(old_slug) && remove_auto_skill_entry(&dir.join(old_slug)) {
+            removed.push(dir.join(old_slug).display().to_string());
+        }
+    }
+}
+
+fn write_canonical_auto_entries(
+    dir: &Path,
+    desired: &BTreeMap<String, String>,
+    before: &[String],
+    all_written: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
+    let mut written = Vec::new();
+    for (slug, text) in desired {
+        if !is_safe_auto_slug(slug) { continue; }
+        let entry_dir = dir.join(slug);
+        match fs::symlink_metadata(&entry_dir) {
+            Ok(meta) => {
+                if !before.iter().any(|s| s == slug) {
+                    // Double-lock protection: never overwrite untracked manual entries.
+                    continue;
+                }
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    let _ = remove_auto_skill_entry(&entry_dir);
+                }
+            }
+            Err(_) => {}
+        }
+        atomic_write(&entry_dir.join("SKILL.md"), redact(text).as_bytes()).map_err(|e| e.to_string())?;
+        written.push(slug.clone());
+        all_written.push(entry_dir.display().to_string());
+    }
+    Ok(written)
+}
+
+fn create_dir_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(src, dst)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (src, dst);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "symlinks unsupported"))
+    }
 }
 
 pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]>) -> Result<Value, String> {
     if explicit_dests.is_none() && !env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
         return Ok(json!({"sync": "off"}));
     }
-    let dests: Vec<PathBuf> = match explicit_dests {
-        Some(d) => d.to_vec(),
-        None => default_auto_sync_dirs(),
+    let env_dests: Option<Vec<PathBuf>> = if explicit_dests.is_none() {
+        env::var("LMEMORY_SKILL_SYNC_DIRS").ok().map(|raw| {
+            env::split_paths(&raw).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>()
+        }).filter(|v| !v.is_empty())
+    } else {
+        None
     };
-    if dests.is_empty() {
-        return Ok(json!({"sync": "done", "dests": [], "written": [], "removed": []}));
-    }
+
     let include_drafts = env_flag_on("LMEMORY_AUTO_SKILL_SYNC_DRAFTS", false);
     let mut desired: BTreeMap<String, String> = BTreeMap::new();
     for s in load_skills(vault, false).into_iter().filter(|s| s.managed == "auto" && (s.status == "active" || (include_drafts && s.status == "draft"))) {
@@ -1851,38 +1939,98 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
     }
 
     let (mut all_written, mut all_removed, mut used_dests) = (Vec::new(), Vec::new(), Vec::new());
-    for dest in dests {
-        fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-        let man_p = dest.join(AUTO_SYNC_MANIFEST);
-        let before: Vec<String> = fs::read_to_string(&man_p).ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.get("managed_slugs").and_then(|a| a.as_array()).cloned())
-            .map(|a| a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        let mut written_here = Vec::new();
-        for (slug, text) in &desired {
-            if !slug.starts_with(AUTO_SKILL_PREFIX) || slug.contains('/') || slug.contains('\\') || slug.contains("..") { continue; }
-            let target = dest.join(slug).join("SKILL.md");
-            atomic_write(&target, redact(text).as_bytes()).map_err(|e| e.to_string())?;
-            written_here.push(slug.clone());
-            all_written.push(format!("{}/{slug}", dest.display()));
+
+    if let Some(dests) = explicit_dests.map(|d| d.to_vec()).or(env_dests) {
+        for dest in dests {
+            fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+            let before = read_auto_sync_manifest(&dest).unwrap_or_default();
+            let written_here = write_canonical_auto_entries(&dest, &desired, &before, &mut all_written)?;
+            cleanup_stale_auto_entries(&dest, &before, &desired, &mut all_removed);
+            write_auto_sync_manifest(&dest, None, &written_here);
+            used_dests.push(dest.display().to_string());
         }
-        for old_slug in before {
-            if !desired.contains_key(&old_slug)
-                && old_slug.starts_with(AUTO_SKILL_PREFIX)
-                && !old_slug.contains('/') && !old_slug.contains('\\') && !old_slug.contains("..")
-            {
-                let p = dest.join(&old_slug);
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                    all_removed.push(format!("{}/{old_slug}", dest.display()));
-                }
-            }
-        }
-        let man_json = json!({"by": "lmemory-auto-skill-sync", "managed_slugs": written_here});
-        let _ = atomic_write(&man_p, format!("{}\n", serde_json::to_string_pretty(&man_json).unwrap_or_default()).as_bytes());
-        used_dests.push(dest.display().to_string());
+        return Ok(json!({"sync": "done", "dests": used_dests, "written": all_written, "removed": all_removed}));
     }
+
+    // Default single-source mode: canonical files live in ~/.agents/skills; host mirrors link to it.
+    let h = home_dir();
+    let canonical = h.join(".agents").join("skills");
+    let raw_mirrors = [
+        h.join(".claude").join("skills"),
+        h.join(".codex").join("skills"),
+        h.join(".cursor").join("skills"),
+        h.join(".pi").join("agent").join("skills"),
+    ];
+    let mirrors: Vec<PathBuf> = raw_mirrors
+        .into_iter()
+        .filter(|d| d.is_dir() && !same_real_dir(d, &canonical))
+        .collect();
+    let legacy_agy = h.join(".gemini").join("config").join("skills");
+
+    let need_canonical = canonical.is_dir() || (!desired.is_empty() && !mirrors.is_empty());
+    if need_canonical {
+        fs::create_dir_all(&canonical).map_err(|e| e.to_string())?;
+        let canon_before = read_auto_sync_manifest(&canonical).unwrap_or_default();
+        let canon_written = write_canonical_auto_entries(&canonical, &desired, &canon_before, &mut all_written)?;
+
+        for mirror in &mirrors {
+            let m_before = read_auto_sync_manifest(mirror).unwrap_or_default();
+            let mut m_written = Vec::new();
+            let mut used_copy_fallback = false;
+            for slug in &canon_written {
+                let Some(text) = desired.get(slug) else { continue; };
+                let src = canonical.join(slug);
+                let dst = mirror.join(slug);
+                let already_linked = match fs::symlink_metadata(&dst) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if fs::read_link(&dst).ok().as_deref() == Some(src.as_path()) {
+                            true
+                        } else if m_before.iter().any(|s| s == slug) || fs::metadata(&dst).is_err() {
+                            let _ = remove_auto_skill_entry(&dst);
+                            false
+                        } else {
+                            continue;
+                        }
+                    }
+                    Ok(meta) if meta.is_dir() => {
+                        if m_before.iter().any(|s| s == slug) {
+                            let _ = fs::remove_dir_all(&dst);
+                            false
+                        } else {
+                            // Double-lock protection: never overwrite untracked manual directories.
+                            continue;
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(_) => false,
+                };
+                if !already_linked && create_dir_symlink(&src, &dst).is_err() {
+                    atomic_write(&dst.join("SKILL.md"), redact(text).as_bytes()).map_err(|e| e.to_string())?;
+                    used_copy_fallback = true;
+                }
+                m_written.push(slug.clone());
+                all_written.push(dst.display().to_string());
+            }
+            cleanup_stale_auto_entries(mirror, &m_before, &desired, &mut all_removed);
+            write_auto_sync_manifest(mirror, Some(if used_copy_fallback { "mixed" } else { "symlink" }), &m_written);
+            used_dests.push(mirror.display().to_string());
+        }
+
+        // Clean stale entries and commit canonical manifest AFTER mirrors are updated.
+        cleanup_stale_auto_entries(&canonical, &canon_before, &desired, &mut all_removed);
+        write_auto_sync_manifest(&canonical, Some("canonical"), &canon_written);
+        used_dests.push(canonical.display().to_string());
+    }
+
+    // Antigravity reads ~/.agents/skills directly; clean up legacy duplicates unless legacy_agy links to canonical.
+    if legacy_agy.is_dir() && !same_real_dir(&legacy_agy, &canonical) {
+        if let Some(old_agy) = read_auto_sync_manifest(&legacy_agy) {
+            let empty: BTreeMap<String, String> = BTreeMap::new();
+            cleanup_stale_auto_entries(&legacy_agy, &old_agy, &empty, &mut all_removed);
+            let _ = fs::remove_file(legacy_agy.join(AUTO_SYNC_MANIFEST));
+        }
+    }
+
     Ok(json!({"sync": "done", "dests": used_dests, "written": all_written, "removed": all_removed}))
 }
 
@@ -2779,5 +2927,129 @@ pub fn cli_product(vault_opt: Option<&Path>, args: &[String]) -> i32 {
 pub(crate) fn force_init_regexes() {
     for re in [&*GENERIC_CORR_RE, &*TIME_STAMP_RE, &*DISTINCT_TERM_RE, &*CJK_RUN_RE, &*PENDING_CAND_ZH_RE, &*PENDING_CAND_EN_RE, &*EXP_FIELD_RE, &*SPLIT_PHRASE_RE, &*FIGURE_RE, &*SECRET_SHAPE_RE, &*LONG_RUN_RE, &*SKILL_STEP_RE, &*SKILL_WHEN_LINE_RE, &*USER_NAME_RE, &*SHA256_DIGEST_RE, &*UNSAFE_SLUG_RE, &*GUARDRAIL_PROJECT_SIGNAL_RE, &*GUARDRAIL_GLOBAL_SIGNAL_RE, &*AI_WRONG_EDIT_RE, &*AI_BAD_ADVICE_RE, &*AI_MISSING_TEST_RE, &*AI_PROCESS_RULE_RE] {
         let _ = re.as_str();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_auto_skill_single_source_symlink_sync_and_legacy_agy_cleanup() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-single-sync-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(7)));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let fake_home = base.join("home");
+        fs::create_dir_all(vault.join("02 经验与方法").join("防错规则").join("通用")).unwrap();
+
+        let canonical = fake_home.join(".agents").join("skills");
+        let claude = fake_home.join(".claude").join("skills");
+        let codex = fake_home.join(".codex").join("skills");
+        let cursor = fake_home.join(".cursor").join("skills");
+        let pi = fake_home.join(".pi").join("agent").join("skills");
+        let legacy_agy = fake_home.join(".gemini").join("config").join("skills");
+
+        for d in [&canonical, &claude, &codex, &cursor, &pi, &legacy_agy] {
+            let man_dir = d.join("manual-skill");
+            fs::create_dir_all(&man_dir).unwrap();
+            fs::write(man_dir.join("SKILL.md"), "---\nname: manual-skill\n---\nmanual\n").unwrap();
+        }
+        // Seed untracked lmemory-auto-* directory in cursor to verify double-lock protection.
+        fs::create_dir_all(cursor.join("lmemory-auto-global-guardrails")).unwrap();
+        fs::write(cursor.join("lmemory-auto-global-guardrails").join("SKILL.md"), "untracked user dir\n").unwrap();
+
+        // Seed legacy physical copies + manifests in claude, codex, and legacy_agy.
+        for d in [&claude, &codex, &legacy_agy] {
+            let old_dir = d.join(AUTO_GLOBAL_GUARDRAILS_SLUG);
+            fs::create_dir_all(&old_dir).unwrap();
+            fs::write(old_dir.join("SKILL.md"), "legacy copy\n").unwrap();
+            write_auto_sync_manifest(d, None, &[AUTO_GLOBAL_GUARDRAILS_SLUG.into()]);
+        }
+
+        _env.set("HOME", fake_home.to_string_lossy().into_owned());
+        _env.set("USERPROFILE", fake_home.to_string_lossy().into_owned());
+        _env.remove("LMEMORY_SKILL_SYNC_DIRS");
+        _env.remove("LMEMORY_AUTO_SKILL_SYNC");
+        _env.remove("LMEMORY_AUTO_SKILL_SYNC_DRAFTS");
+
+        let gres = upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "测试单源软链同步的全局规则",
+                scope: Some("global"),
+                category: Some("better_practice"),
+                source: Some("lmemory-session-reflect"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let out = sync_auto_skills_to_hosts(&vault, None).unwrap();
+        assert_eq!(out["sync"].as_str(), Some("done"));
+
+        let canon_entry = canonical.join(AUTO_GLOBAL_GUARDRAILS_SLUG);
+        assert!(canon_entry.is_dir());
+        assert!(!fs::symlink_metadata(&canon_entry).unwrap().file_type().is_symlink(), "canonical entry must be a real directory");
+        assert!(fs::read_to_string(canon_entry.join("SKILL.md")).unwrap().contains("测试单源软链同步的全局规则"));
+
+        // Tracked legacy mirrors (claude, codex) & clean mirror (pi) become symlinks; untracked cursor dir stays untouched.
+        for m in [&claude, &codex, &pi] {
+            let dst = m.join(AUTO_GLOBAL_GUARDRAILS_SLUG);
+            #[cfg(unix)]
+            {
+                let meta = fs::symlink_metadata(&dst).unwrap();
+                assert!(meta.file_type().is_symlink(), "{} must be symlink", dst.display());
+                assert_eq!(fs::read_link(&dst).unwrap(), canon_entry);
+            }
+            assert!(fs::read_to_string(dst.join("SKILL.md")).unwrap().contains("测试单源软链同步的全局规则"));
+            let m_man = read_auto_sync_manifest(m).unwrap();
+            assert_eq!(m_man, vec![AUTO_GLOBAL_GUARDRAILS_SLUG.to_string()]);
+        }
+        assert!(fs::read_to_string(cursor.join(AUTO_GLOBAL_GUARDRAILS_SLUG).join("SKILL.md")).unwrap().contains("untracked user dir"));
+
+        // Legacy Antigravity duplicate copy & manifest must be cleaned up cleanly.
+        assert!(!legacy_agy.join(AUTO_GLOBAL_GUARDRAILS_SLUG).exists());
+        assert!(!legacy_agy.join(AUTO_SYNC_MANIFEST).exists());
+
+        // Remove the global guardrail and sync again -> canonical + mirror symlinks must all be removed.
+        fs::remove_file(vault.join(&gres.written)).unwrap();
+        let _ = sync_auto_skills_to_hosts(&vault, None).unwrap();
+        for d in [&canonical, &claude, &codex, &pi] {
+            assert!(fs::symlink_metadata(d.join(AUTO_GLOBAL_GUARDRAILS_SLUG)).is_err(), "stale entry left in {}", d.display());
+        }
+        for d in [&canonical, &claude, &codex, &cursor, &pi, &legacy_agy] {
+            assert!(d.join("manual-skill").join("SKILL.md").is_file(), "manual skill missing in {}", d.display());
+        }
+
+        // Edge case: if legacy_agy itself is symlinked to canonical, legacy cleanup must NOT wipe canonical!
+        let _ = upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "测试同源软链防误删全局规则",
+                scope: Some("global"),
+                category: Some("better_practice"),
+                source: Some("lmemory-session-reflect"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fs::remove_dir_all(&legacy_agy).unwrap();
+        #[cfg(unix)]
+        create_dir_symlink(&canonical, &legacy_agy).unwrap();
+        // Untracked lmemory-auto-* inside canonical must NOT be overwritten either.
+        let untracked_canon = canonical.join("lmemory-auto-untracked-user");
+        fs::create_dir_all(&untracked_canon).unwrap();
+        fs::write(untracked_canon.join("SKILL.md"), "user owned\n").unwrap();
+
+        let _ = sync_auto_skills_to_hosts(&vault, None).unwrap();
+        assert!(canon_entry.join("SKILL.md").is_file(), "canonical entry must survive when legacy_agy links to canonical");
+        assert!(read_auto_sync_manifest(&canonical).is_some(), "canonical manifest must survive when legacy_agy links to canonical");
+        assert!(fs::read_to_string(untracked_canon.join("SKILL.md")).unwrap().contains("user owned"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
