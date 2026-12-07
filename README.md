@@ -34,7 +34,7 @@ The demo builds a temporary sample vault. It exercises a lookup, a changed decis
 Run the pinned release demo from a shell.
 
 ```sh
-uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.2.5 lmemory demo --lang en
+uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.3.0 lmemory demo --lang en
 ```
 
 For app setup, download the [macOS and Linux installer](https://github.com/TinkCarlos/Lmemory/releases/latest/download/bootstrap.sh), the [Windows installer](https://github.com/TinkCarlos/Lmemory/releases/latest/download/bootstrap.ps1) or the [Claude Desktop extension](https://github.com/TinkCarlos/Lmemory/releases/latest/download/Lmemory.mcpb). See the [installation guide](docs/INSTALL.md) for client-specific options.

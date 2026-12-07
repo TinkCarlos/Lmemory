@@ -4,6 +4,15 @@
 
 Nothing yet.
 
+## 2.3.0 — 2026-12-07
+
+Consolidates the entire runtime engine into native Rust (`src/`), upgrades multilingual recall and post-session guardrail reflection, and ships full Linux/macOS/Windows/Docker CI coverage.
+
+- **Unified pure-Rust v2.3 architecture & thin Python shims.** Moves CLI, stdio/HTTP MCP server, `recall-rust-v6` indexing/association/recall, session import, hooks, and nightly evolution natively into `src/`, reducing Python & JS wrappers (`sdk/lmemory/`, `skill/lmemory/scripts/`) to thin forwarding shims (~67k net LOC reduction) with Windows `.exe` fallback and `os.execv` guards.
+- **LLM-first post-session reflection & anti-mistake guardrails (`src/extract.rs`, `src/import.rs`, `src/capture.rs`, `src/ops.rs`).** Triggers non-blocking background reflection on conversation end (`lmemory capture end` / `lmemory agy-hook stop|end`), classifying durable `global` vs `project` rules (`status: active`) across both AI mistakes pointed out by the user (`wrong_edit` | `bad_advice` | `missing_test`) and better user practices (`better_practice` | `process_rule`), with chitchat filtering, idempotent `digest_turns`, same-source dedup, and multilingual local fallback.
+- **Higher-precision recall & compact MCP schemas (`src/tokenize.rs`, `src/recall.rs`, `src/associate.rs`, `src/index.rs`, `src/mcp.rs`).** Adds topic-overlap guarding to `resolve_top_conflict`, compresses the compact 6-tool MCP `tools/list + instructions` payload within 1,500 bytes, follows symlink views in `scan_vault_files`, adds conservative English stopword & stem alignment (`recall-rust-v6`), and filters zero-strong low-score subword tail noise (`tests/test_langgraph_store.py`).
+- **CI, Docker, POSIX `dash`, and Windows portability (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `Dockerfile`, `skill/lmemory/scripts/route_knowledge.sh`, `src/doctor.rs`).** Builds and shares the native Rust binary across CI and release smoke jobs, moves the Docker multi-stage image to Debian 13 `trixie` (`libssl3t64`) matching prebuilt `libort_sys`, makes `route_knowledge.sh` strict POSIX `/bin/sh`, fixes `doctor.rs` `Path::join` formatting + `ops::resolve_proj_pair` mixed-case directory preservation on Windows, and replaces nonexistent `lmemory setup` hints.
+
 ## 2.2.5 — 2026-12-02
 
 Adds real-time stage and streaming import/distill progress to `npx dsh-lmemory` and brings Python fallback options in line with the Rust importer.
