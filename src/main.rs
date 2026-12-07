@@ -59,7 +59,7 @@ OPERATIONS, HOOKS & NIGHTLY SUBCOMMANDS:
   correct apply --new <text> [--old ..] [--page] [--scope ..] [--project ..] [--when ..]
   guardrails <list|add|extract|promote> ...      Dedicated AI mistake & guardrail manager
   experience [digest|learn|suggest] ...          Experience card manager
-  skills [nightly|list|show|export|undo] ...     Skill lifecycle & exporter
+  skills [nightly|list|show|export|sync|undo] ...  Skill lifecycle & exporter
   nightly [--steps ...] [--dry-run]              12-step nightly self-evolution runner
   daily-evolution [--dry-run]                    Daily seal + nightly runner
   backup [status|init|run|verify|restore|saved]  Encrypted restore-verified archive manager

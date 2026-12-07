@@ -1,6 +1,7 @@
 # Lmemory 数据库与状态存储文档
 
 ## 版本记录
+- `v2.3.2-dev / 20261207-auto-skill-lifecycle` → `2026-12-07 14:15 +08:00` → 对齐当前索引 Schema `recall-rust-v6` 与自动 Skill 持久化契约：`02 经验与方法/技能/` 新增 `managed: auto`、`slug: lmemory-auto-*`、`scope`、`version`、`updated_at`、`verify_cmd`、`source: lmemory-auto-skill` 字段，宿主同步目标目录通过 `.lmemory-auto-skills.json` 清单隔离托管 `lmemory-auto-*` 与聚合 `lmemory-auto-global-guardrails`；状态目录新增 `agy-reflect-<hash>.json` 节流状态与 `agy-import-*.lock` 单飞锁，增量刷新记录 `meta('embed_dirty')` → `src/extract.rs` / `src/ops.rs` / `src/import.rs` / `src/capture.rs` → 基于本仓库
 - `v2.3.0-dev / 20261206-10x-halving` → `2026-12-06 19:50 +08:00` → 索引 Schema 升级为 `recall-rust-v5`（严格零外键）：新增原子段落表 `passages`、`passages_fts`（Unicode 词法 + 多语种 subword 字符 n-gram）、`embeddings`（`MultilingualE5Small` int8 量化向量，支持长度排序分批、64 段事务增量提交与 `LMEMORY_EMBED_BUDGET` 交互预算）及 `doc_terms`（docfreq 快速重建） → `src/index.rs` / `src/embed.rs` / `src/tokenize.rs` → 基于本仓库
 - `v2.2.7-dev / 20261206-guardrails` → `2026-12-06 14:35 +08:00` → 索引 Schema 升级为 `recall-rust-v4`（零外键）：`docs_meta` 新增 `scope`，`memory_facts` 新增 `scope`、`fact_kind`、`occurrences` 与索引 `idx_facts_guardrail`；防错规则独立持久化于 `02 经验与方法/防错规则/{通用,项目/<proj>}/`（英文 `02 Methods/Guardrails/{Global,Projects/<proj>}/`）并按 `(fact_kind, scope, project_root)` 隔离冲突取代 → `src/index.rs` / `src/markdown.rs` / `src/ops.rs` → 基于本仓库
 - `2.2.5 工作区 / 20261202-retrieval` → 2026-12-02 19:10 +08:00 → 核对完整原文、索引和评测隔离区的归属。 本地工作区验证记录见 `.closed-loop/tasks/20261202-retrieval/`。
@@ -15,11 +16,11 @@
 1. **Markdown 唯一真相源**：用户记忆库（如 `~/Documents/第二大脑`）内的 `.md` 与 `.psv` 文件为唯一持久化权威源；SQLite 索引库位于记忆库外部 `${LMEMORY_CACHE_DIR:-~/.cache/lmemory}/`，随时可删除并从 Markdown 毫秒级全量重建。
 2. **禁止外键约束**：所有 SQLite 表严禁使用 `FOREIGN KEY` 约束；表间关联（如 `rid`、`rel`、`supersedes_id`）均使用普通整型/文本关联字段，在 Rust 索引事务内按确定性顺序增删更新以保证一致性。
 3. **本地明文存储（无脱敏默认策略）**：根据用户确认的产品规则，本地记忆库导入、索引与读取默认**不执行 `<redacted>` 掩码替换、不做机密页整页禁言屏蔽**，完整保留并展示本地原始信息（仅在显式设置 `LMEMORY_REDACT=1` 时启用脱敏兼容层）。
-4. **并发与事务保证**：SQLite `busy_timeout` 设为 `15000ms` 并附带最多 4 次退避重试；新建连接先只读检查 `PRAGMA journal_mode`（仅非 `wal` 时切换 WAL）并只读校验 `meta.schema == "recall-rust-v5"`（版本匹配时跳过全部建表/索引 DDL 写锁，避免并发 `refresh()` 时触发 `SQLITE_BUSY`）；增量刷新在单事务内对比 `(rel, mtime_ns, size)` 更新所有派生表；嵌入向量采用长度排序小批（`16` 条、单段截断 `480` 字符）+ 每 `64` 段独立事务提交，待嵌入数 `<=256`、`--rebuild` 或 `LMEMORY_EMBED_BUDGET=0` 时全量生成，超大库首次交互刷新默认 `128`（无文件变动且已有向量时跳过）；记忆库写入通过 `${LMEMORY_STATE_DIR}/locks/<vault_hash>.lock` 文件排他锁串行保护。
+4. **并发与事务保证**：SQLite `busy_timeout` 设为 `15000ms` 并附带最多 4 次退避重试；新建连接先只读检查 `PRAGMA journal_mode`（仅非 `wal` 时切换 WAL）并只读校验 `meta.schema == "recall-rust-v6"`（版本匹配时跳过全部建表/索引 DDL 写锁，避免并发 `refresh()` 时触发 `SQLITE_BUSY`）；增量刷新在单事务内对比 `(rel, mtime_ns, size)` 更新所有派生表（hooks 后台延迟嵌入通过 `meta('embed_dirty', '1')` 标记并在确认全量补齐后清除）；嵌入向量采用长度排序小批（`16` 条、单段截断 `480` 字符）+ 每 `64` 段独立事务提交，待嵌入数 `<=256`、`--rebuild` 或 `LMEMORY_EMBED_BUDGET=0` 时全量生成，超大库首次交互刷新默认 `128`（无文件变动且已有向量时跳过）；记忆库写入通过 `${LMEMORY_STATE_DIR}/locks/<vault_hash>.lock` 文件排他锁串行保护。
 
 ---
 
-## 2. SQLite 检索索引库表结构（`recall-<hash>.sqlite`，`SCHEMA_VERSION = "recall-rust-v5"`）
+## 2. SQLite 检索索引库表结构（`recall-<hash>.sqlite`，`SCHEMA_VERSION = "recall-rust-v6"`）
 
 | 表名 | 类型 | 主要字段与含义 | 用途与一致性规则 |
 |---|---|---|---|
@@ -51,8 +52,8 @@
   - `queries.jsonl`：查询日志（设置 `LMEMORY_NO_QUERY_LOG=1` 时严禁写入）。
   - `recalled.jsonl` & `recalled/*.json`：提问钩子下意识推送历史与会话内去重游标（设置 `LMEMORY_NO_QUERY_LOG=1`、`LMEMORY_NO_CAPTURE=1` 或 `ZEROGROK_CHILD_RUN=1` 时跳过追加 `recalled.jsonl`）。
   - `host-calls.jsonl` & `cli-circuit.json`：外部模型通道每日配额计数与连续失败熔断状态。
-- 记忆库内控制文件与防错规则持久化目录：`lmemory-zones.psv`、`lmemory-settings.psv`、`lmemory-kb.txt`、`90 系统文件/canonical_sources.psv`、`90 系统文件/自动化/记忆变更记录.md`、`90 系统文件/自动化/团队变更.jsonl`、`02 经验与方法/防错规则/{通用,项目/<项目名>}/`（独立防错规则页）。
-- 状态目录补充：`guardrails-extract-<vault_hash12>.json` 记录离线防错规则提取的文件增量游标。
+- 记忆库内控制文件与持久化目录：`lmemory-zones.psv`、`lmemory-settings.psv`、`lmemory-kb.txt`、`90 系统文件/canonical_sources.psv`、`90 系统文件/自动化/记忆变更记录.md`、`90 系统文件/自动化/团队变更.jsonl`、`02 经验与方法/防错规则/{通用,项目/<项目名>}/`（独立防错规则页）、`02 经验与方法/技能/`（含 `managed: auto` 对话后自维护 Skill 页）。
+- 状态目录与宿主同步清单补充：`guardrails-extract-<vault_hash12>.json` 记录离线防错规则提取游标；`agy-reflect-<hash16>.json` 记录 Antigravity `agy-hook stop` 反思节流状态；`locks/agy-import-<hash16>.lock` 为 Antigravity 后台导入单飞锁；各宿主同步目标目录（受 `LMEMORY_AUTO_SKILL_SYNC` / `LMEMORY_SKILL_SYNC_DIRS` 控制）以 `.lmemory-auto-skills.json` 隔离追踪自动同步的 `lmemory-auto-*` 子目录。
 - 模型与嵌入环境变量：
   - `LMEMORY_MODEL_DIR`：本地 ONNX 模型缓存目录（默认 `~/.cache/lmemory/models`），与 `LMEMORY_CACHE_DIR` 隔离存放，支持在隔离评测中复用已缓存的 `multilingual-e5-small`。
   - `LMEMORY_EMBED`：`0`/`false`/`off`/`no` 关闭嵌入并退回纯词法/subword/FTS5 离线模式（单元测试默认关闭）；其余值开启。

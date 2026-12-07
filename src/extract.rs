@@ -38,6 +38,81 @@ pub struct MemoryItem {
     pub aliases: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SkillAction {
+    Noop {
+        #[serde(default)]
+        reason: String,
+    },
+    Create {
+        #[serde(default)]
+        slug: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        scope: String,
+        #[serde(default)]
+        use_when: String,
+        #[serde(default)]
+        steps: Vec<String>,
+        #[serde(default)]
+        pitfalls: Vec<String>,
+        #[serde(default)]
+        verify_cmd: String,
+        #[serde(default)]
+        confidence: String,
+    },
+    Update {
+        #[serde(default)]
+        skill_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        use_when: String,
+        #[serde(default)]
+        steps: Vec<String>,
+        #[serde(default)]
+        pitfalls: Vec<String>,
+        #[serde(default)]
+        verify_cmd: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        promote: bool,
+    },
+    Merge {
+        #[serde(default)]
+        keep_id: String,
+        #[serde(default)]
+        drop_ids: Vec<String>,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        use_when: String,
+        #[serde(default)]
+        steps: Vec<String>,
+        #[serde(default)]
+        pitfalls: Vec<String>,
+        #[serde(default)]
+        verify_cmd: String,
+        #[serde(default)]
+        reason: String,
+    },
+    Retire {
+        #[serde(default)]
+        skill_id: String,
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReflectionResult {
+    pub items: Vec<MemoryItem>,
+    pub skill_actions: Vec<SkillAction>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RawTurnRef<'a> {
     pub hm: &'a str,
@@ -106,6 +181,9 @@ static AI_WRONG_EDIT_RE: Lazy<Regex> = Lazy::new(|| {
 static AI_BAD_ADVICE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)建议不对|说的不对|理解错了?|判断错了?|方案不对|说错了?|搞错了?|你错了|bad\s+advice|that'?s\s+wrong|you\s+got\s+it\s+wrong|c'est\s+faux|das\s+ist\s+falsch").unwrap()
 });
+static GLOBAL_LEAK_PATH_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?i)(?:/Users/[^\s`'"）)]+|/home/[^\s`'"）)]+|[A-Z]:\\[^\s`'"）)]+|~/[^\s`'"）)]+|\b(?:src|scripts|tests|extras|bin|docs|bench)/[A-Za-z0-9_./-]+\.[a-z0-9]{1,5}\b)"#).unwrap()
+});
 
 static PENDING_CAND_ZH_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^- （(\d{2}:\d{2})）(.*) — 项目 (.*?)，会话 `(?:claude|codex|cursor|antigravity|pi):([0-9A-Za-z?-]+)`，命中「(.*?)」，(.+)$").unwrap()
@@ -143,6 +221,56 @@ pub fn clean_rule_sentence(raw: &str, max_chars: usize) -> String {
 
 pub fn detect_override_cue(text: &str) -> bool {
     detect_correction_cue(text).is_some() || OVERRIDE_CUE_RE.is_match(text) || text.contains('→')
+}
+
+/// Detect recurring scheduled automation / SOP template sessions that contain no post-turn correction.
+pub fn is_scheduled_sop_template_session(turns: &[RawTurnRef<'_>]) -> bool {
+    if turns.is_empty() || turns.len() > 2 {
+        return false;
+    }
+    let first = turns[0].ask.trim();
+    if first.chars().count() < 120 {
+        return false;
+    }
+    let sop_signals = [
+        "请严格按", "闭环流程", "早班", "定时任务", "每轮先运行", "启动前第一步",
+        "严禁触碰", "should_skip_run", "SKILL.md", "防限流", "主节奏", "cron", "scheduled run",
+    ];
+    let hits = sop_signals.iter().filter(|s| first.contains(**s)).count();
+    if hits < 2 {
+        return false;
+    }
+    !turns.iter().skip(1).any(|t| detect_correction_cue(t.ask).is_some())
+}
+
+/// Check whether text leaks local user/repo paths or the project name, preventing unsafe global promotion.
+pub fn has_project_specific_leak(text: &str, project_name: &str) -> bool {
+    if GLOBAL_LEAK_PATH_RE.is_match(text) {
+        return true;
+    }
+    let pn = project_name.trim();
+    if pn.chars().count() >= 2 && !matches!(pn.to_lowercase().as_str(), "general" | "unscoped" | "unknown" | "未归类" | "未知") {
+        let lower = text.to_lowercase();
+        let needle = pn.to_lowercase();
+        if pn.is_ascii() {
+            let bytes = lower.as_bytes();
+            let nlen = needle.len();
+            let mut from = 0usize;
+            while let Some(pos) = lower[from..].find(&needle) {
+                let s = from + pos;
+                let e = s + nlen;
+                let left_ok = s == 0 || !(bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_');
+                let right_ok = e == bytes.len() || !(bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_');
+                if left_ok && right_ok {
+                    return true;
+                }
+                from = s + 1;
+            }
+            return false;
+        }
+        return lower.contains(&needle);
+    }
+    false
 }
 
 /// Detect a correction/prohibition/override cue in ANY language while rejecting questions & self-corrections.
@@ -239,26 +367,33 @@ pub fn extract_from_turns_local(project: &str, turns: &[RawTurnRef<'_>], start_i
 #[derive(Deserialize)]
 struct LlmExtractResp {
     items: Vec<MemoryItem>,
+    #[serde(default)]
+    skill_actions: Vec<Value>,
 }
 
-/// Unified language-agnostic LLM structured extractor (handles ANY language / code-switching, no pre-filter gate).
-pub fn extract_from_turns_llm(
+/// Unified language-agnostic LLM structured reflection returning durable items + Skill lifecycle actions.
+pub fn reflect_from_turns_llm(
     vault: &Path,
     agent: &str,
     project: &str,
     turns: &[RawTurnRef<'_>],
     prior_bullets: &[String],
+    existing_guardrails: &str,
+    existing_skills: &str,
     cli_opt: Option<&str>,
     model_opt: Option<&str>,
-) -> Result<Vec<MemoryItem>, String> {
+) -> Result<ReflectionResult, String> {
     if turns.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ReflectionResult::default());
     }
     let mut all_items: Vec<MemoryItem> = Vec::new();
+    let mut all_actions: Vec<SkillAction> = Vec::new();
     let mut chunk = String::new();
     let mut start_idx: usize;
     let mut idx = 0usize;
     const SEG_CHARS: usize = 8500;
+    let guard_ctx = if existing_guardrails.trim().is_empty() { "(none)" } else { existing_guardrails.trim() };
+    let skill_ctx = if existing_skills.trim().is_empty() { "(none)" } else { existing_skills.trim() };
 
     while idx < turns.len() {
         chunk.clear();
@@ -292,22 +427,25 @@ pub fn extract_from_turns_llm(
         };
         let prompt = format!(
             "Perform post-session reflection on this coding/assistant conversation segment in ANY language (or mixed languages) for project \"{}\".\n\
-             Extract ONLY durable, actionable memory items across two categories:\n\
-             1. `decision` / `fact` / `preference` / `correction`: concrete architectural choices, settled configs, user preferences, and intra-session overrides where a later turn replaces an earlier turn (`old_value` -> `value`).\n\
-             2. `guardrail` (future anti-mistake & best-practice rules to prevent repeating mistakes):\n\
-                - **AI mistakes pointed out by the user** (`wrong_edit` | `bad_advice` | `missing_test`): what the AI got wrong (`old_value`), the concrete rule to follow next time (`value`), and the trigger scenario (`when`).\n\
-                - **Better suggestions, workflows, or engineering practices proposed by the user** (`better_practice` | `process_rule`): even if no error occurred, record the inferior/default approach if any in `old_value`, the user's better practice in `value`, and when it applies in `when`.\n\
-             Scope classification rules (CRITICAL):\n\
-             - `\"global\"`: universal cross-project engineering, workflow, verification, communication, or safety rules applicable to ANY repo (must NOT mention project-specific paths, symbols, or project names).\n\
-             - `\"project\"`: rules tied to this repo's paths, build/CI, schema, tests, or project-specific conventions. Default conservatively to `\"project\"` whenever uncertain.\n\
-             Chitchat & noise filter:\n\
-             - Output `{{\"items\":[]}}` for ordinary Q&A, greetings, acknowledgements, or one-off commands with no reusable rule or durable decision.\n\
-             Formatting:\n\
-             - Preserve the original language of `value`, `old_value`, `when`, and keep ALL commands, paths, identifiers, versions, and numbers verbatim.\n\
-             - Normalize `entity` and `slot` into concise canonical lowercase snake_case keys (e.g. `order_timeout`, `cache_backend`, `db_pool_max`) and put cross-lingual synonyms in `aliases`.\n\
-             - Output ONLY valid JSON: {{\"items\":[{{\"kind\":\"decision|fact|preference|correction|guardrail\",\"scope\":\"project|global\",\"entity\":\"...\",\"slot\":\"...\",\"value\":\"...\",\"old_value\":\"...\",\"when\":\"...\",\"category\":\"wrong_edit|bad_advice|missing_test|better_practice|process_rule\",\"ts\":\"HH:MM\",\"turn_idx\":1,\"aliases\":\"...\"}}]}} (max 12 items; empty array if none).\n\n\
-             Prior state:\n{}\n\nSegment (turns {}..{}):\n{}",
+             Extract ONLY genuinely new, durable, actionable outcomes across two layers:\n\
+             1. `items`:\n\
+                - `decision` / `fact` / `preference` / `correction`: concrete choices, settled configs, preferences, intra-session overrides (`old_value` -> `value`).\n\
+                - `guardrail`: concise 1-2 sentence (<=120 chars) red-line anti-mistake rules (`wrong_edit` | `bad_advice` | `missing_test` | `better_practice` | `process_rule`). Skip if already covered in Existing active guardrails below.\n\
+             2. `skill_actions` (ONLY for reusable multi-step procedures >=2 steps with concrete commands/checks; never turn single-sentence rules or scheduled SOP prompt checklists into skills):\n\
+                - `noop`: {{\"action\":\"noop\",\"reason\":\"...\"}} when existing skills cover it or nothing procedural is worth saving.\n\
+                - `create`: {{\"action\":\"create\",\"slug\":\"lmemory-auto-...\",\"name\":\"...\",\"scope\":\"project|global\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"confidence\":\"high|medium\"}} (use `high` only when verified end-to-end in session).\n\
+                - `update`: {{\"action\":\"update\",\"skill_id\":\"S...\",\"name\":\"...\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"reason\":\"...\",\"promote\":true|false}} when an existing auto-skill needs new pitfalls, fixed commands, or promotion.\n\
+                - `merge`: {{\"action\":\"merge\",\"keep_id\":\"S...\",\"drop_ids\":[\"S...\"],\"name\":\"...\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"reason\":\"...\"}} when two existing auto-skills overlap.\n\
+                - `retire`: {{\"action\":\"retire\",\"skill_id\":\"S...\",\"reason\":\"...\"}} when an existing auto-skill is obsolete, wrong, or superseded.\n\
+             CRITICAL filters & scope rules:\n\
+             - Exclude recurring scheduled/cron SOP checklists from Turn 1 prompts unless the user corrected a mistake.\n\
+             - `\"global\"` MUST NOT mention project-specific paths (`/Users/...`, `src/...`), repo names, or project-only files; default conservatively to `\"project\"` whenever uncertain.\n\
+             - Output `{{\"items\":[],\"skill_actions\":[]}}` for chitchat or one-off Q&A.\n\
+             - Preserve original language & exact commands/paths/identifiers. Output ONLY valid JSON: {{\"items\":[{{\"kind\":\"decision|fact|preference|correction|guardrail\",\"scope\":\"project|global\",\"entity\":\"...\",\"slot\":\"...\",\"value\":\"...\",\"old_value\":\"...\",\"when\":\"...\",\"category\":\"wrong_edit|bad_advice|missing_test|better_practice|process_rule\",\"ts\":\"HH:MM\",\"turn_idx\":1,\"aliases\":\"...\"}}],\"skill_actions\":[...]}}.\n\n\
+             Existing active guardrails (avoid duplicates):\n{}\n\nExisting managed auto-skills (update/merge/retire instead of duplicating):\n{}\n\nPrior state:\n{}\n\nSegment (turns {}..{}):\n{}",
             if project.is_empty() { "general" } else { project },
+            guard_ctx,
+            skill_ctx,
             state_ctx,
             start_idx + 1,
             idx,
@@ -321,10 +459,23 @@ pub fn extract_from_turns_llm(
                     parsed_ok = true;
                     for mut it in parsed.items.into_iter().take(12) {
                         if it.value.trim().is_empty() { continue; }
-                        let sc = it.scope.trim().to_lowercase();
-                        it.scope = if sc == "global" { "global".into() } else { "project".into() };
+                        let mut sc = if it.scope.trim().eq_ignore_ascii_case("global") { "global".to_string() } else { "project".to_string() };
                         if it.kind.is_empty() { it.kind = "decision".into(); }
+                        if it.kind == "guardrail" && sc == "global" && has_project_specific_leak(&format!("{} {} {}", it.when, it.old_value, it.value), project) {
+                            sc = "project".into();
+                        }
+                        it.scope = sc;
                         all_items.push(it);
+                    }
+                    for raw_act in parsed.skill_actions.into_iter().take(6) {
+                        if let Ok(mut act) = serde_json::from_value::<SkillAction>(raw_act) {
+                            if let SkillAction::Create { ref mut scope, ref name, ref use_when, ref steps, ref pitfalls, ref verify_cmd, .. } = act {
+                                let sc_g = scope.trim().eq_ignore_ascii_case("global");
+                                let comb = format!("{name} {use_when} {} {} {verify_cmd}", steps.join(" "), pitfalls.join(" "));
+                                *scope = if sc_g && !has_project_specific_leak(&comb, project) { "global".into() } else { "project".into() };
+                            }
+                            all_actions.push(act);
+                        }
                     }
                 }
             }
@@ -333,7 +484,10 @@ pub fn extract_from_turns_llm(
             return Err(format!("invalid LLM JSON response: {}", raw.chars().take(160).collect::<String>()));
         }
     }
-    Ok(dedupe_intra_session_items(all_items))
+    Ok(ReflectionResult {
+        items: dedupe_intra_session_items(all_items),
+        skill_actions: all_actions,
+    })
 }
 
 /// Intra-session conflict & supersession resolution: later turns override earlier items sharing `(entity, slot)`.

@@ -40,6 +40,7 @@ const CHAIN_MAX_STEPS: usize = 100_000;
 const DRAFT_EVIDENCE: usize = 3;
 const GROUP_MIN: usize = 2;
 const PROMOTE_ADOPTED: usize = 2;
+const PROMOTE_ADOPTED_AUTO: usize = 1;
 const WITHDRAW_DAYS: i64 = 45;
 const WITHDRAW_OFFERED: usize = 4;
 const SINK_OFFERED: usize = 2;
@@ -47,6 +48,11 @@ const MAX_SKILL_DRAFTS: usize = 3;
 const LIST_ACTIVE_SKILLS: usize = 15;
 const LIST_DRAFT_SKILLS: usize = 5;
 const SKILL_PROMPT_MAX: usize = 24_000;
+const AUTO_SKILL_PREFIX: &str = "lmemory-auto-";
+const AUTO_SKILL_GLOBAL_CAP: usize = 15;
+const AUTO_SKILL_PROJECT_CAP: usize = 5;
+const AUTO_SYNC_MANIFEST: &str = ".lmemory-auto-skills.json";
+const AUTO_GLOBAL_GUARDRAILS_SLUG: &str = "lmemory-auto-global-guardrails";
 const BACKUP_PASS_KEY: &str = "LMEMORY_BACKUP_PASSPHRASE";
 const BACKUP_DIR_KEY: &str = "LMEMORY_BACKUP_DIR";
 const BACKUP_ITER: u32 = 600_000;
@@ -374,6 +380,24 @@ fn corr_jaccard(a: &str, b: &str) -> f64 {
     if union <= 0.0 { 0.0 } else { inter / union }
 }
 
+fn corr_similar(a: &str, b: &str) -> bool {
+    let ((ta, ga), (tb, gb)) = (corr_words(a), corr_words(b));
+    let (na, nb) = (ta.len() + ga.len(), tb.len() + gb.len());
+    if na == 0 || nb == 0 { return false; }
+    let inter = ta.intersection(&tb).count() + ga.intersection(&gb).count();
+    let union = na + nb - inter;
+    let jac = if union == 0 { 0.0 } else { inter as f64 / union as f64 };
+    let (min_n, max_n) = (na.min(nb), na.max(nb));
+    jac >= 0.72 || (min_n >= 8 && jac >= 0.64 && (min_n as f64 / max_n as f64) >= 0.78)
+}
+
+fn is_container_parent_dir(path_str: &str) -> bool {
+    let p = Path::new(path_str);
+    let leaf = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    matches!(leaf.as_str(), "projects" | "repos" | "workspace" | "workspaces" | "code" | "dev")
+        && !p.join(".git").exists()
+}
+
 fn sanitize_project_slug(raw: &str, en: bool) -> String {
     let cleaned = UNSAFE_SLUG_RE.replace_all(raw.trim(), "").trim().to_string();
     if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') || matches!(cleaned.as_str(), "未知" | "unknown" | "general") {
@@ -392,7 +416,8 @@ pub(crate) fn resolve_proj_pair(project_opt: Option<&str>, project_root_opt: Opt
         can.components().filter_map(|c| c.as_os_str().to_str()).rev()
             .find(|s| s.eq_ignore_ascii_case(leaf)).unwrap_or(leaf).into()
     };
-    let mut pname = if raw_p.contains('/') || raw_p.contains('\\') || raw_p.starts_with('~') {
+    let raw_is_path = raw_p.contains('/') || raw_p.contains('\\') || raw_p.starts_with('~');
+    let mut pname = if raw_is_path {
         let dr = project_root(raw_p);
         if pr.is_empty() { pr = dr; }
         orig_leaf(raw_p, &pr)
@@ -400,6 +425,10 @@ pub(crate) fn resolve_proj_pair(project_opt: Option<&str>, project_root_opt: Opt
     if pname.is_empty() && !pr.is_empty() {
         let raw_r = project_root_opt.map(str::trim).unwrap_or("");
         pname = orig_leaf(if raw_r.is_empty() { raw_p } else { raw_r }, &pr);
+    }
+    if (raw_is_path || raw_p.is_empty()) && !pr.is_empty() && is_container_parent_dir(&pr) {
+        pname.clear();
+        pr.clear();
     }
     (pname, pr)
 }
@@ -490,7 +519,19 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
 
     let eff_proj = input.project.filter(|s| !s.trim().is_empty()).or_else(|| target_meta.get("project").map(String::as_str));
     let eff_root = input.project_root.filter(|s| !s.trim().is_empty()).or_else(|| target_meta.get("project_root").map(String::as_str));
-    let (scope, scope_conf, proj_name, proj_root) = resolve_guardrail_scope(input.scope, &new_clean, &old_clean, &when_clean, eff_proj, eff_root, !zh);
+    let (mut scope, mut scope_conf, mut proj_name, mut proj_root) = resolve_guardrail_scope(input.scope, &new_clean, &old_clean, &when_clean, eff_proj, eff_root, !zh);
+    if scope == "global"
+        && matches!(src_tag, "lmemory-session-reflect" | "lmemory-guardrails-extract" | "lmemory-distill")
+    {
+        let (raw_pname, _) = resolve_proj_pair(eff_proj, eff_root);
+        if crate::extract::has_project_specific_leak(&format!("{when_clean} {old_clean} {new_clean}"), &raw_pname) {
+            let (_, _, pn, pr) = resolve_guardrail_scope(Some("project"), &new_clean, &old_clean, &when_clean, eff_proj, eff_root, !zh);
+            scope = "project".into();
+            scope_conf = "downgraded".into();
+            proj_name = pn;
+            proj_root = pr;
+        }
+    }
     let category = classify_guardrail_category(&format!("{when_clean} {old_clean} {new_clean}"), input.category);
 
     let scope_dir = vault.join(if scope == "global" { zones::guardrails_global_rel(vault) } else { zones::guardrails_project_rel(vault, &proj_name) });
@@ -512,7 +553,10 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
         if meta.get("type").map(String::as_str) != Some("guardrail") || meta.get("status").map(|s| s.to_lowercase()).as_deref() != Some("active") { continue; }
         let (ex_when, ex_wrong, ex_rule, _) = extract_guardrail_fields_from_page(&raw);
         if ex_rule.is_empty() { continue; }
-        if (!new_norm.is_empty() && new_norm == compact_norm(&ex_rule)) || corr_jaccard(&new_clean, &ex_rule) >= 0.72 {
+        let distinct_mistake = !old_clean.is_empty() && !ex_wrong.is_empty() && corr_jaccard(&old_clean, &ex_wrong) < 0.50;
+        let is_dup = (!new_norm.is_empty() && new_norm == compact_norm(&ex_rule))
+            || if distinct_mistake { corr_jaccard(&new_clean, &ex_rule) >= 0.72 } else { corr_similar(&new_clean, &ex_rule) };
+        if is_dup {
             dup_target = Some((cand_p.clone(), raw)); break;
         }
         let wm = !generic_when(&when_clean) && !generic_when(&ex_when) && corr_jaccard(&when_clean, &ex_when) >= 0.55;
@@ -1161,7 +1205,12 @@ pub fn cli_experience(vault_opt: Option<&Path>, args: &[String]) -> i32 {
 }
 
 #[derive(Debug, Clone)]
-struct SkillDoc { id: String, rel: String, path: PathBuf, name: String, use_when: String, cards: Vec<String>, status: String, drafted: String, promoted: String, lang: &'static str }
+struct SkillDoc {
+    id: String, rel: String, path: PathBuf, name: String, use_when: String, cards: Vec<String>,
+    status: String, drafted: String, promoted: String, lang: &'static str,
+    slug: String, scope: String, project: String, project_root: String,
+    managed: String, version: usize,
+}
 
 fn load_skills(vault: &Path, include_retired: bool) -> Vec<SkillDoc> {
     let mut files: Vec<PathBuf> = fs::read_dir(vault.join(skills_rel(vault))).ok().into_iter().flatten().filter_map(|e| e.ok().map(|x| x.path())).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md") && p.is_file()).collect();
@@ -1179,10 +1228,18 @@ fn load_skills(vault: &Path, include_retired: bool) -> Vec<SkillDoc> {
         let name = raw_t.strip_prefix("技能｜").or_else(|| raw_t.strip_prefix("Skill: ")).unwrap_or(&raw_t).to_string();
         let fname = page.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let lang = if name.chars().any(is_cjk) || use_when.chars().any(is_cjk) { "zh" } else { "en" };
+        let source = meta.get("source").map(String::as_str).unwrap_or("");
+        let managed = meta.get("managed").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if source == "lmemory-auto-skill" { "auto".into() } else { String::new() });
+        let scope = meta.get("scope").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| "global".into());
         out.push(SkillDoc {
             id: meta.get("skill_id").cloned().unwrap_or_else(|| sha1_tag("S", &fname, 4)), rel: rel_from_vault(vault, &page), path: page, name, use_when,
             cards: meta.get("cards").map(|s| s.split(|c: char| matches!(c, ';' | '；' | ',' | '，') || c.is_whitespace()).map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default(),
             status, drafted: meta.get("drafted").or_else(|| meta.get("date")).cloned().unwrap_or_default(), promoted: meta.get("promoted").cloned().unwrap_or_default(), lang,
+            slug: meta.get("slug").cloned().unwrap_or_default(), scope,
+            project: meta.get("project").cloned().unwrap_or_default(), project_root: meta.get("project_root").cloned().unwrap_or_default(),
+            managed,
+            version: meta.get("version").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).max(1),
         });
     }
     out
@@ -1205,6 +1262,19 @@ pub fn skills_listing(vault: &Path) -> Vec<(String, String, String, String)> {
     let ordered = rank_skills(load_skills(vault, false), &load_card_usage(vault));
     ordered.iter().filter(|s| s.status == "active").take(LIST_ACTIVE_SKILLS)
         .chain(ordered.iter().filter(|s| s.status == "draft").take(LIST_DRAFT_SKILLS))
+        .map(|s| (s.id.clone(), s.name.clone(), s.status.clone(), s.use_when.clone())).collect()
+}
+
+fn project_scope_matches(scope: &str, item_root: &str, cur_root: &str) -> bool {
+    scope != "project" || (!cur_root.is_empty() && item_root == cur_root) || (cur_root.is_empty() && item_root.is_empty())
+}
+
+pub fn skills_listing_for_project(vault: &Path, project_root_str: &str) -> Vec<(String, String, String, String)> {
+    if !skills_on() { return Vec::new(); }
+    let pr = project_root_str.trim();
+    let ordered = rank_skills(load_skills(vault, false), &load_card_usage(vault));
+    ordered.iter().filter(|s| s.status == "active" && project_scope_matches(&s.scope, &s.project_root, pr)).take(LIST_ACTIVE_SKILLS)
+        .chain(ordered.iter().filter(|s| s.status == "draft" && project_scope_matches(&s.scope, &s.project_root, pr)).take(LIST_DRAFT_SKILLS))
         .map(|s| (s.id.clone(), s.name.clone(), s.status.clone(), s.use_when.clone())).collect()
 }
 
@@ -1271,16 +1341,18 @@ fn skill_lifecycle_step(vault: &Path) -> (Vec<Value>, Vec<Value>) {
         let u = used.get(&s.id);
         let (ad, of) = (u.map_or(0, |x| x.adopted), u.map_or(0, |x| x.offered));
         let age = NaiveDate::parse_from_str(&s.drafted.chars().take(10).collect::<String>(), "%Y-%m-%d").map(|d| (today - d).num_days()).unwrap_or(0);
-        if ad >= PROMOTE_ADOPTED {
+        let threshold = if s.managed == "auto" { PROMOTE_ADOPTED_AUTO } else { PROMOTE_ADOPTED };
+        if ad >= threshold {
             if let Ok(raw) = fs::read_to_string(&s.path) {
                 let _ = atomic_write(&s.path, set_frontmatter_fields(&raw, &[("status", "active".into()), ("promoted", today_s.clone())]).as_bytes());
                 let rid = format!("{}-promote-{}", Local::now().format("%Y%m%dT%H%M%S"), s.id);
-                let _ = record_ledger_and_commit(vault, &format!("技能转正：「{}」", s.name), &[format!("- 技能转正〔{}〕{}：被采纳 {ad} 次（门槛 {PROMOTE_ADOPTED}），提出 {of} 次，起草 {age} 天。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
+                let _ = record_ledger_and_commit(vault, &format!("技能转正：「{}」", s.name), &[format!("- 技能转正〔{}〕{}：被采纳 {ad} 次（门槛 {threshold}），提出 {of} 次，起草 {age} 天。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
                 promoted.push(json!({"id": s.id, "name": s.name, "adopted": ad, "offered": of, "days": age}));
             }
             continue;
         }
-        let why = if !s.cards.iter().any(|c| live_cards.contains(c)) { "依据的经验卡都已撤下或删掉".into() }
+        let has_card_basis = s.managed == "auto" || s.cards.iter().any(|c| live_cards.contains(c));
+        let why = if !has_card_basis { "依据的经验卡都已撤下或删掉".into() }
             else if ad == 0 && of >= WITHDRAW_OFFERED { format!("提出 {of} 次，一次没被采纳（门槛 {WITHDRAW_OFFERED}）") }
             else if ad == 0 && age >= WITHDRAW_DAYS { format!("起草 {age} 天，一次没被采纳（门槛 {WITHDRAW_DAYS} 天）") }
             else { String::new() };
@@ -1297,6 +1369,9 @@ fn skill_lifecycle_step(vault: &Path) -> (Vec<Value>, Vec<Value>) {
 pub(crate) fn run_skills_nightly(vault: &Path, dry_run: bool, force: bool, cli_opt: Option<&str>, model_opt: Option<&str>) -> Value {
     if !skills_on() { return json!({"skills": "off"}); }
     let (promoted, withdrawn) = if dry_run { (Vec::new(), Vec::new()) } else { skill_lifecycle_step(vault) };
+    if !dry_run && (!promoted.is_empty() || !withdrawn.is_empty()) {
+        let _ = sync_auto_skills_to_hosts(vault, None);
+    }
     let (cards, used, existing) = (load_experience_cards(vault), load_card_usage(vault), load_skills(vault, false));
     let covered: HashSet<String> = existing.iter().flat_map(|s| s.cards.iter().cloned()).collect();
     let pool: Vec<_> = cards.iter().filter(|c| !covered.contains(&c.id)).cloned().collect();
@@ -1451,6 +1526,366 @@ fn export_skills_to_dir(vault: &Path, fmt: &str, dest: &Path, include_drafts: bo
     Ok(json!({"export": "done", "format": fmt, "dest": dest.display().to_string(), "written": written, "removed": removed}))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SkillLifecycleReport {
+    pub created: usize,
+    pub updated: usize,
+    pub merged: usize,
+    pub retired: usize,
+    pub touched: Vec<String>,
+}
+
+fn normalize_auto_slug(raw_slug: &str, name: &str, sid: &str) -> String {
+    let base = if raw_slug.trim().is_empty() { name } else { raw_slug.trim() };
+    let tail: String = base.to_lowercase()
+        .strip_prefix(AUTO_SKILL_PREFIX).unwrap_or(&base.to_lowercase())
+        .chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>()
+        .split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    let s = if tail.is_empty() { format!("{AUTO_SKILL_PREFIX}{}", sid.to_lowercase()) } else { format!("{AUTO_SKILL_PREFIX}{tail}") };
+    s.chars().take(48).collect()
+}
+
+fn parse_skill_sections(body: &str) -> (Vec<String>, Vec<String>, String, Vec<String>) {
+    let (mut steps, mut pitfalls, mut verify_cmd, mut sources, mut sec) = (Vec::new(), Vec::new(), String::new(), Vec::new(), "");
+    for ln in body.lines().map(str::trim) {
+        if ln.starts_with("## 做法") || ln.starts_with("## Steps") { sec = "steps"; continue; }
+        if ln.starts_with("## 避坑") || ln.starts_with("## Pitfalls") { sec = "pitfalls"; continue; }
+        if ln.starts_with("## 验证") || ln.starts_with("## Verify") { sec = "verify"; continue; }
+        if ln.starts_with("## 出处") || ln.starts_with("## Sources") { sec = "sources"; continue; }
+        if ln.starts_with("## ") { sec = ""; continue; }
+        if ln.is_empty() { continue; }
+        match sec {
+            "steps" => {
+                if let Some(c) = SKILL_STEP_RE.captures(ln) { steps.push(c[1].trim().to_string()); }
+                else if let Some(r) = ln.strip_prefix("- ") { steps.push(r.trim().to_string()); }
+            }
+            "pitfalls" => { pitfalls.push(ln.trim_start_matches("- ").trim().to_string()); }
+            "verify" if verify_cmd.is_empty() => { verify_cmd = ln.trim_matches('`').to_string(); }
+            "sources" if ln.starts_with("- ") => { sources.push(ln.to_string()); }
+            _ => {}
+        }
+    }
+    (steps, pitfalls, verify_cmd, sources)
+}
+
+fn render_auto_skill_md(
+    vault: &Path, sid: &str, slug: &str, name: &str, scope: &str, proj_name: &str, proj_root: &str,
+    status: &str, version: usize, drafted: &str, promoted: &str, updated_at: &str, use_when: &str,
+    steps: &[String], pitfalls: &[String], verify_cmd: &str, history_lines: &[String],
+) -> String {
+    let zh = name.chars().any(is_cjk) || use_when.chars().any(is_cjk) || zones::lang(vault) != "en";
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "'"));
+    let full_t = if zh { format!("技能｜{name}") } else { format!("Skill: {name}") };
+    let mut fm = vec![
+        ("title", q(&full_t)), ("type", "lmemory-skill".into()), ("managed", "auto".into()),
+        ("slug", slug.into()), ("scope", scope.into()), ("status", status.into()),
+        ("skill_id", sid.into()), ("use_when", q(use_when)), ("version", version.to_string()),
+        ("drafted", drafted.into()), ("updated_at", updated_at.into()), ("source", "lmemory-auto-skill".into()),
+    ];
+    if !promoted.is_empty() { fm.push(("promoted", promoted.into())); }
+    if scope == "project" && !proj_name.is_empty() { fm.push(("project", q(proj_name))); }
+    if scope == "project" && !proj_root.is_empty() { fm.push(("project_root", proj_root.into())); }
+    if !verify_cmd.is_empty() { fm.push(("verify_cmd", q(verify_cmd))); }
+    let steps_md = steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n");
+    let mut body = if zh {
+        format!("# {full_t}\n\n**什么时候用**：{use_when}\n\n## 做法\n\n{steps_md}\n")
+    } else {
+        format!("# {full_t}\n\n**When to use**: {use_when}\n\n## Steps\n\n{steps_md}\n")
+    };
+    if !pitfalls.is_empty() {
+        let p_md = pitfalls.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n");
+        body.push_str(&format!("\n{}\n\n{p_md}\n", if zh { "## 避坑" } else { "## Pitfalls" }));
+    }
+    if !verify_cmd.is_empty() {
+        body.push_str(&format!("\n{}\n\n`{verify_cmd}`\n", if zh { "## 验证" } else { "## Verify" }));
+    }
+    let hist = if history_lines.is_empty() { "- auto-managed by lmemory-auto-skill".into() } else { history_lines.join("\n") };
+    body.push_str(&format!("\n{}\n\n{hist}\n", if zh { "## 出处" } else { "## Sources" }));
+    format!("{}\n\n{}", set_frontmatter_fields("", &fm).trim_end(), body)
+}
+
+pub fn auto_skills_context_for_prompt(vault: &Path, project_root_str: &str, max_items: usize) -> String {
+    let pr = project_root_str.trim();
+    let all = load_skills(vault, false);
+    let mut lines = Vec::new();
+    for s in all.into_iter().filter(|s| s.managed == "auto" && project_scope_matches(&s.scope, &s.project_root, pr)).take(max_items) {
+        let step_preview = fs::read_to_string(&s.path).ok().map(|r| parse_skill_sections(split_frontmatter(&r).1).0.into_iter().take(2).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+        let row = format!("- [{}] slug={} scope={} status={} v{} name=\"{}\" when=\"{}\" | steps: {}", s.id, s.slug, s.scope, s.status, s.version, s.name, s.use_when, step_preview);
+        lines.push(row.chars().take(220).collect::<String>());
+    }
+    lines.join("\n")
+}
+
+pub fn active_guardrails_context_for_prompt(vault: &Path, project_root_str: &str, max_items: usize) -> String {
+    let pr = project_root_str.trim();
+    let all = list_guardrails(vault, "all", "");
+    let mut lines = Vec::new();
+    for g in all.into_iter().filter(|g| project_scope_matches(&g.scope, &g.project_root, pr)).take(max_items) {
+        let rule_s: String = g.rule.chars().take(120).collect();
+        lines.push(format!("- [{}] {}", g.scope, rule_s));
+    }
+    lines.join("\n")
+}
+
+pub fn apply_skill_actions(
+    vault: &Path,
+    actions: &[crate::extract::SkillAction],
+    project: &str,
+    project_root_str: &str,
+    source_ref: Option<&str>,
+    commit_git: bool,
+) -> SkillLifecycleReport {
+    use crate::extract::SkillAction;
+    let mut rep = SkillLifecycleReport::default();
+    if actions.is_empty() { return rep; }
+    let _lock = acquire_vault_lock(vault).ok();
+    let today = effective_today().format("%Y-%m-%d").to_string();
+    let src_note = source_ref.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("post-session reflection");
+    let (eff_pname, eff_proot) = resolve_proj_pair((!project.trim().is_empty()).then_some(project), (!project_root_str.trim().is_empty()).then_some(project_root_str));
+    let mut ledger_lines = Vec::new();
+    let mut all_skills = load_skills(vault, false);
+    let mut all_ids: HashSet<String> = load_skills(vault, true).into_iter().map(|s| s.id).collect();
+    let active_in_scope = |skills: &[SkillDoc], sc: &str, pr: &str| -> usize {
+        skills.iter().filter(|s| s.managed == "auto" && s.status == "active" && s.scope == sc && (sc != "project" || s.project_root == pr)).count()
+    };
+    let find_auto = |skills: &[SkillDoc], id_or_slug: &str| -> Option<SkillDoc> {
+        let needle = id_or_slug.trim().trim_matches(&['〔', '〕', '[', ']'][..]);
+        if needle.is_empty() { return None; }
+        skills.iter().find(|s| s.id.eq_ignore_ascii_case(needle) || (!s.slug.is_empty() && s.slug.eq_ignore_ascii_case(needle))).cloned()
+    };
+
+    for act in actions {
+        match act {
+            SkillAction::Noop { .. } => {}
+            SkillAction::Create { slug, name, scope, use_when, steps, pitfalls, verify_cmd, confidence } => {
+                let name_c = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                let when_c = use_when.split_whitespace().collect::<Vec<_>>().join(" ");
+                let steps_c: Vec<String> = steps.iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).take(8).collect();
+                let pits_c: Vec<String> = pitfalls.iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).take(6).collect();
+                let vcmd_c = verify_cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+                if name_c.is_empty() || when_c.is_empty() || steps_c.len() < 2 { continue; }
+                let comb = format!("{name_c} {when_c} {} {} {vcmd_c}", steps_c.join(" "), pits_c.join(" "));
+                if secret_like_text(&comb) { continue; }
+                let mut eff_scope = if scope.trim().eq_ignore_ascii_case("global") { "global".to_string() } else { "project".to_string() };
+                if eff_scope == "global" && crate::extract::has_project_specific_leak(&comb, &eff_pname) { eff_scope = "project".into(); }
+                let p_name = if eff_scope == "project" { sanitize_project_slug(&eff_pname, zones::lang(vault) == "en") } else { String::new() };
+                let p_root = if eff_scope == "project" { eff_proot.clone() } else { String::new() };
+                let tmp_sid = sha1_tag("S", &format!("{name_c}|{when_c}"), 4);
+                let norm_slug = normalize_auto_slug(slug, &name_c, &tmp_sid);
+                let dup = all_skills.iter().find(|s| {
+                    s.managed == "auto" && s.scope == eff_scope && (eff_scope != "project" || s.project_root == p_root)
+                        && (s.slug == norm_slug || corr_similar(&format!("{name_c} {when_c}"), &format!("{} {}", s.name, s.use_when)))
+                }).cloned();
+                if let Some(ex) = dup {
+                    let Ok(raw) = fs::read_to_string(&ex.path) else { continue; };
+                    let (old_steps, mut old_pits, old_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&raw).1);
+                    for p in pits_c { if !old_pits.contains(&p) { old_pits.push(p); } }
+                    let new_steps = if steps_c.len() >= 2 { steps_c } else { old_steps };
+                    let new_vcmd = if vcmd_c.is_empty() { old_vcmd } else { vcmd_c };
+                    let next_v = ex.version + 1;
+                    hist.push(format!("- {today} 合并去重更新 v{next_v}（{src_note}）"));
+                    let content = render_auto_skill_md(vault, &ex.id, &ex.slug, &name_c, &ex.scope, &ex.project, &ex.project_root, &ex.status, next_v, &ex.drafted, &ex.promoted, &today, &when_c, &new_steps, &old_pits, &new_vcmd, &hist);
+                    if atomic_write(&ex.path, redact(&content).as_bytes()).is_ok() {
+                        rep.updated += 1;
+                        if !rep.touched.contains(&ex.rel) { rep.touched.push(ex.rel.clone()); }
+                        ledger_lines.push(format!("- 自动技能更新〔{}〕{}（去重合并 v{next_v}）", ex.id, canon_wikilink(vault, &ex.path)));
+                        all_skills = load_skills(vault, false);
+                    }
+                    continue;
+                }
+                let hex_h = sha1_tag("", &format!("{norm_slug}|{name_c}|{today}"), 40);
+                let sid = (0..36).step_by(4).map(|o| format!("S{}", &hex_h[o..o + 4])).find(|c| !all_ids.contains(c)).unwrap_or_else(|| format!("S{}", &hex_h[..6]));
+                all_ids.insert(sid.clone());
+                let final_slug = normalize_auto_slug(slug, &name_c, &sid);
+                let cap = if eff_scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
+                let promote_now = confidence.trim().eq_ignore_ascii_case("high") && active_in_scope(&all_skills, &eff_scope, &p_root) < cap;
+                let (st_str, prom_str) = if promote_now { ("active", today.as_str()) } else { ("draft", "") };
+                let zh = name_c.chars().any(is_cjk) || when_c.chars().any(is_cjk);
+                let safe_name: String = UNSAFE_SLUG_RE.replace_all(&name_c, "").trim().chars().take(44).collect();
+                let sn = if safe_name.is_empty() { &sid } else { &safe_name };
+                let folder = vault.join(skills_rel(vault));
+                let _ = fs::create_dir_all(&folder);
+                let mut dst = folder.join(if zh { format!("技能｜{sn}.md") } else { format!("Skill - {sn}.md") });
+                if dst.exists() { dst = dst.with_file_name(format!("{}-{sid}.md", dst.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| sn.into()))); }
+                let hist = vec![format!("- {today} 对话后反思新建 v1（{src_note}；状态：{st_str}）")];
+                let content = render_auto_skill_md(vault, &sid, &final_slug, &name_c, &eff_scope, &p_name, &p_root, st_str, 1, &today, prom_str, &today, &when_c, &steps_c, &pits_c, &vcmd_c, &hist);
+                if atomic_write(&dst, redact(&content).as_bytes()).is_ok() {
+                    let rel = rel_from_vault(vault, &dst);
+                    rep.created += 1;
+                    rep.touched.push(rel.clone());
+                    ledger_lines.push(format!("- 自动技能新建〔{sid}〕{}（`{final_slug}`，{st_str}）", canon_wikilink(vault, &dst)));
+                    all_skills = load_skills(vault, false);
+                }
+            }
+            SkillAction::Update { skill_id, name, use_when, steps, pitfalls, verify_cmd, reason, promote } => {
+                let Some(sk) = find_auto(&all_skills, skill_id) else { continue; };
+                if sk.managed != "auto" { continue; }
+                let Ok(raw) = fs::read_to_string(&sk.path) else { continue; };
+                let (old_steps, mut old_pits, old_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&raw).1);
+                let new_name = if name.trim().is_empty() { sk.name.clone() } else { name.split_whitespace().collect::<Vec<_>>().join(" ") };
+                let new_when = if use_when.trim().is_empty() { sk.use_when.clone() } else { use_when.split_whitespace().collect::<Vec<_>>().join(" ") };
+                let steps_c: Vec<String> = steps.iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).take(8).collect();
+                let new_steps = if steps_c.len() >= 2 { steps_c } else { old_steps };
+                for p in pitfalls { let pc = p.split_whitespace().collect::<Vec<_>>().join(" "); if !pc.is_empty() && !old_pits.contains(&pc) { old_pits.push(pc); } }
+                let new_vcmd = if verify_cmd.trim().is_empty() { old_vcmd } else { verify_cmd.split_whitespace().collect::<Vec<_>>().join(" ") };
+                let cap = if sk.scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
+                let prom_now = *promote && sk.status == "draft" && active_in_scope(&all_skills, &sk.scope, &sk.project_root) < cap;
+                let (st_str, prom_str) = if prom_now { ("active", today.clone()) } else { (sk.status.as_str(), sk.promoted.clone()) };
+                let next_v = sk.version + 1;
+                let slug = if sk.slug.is_empty() { normalize_auto_slug("", &new_name, &sk.id) } else { sk.slug.clone() };
+                let rnote = if reason.trim().is_empty() { "增量更新" } else { reason.trim() };
+                hist.push(format!("- {today} 更新 v{next_v}：{rnote}（{src_note}）"));
+                let content = render_auto_skill_md(vault, &sk.id, &slug, &new_name, &sk.scope, &sk.project, &sk.project_root, st_str, next_v, &sk.drafted, &prom_str, &today, &new_when, &new_steps, &old_pits, &new_vcmd, &hist);
+                if atomic_write(&sk.path, redact(&content).as_bytes()).is_ok() {
+                    rep.updated += 1;
+                    if !rep.touched.contains(&sk.rel) { rep.touched.push(sk.rel.clone()); }
+                    ledger_lines.push(format!("- 自动技能更新〔{}〕{}（v{next_v}，{st_str}）：{rnote}", sk.id, canon_wikilink(vault, &sk.path)));
+                    all_skills = load_skills(vault, false);
+                }
+            }
+            SkillAction::Merge { keep_id, drop_ids, name, use_when, steps, pitfalls, verify_cmd, reason } => {
+                let Some(keep) = find_auto(&all_skills, keep_id) else { continue; };
+                if keep.managed != "auto" { continue; }
+                let drops: Vec<SkillDoc> = drop_ids.iter().filter_map(|did| find_auto(&all_skills, did))
+                    .filter(|d| d.managed == "auto" && d.id != keep.id).collect();
+                if drops.is_empty() { continue; }
+                let Ok(keep_raw) = fs::read_to_string(&keep.path) else { continue; };
+                let (mut m_steps, mut m_pits, m_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&keep_raw).1);
+                let steps_c: Vec<String> = steps.iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).take(8).collect();
+                if steps_c.len() >= 2 { m_steps = steps_c; }
+                for p in pitfalls { let pc = p.split_whitespace().collect::<Vec<_>>().join(" "); if !pc.is_empty() && !m_pits.contains(&pc) { m_pits.push(pc); } }
+                let keep_link = canon_wikilink(vault, &keep.path);
+                let mut merged_ids = Vec::new();
+                for d in &drops {
+                    if let Ok(draw) = fs::read_to_string(&d.path) {
+                        let (ds, dp, _, _) = parse_skill_sections(split_frontmatter(&draw).1);
+                        if m_steps.len() < 2 { m_steps = ds; }
+                        for p in dp { if !m_pits.contains(&p) { m_pits.push(p); } }
+                        let upd = set_frontmatter_fields(&draw, &[
+                            ("status", "superseded".into()), ("superseded_by", format!("\"{keep_link}\"")), ("superseded_at", today.clone()), ("updated_at", today.clone()),
+                        ]);
+                        if atomic_write(&d.path, upd.as_bytes()).is_ok() {
+                            if !rep.touched.contains(&d.rel) { rep.touched.push(d.rel.clone()); }
+                            merged_ids.push(d.id.clone());
+                        }
+                    }
+                }
+                let new_name = if name.trim().is_empty() { keep.name.clone() } else { name.split_whitespace().collect::<Vec<_>>().join(" ") };
+                let new_when = if use_when.trim().is_empty() { keep.use_when.clone() } else { use_when.split_whitespace().collect::<Vec<_>>().join(" ") };
+                let new_vcmd = if verify_cmd.trim().is_empty() { m_vcmd } else { verify_cmd.split_whitespace().collect::<Vec<_>>().join(" ") };
+                let next_v = keep.version + 1;
+                let slug = if keep.slug.is_empty() { normalize_auto_slug("", &new_name, &keep.id) } else { keep.slug.clone() };
+                let rnote = if reason.trim().is_empty() { "合并重复技能" } else { reason.trim() };
+                hist.push(format!("- {today} 合并自 {} → v{next_v}：{rnote}（{src_note}）", merged_ids.join(", ")));
+                let content = render_auto_skill_md(vault, &keep.id, &slug, &new_name, &keep.scope, &keep.project, &keep.project_root, &keep.status, next_v, &keep.drafted, &keep.promoted, &today, &new_when, &m_steps, &m_pits, &new_vcmd, &hist);
+                if atomic_write(&keep.path, redact(&content).as_bytes()).is_ok() {
+                    rep.merged += 1;
+                    if !rep.touched.contains(&keep.rel) { rep.touched.push(keep.rel.clone()); }
+                    ledger_lines.push(format!("- 自动技能合并〔{}〕{} ← [{}]：{rnote}", keep.id, keep_link, merged_ids.join(", ")));
+                    all_skills = load_skills(vault, false);
+                }
+            }
+            SkillAction::Retire { skill_id, reason } => {
+                let Some(sk) = find_auto(&all_skills, skill_id) else { continue; };
+                if sk.managed != "auto" { continue; }
+                let Ok(raw) = fs::read_to_string(&sk.path) else { continue; };
+                let rnote = if reason.trim().is_empty() { "retired by reflection" } else { reason.trim() };
+                let mut upd = set_frontmatter_fields(&raw, &[("status", "retired".into()), ("retired", today.clone()), ("updated_at", today.clone())]);
+                upd.push_str(&format!("\n- {today} 已退役：{rnote}（{src_note}）\n"));
+                if atomic_write(&sk.path, upd.as_bytes()).is_ok() {
+                    rep.retired += 1;
+                    if !rep.touched.contains(&sk.rel) { rep.touched.push(sk.rel.clone()); }
+                    ledger_lines.push(format!("- 自动技能退役〔{}〕{}：{rnote}", sk.id, canon_wikilink(vault, &sk.path)));
+                    all_skills = load_skills(vault, false);
+                }
+            }
+        }
+    }
+    if commit_git && !rep.touched.is_empty() {
+        let _ = record_ledger_and_commit(vault, &format!("自动技能维护（新增 {} / 更新 {} / 合并 {} / 退役 {}）", rep.created, rep.updated, rep.merged, rep.retired), &ledger_lines, &rep.touched, None, None);
+    }
+    rep
+}
+
+fn default_auto_sync_dirs() -> Vec<PathBuf> {
+    if let Ok(raw) = env::var("LMEMORY_SKILL_SYNC_DIRS") {
+        let dirs: Vec<PathBuf> = env::split_paths(&raw).filter(|p| !p.as_os_str().is_empty()).collect();
+        if !dirs.is_empty() { return dirs; }
+    }
+    let h = home_dir();
+    [h.join(".agents/skills"), h.join(".gemini/config/skills"), h.join(".claude/skills"), h.join(".codex/skills")]
+        .into_iter().filter(|d| d.is_dir()).collect()
+}
+
+pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]>) -> Result<Value, String> {
+    if explicit_dests.is_none() && !env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
+        return Ok(json!({"sync": "off"}));
+    }
+    let dests: Vec<PathBuf> = match explicit_dests {
+        Some(d) => d.to_vec(),
+        None => default_auto_sync_dirs(),
+    };
+    if dests.is_empty() {
+        return Ok(json!({"sync": "done", "dests": [], "written": [], "removed": []}));
+    }
+    let include_drafts = env_flag_on("LMEMORY_AUTO_SKILL_SYNC_DRAFTS", false);
+    let mut desired: BTreeMap<String, String> = BTreeMap::new();
+    for s in load_skills(vault, false).into_iter().filter(|s| s.managed == "auto" && (s.status == "active" || (include_drafts && s.status == "draft"))) {
+        let Ok(raw) = fs::read_to_string(&s.path) else { continue; };
+        let mut slug = normalize_auto_slug(&s.slug, &s.name, &s.id);
+        if desired.contains_key(&slug) {
+            slug = format!("{}-{}", slug.chars().take(42).collect::<String>(), s.id.to_lowercase());
+        }
+        let desc = s.use_when.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'");
+        let body = split_frontmatter(&raw).1.trim();
+        desired.insert(slug.clone(), format!("---\nname: {slug}\ndescription: \"{desc} (Lmemory auto skill {})\"\n---\n\n{body}\n", s.id));
+    }
+    let globals: Vec<GuardrailRecord> = list_guardrails(vault, "global", "").into_iter().take(20).collect();
+    if !globals.is_empty() {
+        let bullets: Vec<String> = globals.iter().map(|g| format!("- {}（{}）", g.rule.trim(), g.category)).collect();
+        let body = format!(
+            "---\nname: {AUTO_GLOBAL_GUARDRAILS_SLUG}\ndescription: \"Cross-project global guardrails and anti-mistake rules auto-maintained by Lmemory.\"\n---\n\n# Lmemory 通用防错规则汇总\n\n以下为 Lmemory 跨项目通用防错规则（高复现优先），执行任意任务前遵守：\n\n{}\n",
+            bullets.join("\n")
+        );
+        desired.insert(AUTO_GLOBAL_GUARDRAILS_SLUG.into(), body);
+    }
+
+    let (mut all_written, mut all_removed, mut used_dests) = (Vec::new(), Vec::new(), Vec::new());
+    for dest in dests {
+        fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        let man_p = dest.join(AUTO_SYNC_MANIFEST);
+        let before: Vec<String> = fs::read_to_string(&man_p).ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("managed_slugs").and_then(|a| a.as_array()).cloned())
+            .map(|a| a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let mut written_here = Vec::new();
+        for (slug, text) in &desired {
+            if !slug.starts_with(AUTO_SKILL_PREFIX) || slug.contains('/') || slug.contains('\\') || slug.contains("..") { continue; }
+            let target = dest.join(slug).join("SKILL.md");
+            atomic_write(&target, redact(text).as_bytes()).map_err(|e| e.to_string())?;
+            written_here.push(slug.clone());
+            all_written.push(format!("{}/{slug}", dest.display()));
+        }
+        for old_slug in before {
+            if !desired.contains_key(&old_slug)
+                && old_slug.starts_with(AUTO_SKILL_PREFIX)
+                && !old_slug.contains('/') && !old_slug.contains('\\') && !old_slug.contains("..")
+            {
+                let p = dest.join(&old_slug);
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                    all_removed.push(format!("{}/{old_slug}", dest.display()));
+                }
+            }
+        }
+        let man_json = json!({"by": "lmemory-auto-skill-sync", "managed_slugs": written_here});
+        let _ = atomic_write(&man_p, format!("{}\n", serde_json::to_string_pretty(&man_json).unwrap_or_default()).as_bytes());
+        used_dests.push(dest.display().to_string());
+    }
+    Ok(json!({"sync": "done", "dests": used_dests, "written": all_written, "removed": all_removed}))
+}
+
 pub fn cli_skills(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let (mut vault, mut sub, mut targ, mut cli_o, mut mod_o, mut dry, mut force, mut app, mut fmt, mut dest, mut drafts) =
         (vault_opt.map(Path::to_path_buf), "nightly".to_string(), String::new(), None, None, false, false, String::new(), String::new(), String::new(), false);
@@ -1466,7 +1901,7 @@ pub fn cli_skills(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             "--dry-run" => { dry = true; i += 1; }
             "--force" => { force = true; i += 1; }
             "--drafts" => { drafts = true; i += 1; }
-            "nightly" | "list" | "show" | "export" | "undo" if targ.is_empty() => { sub = args[i].clone(); i += 1; }
+            "nightly" | "list" | "show" | "export" | "sync" | "undo" if targ.is_empty() => { sub = args[i].clone(); i += 1; }
             o => { if targ.is_empty() { targ = o.into(); } i += 1; }
         }
     }
@@ -1484,9 +1919,22 @@ pub fn cli_skills(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 Ok(js) => { println!("{js}"); 0 } Err(e) => { eprintln!("{e}"); 2 }
             }
         }
+        "sync" => {
+            let exp_dests = (!dest.is_empty()).then(|| vec![expand_tilde(&dest)]);
+            match sync_auto_skills_to_hosts(&v, exp_dests.as_deref()) {
+                Ok(js) => { println!("{js}"); 0 } Err(e) => { eprintln!("{e}"); 2 }
+            }
+        }
         "undo" => {
             if targ.is_empty() { eprintln!("usage: lmemory skills undo <run>"); return 2; }
-            match undo_run(&v, &targ) { Ok(js) => { println!("{js}"); 0 } Err(r) => { println!("{}", json!({"undo": "failed", "reason": r})); 1 } }
+            match undo_run(&v, &targ) {
+                Ok(js) => {
+                    let _ = sync_auto_skills_to_hosts(&v, None);
+                    println!("{js}");
+                    0
+                }
+                Err(r) => { println!("{}", json!({"undo": "failed", "reason": r})); 1 }
+            }
         }
         _ => { println!("{}", run_skills_nightly(&v, dry, force, cli_o.as_deref(), mod_o.as_deref())); 0 }
     }
