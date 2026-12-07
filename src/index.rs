@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
-pub const SCHEMA_VERSION: &str = "recall-rust-v5";
+pub const SCHEMA_VERSION: &str = "recall-rust-v6";
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct RefreshStats {
@@ -115,7 +115,7 @@ fn schema_version_matches(con: &Connection) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
-/// Zero-FK SQLite schema (`recall-rust-v5`) with passages, subwords FTS5, and quantized embeddings.
+/// Zero-FK SQLite schema (`recall-rust-v6`) with passages, subwords FTS5, and quantized embeddings.
 fn ensure_schema(con: &Connection) -> rusqlite::Result<()> {
     if schema_version_matches(con)? {
         return Ok(());
@@ -783,23 +783,46 @@ mod tests {
     fn scan_and_recall_follows_symlink_views_scoped_to_underscore() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("lmemory-sym-view-{nanos}"));
-        let base = root.join("ns");
+        let ns_a = root.join("alice");
+        let ns_b = root.join("bob");
+        let solo = root.join("solo");
         let corpus = root.join("corpus");
-        let view = root.join("view");
-        fs::create_dir_all(&base).unwrap();
+        let view_a = root.join("view_a");
+        let view_b = root.join("view_b");
+        let view_solo = root.join("view_solo");
+        for d in [&ns_a, &ns_b, &solo, &view_a, &view_b, &view_solo] { fs::create_dir_all(d).unwrap(); }
         fs::create_dir_all(corpus.join("02 经验与方法")).unwrap();
-        fs::create_dir_all(&view).unwrap();
-        fs::write(base.join("diet.md"), "---\ntitle: diet\nstatus: active\n---\n\nAlice is vegetarian and never eats fish.\n").unwrap();
+        fs::write(ns_a.join("diet.md"), "---\nkey: \"diet\"\nstatus: active\n---\n\nAlice is vegetarian and never eats fish.\n").unwrap();
+        fs::write(ns_a.join("pet.md"), "---\nkey: \"pet\"\nstatus: active\n---\n\nAlice has a dog called Biscuit who is afraid of thunder.\n").unwrap();
+        fs::write(ns_b.join("diet.md"), "---\nkey: \"diet\"\nstatus: active\n---\n\nBob is allergic to peanuts and loves spicy ramen.\n").unwrap();
+        fs::write(ns_b.join("car.md"), "---\nkey: \"car\"\nstatus: active\n---\n\nBob drives an old red Volvo estate.\n").unwrap();
+        fs::write(solo.join("Weekend plans.md"), "Alice goes climbing in Fontainebleau most weekends.\n").unwrap();
         fs::write(corpus.join("02 经验与方法/note.md"), "---\ntitle: note\nstatus: active\n---\n\nAlice also visits fish markets.\n").unwrap();
-        std::os::unix::fs::symlink(&base, view.join("_")).unwrap();
-        std::os::unix::fs::symlink(&corpus, view.join("__corpus0")).unwrap();
 
-        let mut con = connect(&root.join("idx.sqlite")).unwrap();
-        let st = refresh(&view, &mut con, false).unwrap();
-        assert_eq!(st.docs, 2);
-        let res = crate::recall::recall(&view, &mut con, "Alice vegetarian fish", "_", 5, 1, false, true);
-        assert!(res.hits.iter().any(|h| h.rel == "_/diet.md"), "hits={:?}", res.hits.iter().map(|h| &h.rel).collect::<Vec<_>>());
-        assert!(res.hits.iter().all(|h| h.rel.starts_with("_/")));
+        for (target, v) in [(&ns_a, &view_a), (&ns_b, &view_b), (&solo, &view_solo)] {
+            std::os::unix::fs::symlink(target, v.join("_")).unwrap();
+            std::os::unix::fs::symlink(&corpus, v.join("__corpus0")).unwrap();
+        }
+
+        let mut con_a = connect(&root.join("idx_a.sqlite")).unwrap();
+        assert_eq!(refresh(&view_a, &mut con_a, false).unwrap().docs, 3);
+        let res_fish = crate::recall::recall(&view_a, &mut con_a, "does eat fish", "_", 10, 1, false, true);
+        assert_eq!(res_fish.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), vec!["_/diet.md"]);
+        let res_dog = crate::recall::recall(&view_a, &mut con_a, "what is the dog called", "_", 10, 1, false, true);
+        assert_eq!(res_dog.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), vec!["_/pet.md"]);
+        let res_peanuts_a = crate::recall::recall(&view_a, &mut con_a, "is allergic to peanuts", "_", 10, 1, false, true);
+        assert!(res_peanuts_a.hits.is_empty(), "alice unexpectedly hit {:?}", res_peanuts_a.hits);
+
+        let mut con_b = connect(&root.join("idx_b.sqlite")).unwrap();
+        assert_eq!(refresh(&view_b, &mut con_b, false).unwrap().docs, 3);
+        let res_peanuts_b = crate::recall::recall(&view_b, &mut con_b, "is allergic to peanuts", "_", 10, 1, false, true);
+        assert_eq!(res_peanuts_b.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), vec!["_/diet.md"]);
+
+        let mut con_s = connect(&root.join("idx_s.sqlite")).unwrap();
+        assert_eq!(refresh(&view_solo, &mut con_s, false).unwrap().docs, 2);
+        let res_climb = crate::recall::recall(&view_solo, &mut con_s, "where does go climbing", "_", 10, 1, false, true);
+        assert_eq!(res_climb.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), vec!["_/Weekend plans.md"]);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

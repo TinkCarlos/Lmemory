@@ -89,11 +89,11 @@ fn nightly_installed(home: &Path) -> bool {
 
 fn bootstrap_hint_for(home: &Path, exe: Option<&Path>, lm_home_opt: Option<&Path>) -> String {
     let lm_home = lm_home_opt.map(Path::to_path_buf).unwrap_or_else(|| home.join(".dsh-lmemory"));
-    let c1 = lm_home.join("current/scripts/bootstrap.py");
+    let c1 = lm_home.join("current").join("scripts").join("bootstrap.py");
     if c1.is_file() { return format!("python3 \"{}\"", c1.display()); }
     if let Some(ex) = exe {
         if let Some(root) = ex.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-            let c2 = root.join("scripts/bootstrap.py");
+            let c2 = root.join("scripts").join("bootstrap.py");
             if c2.is_file() { return format!("python3 \"{}\"", c2.display()); }
         }
     }
@@ -245,13 +245,13 @@ mod tests {
     fn bootstrap_hint_never_suggests_nonexistent_setup_subcommand() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("lmemory-doc-hint-{nanos}"));
-        let standalone = root.join("bin/lmemory");
+        let standalone = root.join("bin").join("lmemory");
         fs::create_dir_all(standalone.parent().unwrap()).unwrap();
         let fallback = bootstrap_hint_for(&root, Some(&standalone), Some(&root.join("missing-home")));
         assert_eq!(fallback, "npx --yes dsh-lmemory");
         assert!(!fallback.contains(" setup"));
 
-        let cur_boot = root.join("dsh/current/scripts/bootstrap.py");
+        let cur_boot = root.join("dsh").join("current").join("scripts").join("bootstrap.py");
         fs::create_dir_all(cur_boot.parent().unwrap()).unwrap();
         fs::write(&cur_boot, "#!/usr/bin/env python3\n").unwrap();
         let with_boot = bootstrap_hint_for(&root, Some(&standalone), Some(&root.join("dsh")));

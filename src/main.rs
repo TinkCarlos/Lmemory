@@ -500,9 +500,42 @@ mod tests {
         ));
     }
 
+    pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) struct TestEnvGuard(Vec<(&'static str, Option<String>)>);
+
+    impl TestEnvGuard {
+        pub(crate) fn new() -> Self { Self(Vec::new()) }
+        fn record(&mut self, key: &'static str) {
+            if !self.0.iter().any(|(k, _)| *k == key) {
+                self.0.push((key, env::var(key).ok()));
+            }
+        }
+        pub(crate) fn set(&mut self, key: &'static str, val: impl AsRef<std::ffi::OsStr>) {
+            self.record(key);
+            env::set_var(key, val);
+        }
+        pub(crate) fn remove(&mut self, key: &'static str) {
+            self.record(key);
+            env::remove_var(key);
+        }
+    }
+
+    impl Drop for TestEnvGuard {
+        fn drop(&mut self) {
+            for (k, orig) in self.0.drain(..).rev() {
+                match orig {
+                    Some(v) => env::set_var(k, v),
+                    None => env::remove_var(k),
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_turn_level_recall_full_rank1_and_honest_refusal() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = TestEnvGuard::new();
         let tmp = env::temp_dir().join(format!(
             "lmemory-rust-unit-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
@@ -512,9 +545,9 @@ mod tests {
         let state = tmp.join("state");
         fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
         fs::create_dir_all(vault.join("02 经验与方法/Research")).unwrap();
-        env::set_var("LMEMORY_CACHE_DIR", &cache);
-        env::set_var("LMEMORY_STATE_DIR", &state);
-        env::set_var("LMEMORY_NO_QUERY_LOG", "1");
+        _env.set("LMEMORY_CACHE_DIR", &cache);
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
 
         // Multi-turn session with multi-paragraph answer (like Q0001 + Q0711 zero-overlap)
         fs::write(
@@ -636,11 +669,10 @@ mod tests {
         assert!(redact::is_machine_noise("<mcp_meta_tools>\nYou have access to MCP tools"));
     }
 
-    static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn test_guardrails_three_mistakes_scope_isolation_and_lifecycle() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = TestEnvGuard::new();
         let tmp = env::temp_dir().join(format!(
             "lmemory-guardrail-life-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
@@ -665,11 +697,11 @@ mod tests {
             )
             .unwrap();
         });
-        env::set_var("LMEMORY_CACHE_DIR", &cache);
-        env::set_var("LMEMORY_STATE_DIR", &state);
-        env::set_var("LMEMORY_NO_QUERY_LOG", "1");
-        env::set_var("LMEMORY_NO_CAPTURE", "1");
-        env::set_var("LMEMORY_TODAY", "2026-12-06");
+        _env.set("LMEMORY_CACHE_DIR", &cache);
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+        _env.set("LMEMORY_NO_CAPTURE", "1");
+        _env.set("LMEMORY_TODAY", "2026-12-06");
 
         // 1) Wrong code edit corrected manually (ProjectA)
         let r_a = ops::upsert_guardrail(
@@ -923,6 +955,7 @@ mod tests {
     #[test]
     fn test_guardrails_offline_extract_from_excerpts_and_candidates() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = TestEnvGuard::new();
         let tmp = env::temp_dir().join(format!(
             "lmemory-guardrail-ext-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
@@ -931,11 +964,11 @@ mod tests {
         let cache = tmp.join("cache");
         let state = tmp.join("state");
         fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
-        env::set_var("LMEMORY_CACHE_DIR", &cache);
-        env::set_var("LMEMORY_STATE_DIR", &state);
-        env::set_var("LMEMORY_NO_QUERY_LOG", "1");
-        env::set_var("LMEMORY_NO_CAPTURE", "1");
-        env::set_var("LMEMORY_TODAY", "2026-12-06");
+        _env.set("LMEMORY_CACHE_DIR", &cache);
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+        _env.set("LMEMORY_NO_CAPTURE", "1");
+        _env.set("LMEMORY_TODAY", "2026-12-06");
 
         fs::write(
             vault.join("05 时间日志/会话摘录/2026-12-05｜会话纠错样例（ab12cd34）.md"),
@@ -987,10 +1020,10 @@ mod tests {
         // LLM mode with unavailable CLI must NOT silently fall back to raw deterministic writes or advance cursor for failed files
         let empty_keys = tmp.join("empty.env");
         fs::write(&empty_keys, "").unwrap();
-        env::set_var("LMEMORY_KEYS_ENV", &empty_keys);
+        _env.set("LMEMORY_KEYS_ENV", &empty_keys);
         let rep_llm_fail = ops::extract_guardrails_from_vault(&vault, true, false, true, 30, Some("/nonexistent/cli-for-test"), None);
-        env::remove_var("LMEMORY_KEYS_ENV");
-        env::remove_var("LMEMORY_TODAY");
+        _env.remove("LMEMORY_KEYS_ENV");
+        _env.remove("LMEMORY_TODAY");
         assert!(rep_llm_fail.get("llm_failed_batches").and_then(|v| v.as_u64()).unwrap_or(0) > 0, "rep_llm_fail={rep_llm_fail}");
         assert_eq!(rep_llm_fail.get("items").and_then(|v| v.as_array()).map_or(0, |a| a.len()), 0, "LLM mode fell back silently: {rep_llm_fail}");
         assert_eq!(rep_llm_fail.get("created").and_then(|v| v.as_u64()), Some(0));

@@ -817,8 +817,8 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         }
         "turn" | "end" => {
             if let Some(ref v) = res_v { if !tstr.is_empty() && Path::new(&tstr).is_file() && consented() && !import::capture_disabled_by_env() && !import::is_eval_or_temp_cwd(&cwd) {
-                let (os, ot) = (std::ffi::OsStr::new("import"), std::ffi::OsStr::new(&tstr));
-                let mut a = vec![os, std::ffi::OsStr::new("--vault"), v.as_os_str(), std::ffi::OsStr::new("--file"), ot];
+                let (os, ot, oa) = (std::ffi::OsStr::new("import"), std::ffi::OsStr::new(&tstr), std::ffi::OsStr::new(&agent));
+                let mut a = vec![os, std::ffi::OsStr::new("--vault"), v.as_os_str(), std::ffi::OsStr::new("--file"), ot, std::ffi::OsStr::new("--agent"), oa];
                 if which == "turn" { a.push(std::ffi::OsStr::new("--local")); }
                 spawn_detached_args(&a);
             } }
@@ -919,7 +919,7 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         let cand = tp.with_file_name("transcript_full.jsonl");
         let ftp = if cand.is_file() { cand } else { tp };
         if ftp.is_file() { if let Some(v) = vault_ov.or_else(|| vault_path(None)).filter(|p| p.is_dir()) {
-            let _ = import::import_single_file_local(&v, &ftp, Some("antigravity"), (!cid.is_empty()).then_some(cid), (!cwd.is_empty()).then_some(cwd));
+            let _ = import::import_single_file_reflect(&v, &ftp, Some("antigravity"), (!cid.is_empty()).then_some(cid), (!cwd.is_empty()).then_some(cwd));
         } }
         return 0;
     }
@@ -977,9 +977,15 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             }
             if steps.is_empty() { println!("{{}}"); } else { println!("{}", json!({"injectSteps": steps})); }
         }
-        "stop" => {
+        "stop" | "end" => {
             if !ts.is_empty() && Path::new(ts).is_file() && !in_distill_env() && !import::capture_disabled_by_env() && !is_eval_cwd && consented() {
-                spawn_detached_args(&[std::ffi::OsStr::new("agy-hook"), std::ffi::OsStr::new("import-bg"), std::ffi::OsStr::new(ts), std::ffi::OsStr::new(cid), std::ffi::OsStr::new(&cwd)]);
+                let mut bg_args: Vec<&std::ffi::OsStr> = vec![std::ffi::OsStr::new("agy-hook")];
+                if let Some(ref v) = res_v {
+                    bg_args.push(std::ffi::OsStr::new("--vault"));
+                    bg_args.push(v.as_os_str());
+                }
+                bg_args.extend([std::ffi::OsStr::new("import-bg"), std::ffi::OsStr::new(ts), std::ffi::OsStr::new(cid), std::ffi::OsStr::new(&cwd)]);
+                spawn_detached_args(&bg_args);
             }
             println!("{{}}");
         }

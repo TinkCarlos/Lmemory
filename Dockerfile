@@ -6,7 +6,7 @@
 #     lmemory:local
 #
 # The vault is never written; the full-text index lives in the container's own cache. See docs/TEAM.md.
-FROM rust:1-slim-bookworm AS builder
+FROM rust:1-slim-trixie AS builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates g++ && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock build.rs ./
@@ -17,12 +17,12 @@ COPY template ./template
 COPY template-zh ./template-zh
 RUN cargo build --release --locked
 
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-trixie
 LABEL org.opencontainers.image.source="https://github.com/TinkCarlos/Lmemory" \
       org.opencontainers.image.description="Lmemory team server: read-only MCP over HTTP for one team vault" \
       org.opencontainers.image.licenses="MIT"
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 libstdc++6 libgomp1 && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3t64 libstdc++6 libgomp1 && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin lmemory
 
 COPY --from=builder /build/target/release/lmemory /usr/local/bin/lmemory

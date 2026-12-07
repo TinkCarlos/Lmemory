@@ -381,15 +381,26 @@ fn sanitize_project_slug(raw: &str, en: bool) -> String {
     } else { cleaned.chars().take(48).collect() }
 }
 
-fn resolve_proj_pair(project_opt: Option<&str>, project_root_opt: Option<&str>) -> (String, String) {
+pub(crate) fn resolve_proj_pair(project_opt: Option<&str>, project_root_opt: Option<&str>) -> (String, String) {
     let mut pr = project_root_opt.map(str::trim).filter(|s| !s.is_empty()).map(project_root).unwrap_or_default();
     let raw_p = project_opt.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    let orig_leaf = |raw: &str, target: &str| -> String {
+        let leaf = Path::new(target).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !cfg!(windows) || raw.is_empty() || leaf.is_empty() { return leaf.into(); }
+        let exp = expand_tilde(raw);
+        let can = fs::canonicalize(&exp).unwrap_or(exp);
+        can.components().filter_map(|c| c.as_os_str().to_str()).rev()
+            .find(|s| s.eq_ignore_ascii_case(leaf)).unwrap_or(leaf).into()
+    };
     let mut pname = if raw_p.contains('/') || raw_p.contains('\\') || raw_p.starts_with('~') {
         let dr = project_root(raw_p);
         if pr.is_empty() { pr = dr; }
-        Path::new(&pr).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string()
+        orig_leaf(raw_p, &pr)
     } else { raw_p.to_string() };
-    if pname.is_empty() && !pr.is_empty() { pname = Path::new(&pr).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string(); }
+    if pname.is_empty() && !pr.is_empty() {
+        let raw_r = project_root_opt.map(str::trim).unwrap_or("");
+        pname = orig_leaf(if raw_r.is_empty() { raw_p } else { raw_r }, &pr);
+    }
     (pname, pr)
 }
 

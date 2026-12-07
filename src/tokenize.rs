@@ -125,12 +125,53 @@ fn push_grapheme_ngrams(span: &str, out: &mut Vec<String>) {
     }
 }
 
+pub fn is_en_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an" | "the"
+            | "is" | "are" | "was" | "were" | "be" | "been" | "being" | "am"
+            | "do" | "does" | "did" | "done"
+            | "has" | "have" | "had"
+            | "can" | "could" | "will" | "would" | "shall" | "should" | "may" | "might" | "must"
+            | "what" | "where" | "when" | "why" | "who" | "whom" | "whose" | "which" | "how"
+            | "this" | "that" | "these" | "those" | "it" | "its"
+            | "of" | "to" | "in" | "on" | "at" | "by" | "for" | "with" | "from" | "as" | "into" | "about"
+            | "and" | "or" | "but" | "if" | "so" | "than" | "then" | "there" | "here"
+            | "she" | "he" | "they" | "her" | "his" | "their" | "we" | "you" | "my" | "your" | "our"
+            | "me" | "him" | "them" | "us"
+    )
+}
+
+/// Conservative ASCII lowercase English plural/3rd-person-singular stemmer (skips identifiers/digits/non-ASCII).
+pub fn english_stem(word: &str) -> Option<String> {
+    if word.len() < 4 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    if word.len() >= 5 && word.ends_with("ies") {
+        return Some(format!("{}y", &word[..word.len() - 3]));
+    }
+    if ["ches", "shes", "xes", "zes", "oes"].iter().any(|s| word.ends_with(s)) {
+        return Some(word[..word.len() - 2].to_string());
+    }
+    if word.ends_with('s') && !["ss", "us", "is", "os", "as", "ys"].iter().any(|s| word.ends_with(s)) {
+        return Some(word[..word.len() - 1].to_string());
+    }
+    None
+}
+
 fn emit_identifier_parts(raw_word: &str, out: &mut Vec<String>) {
     let trimmed = raw_word.trim_matches('_');
     if trimmed.is_empty() {
         return;
     }
     out.push(trimmed.to_string());
+    if !trimmed.contains('_') {
+        if let Some(stem) = english_stem(trimmed) {
+            if stem != trimmed {
+                out.push(stem);
+            }
+        }
+    }
     if trimmed.contains('_') {
         for part in trimmed.split('_') {
             if part.chars().count() >= 2 {
@@ -360,11 +401,20 @@ pub fn analyze_query(query: &str) -> QueryAnalysis {
             raw_tokens.push(tok);
         }
     }
-    let content_tokens: Vec<String> = raw_tokens
+    let filtered_content: Vec<String> = raw_tokens
         .iter()
-        .filter(|t| t.graphemes(true).count() >= 2)
+        .filter(|t| {
+            t.graphemes(true).count() >= 2
+                && !is_en_stopword(t)
+                && !english_stem(t).is_some_and(|st| st != **t && raw_tokens.contains(&st))
+        })
         .cloned()
         .collect();
+    let content_tokens: Vec<String> = if filtered_content.is_empty() {
+        raw_tokens.iter().filter(|t| t.graphemes(true).count() >= 2).cloned().collect()
+    } else {
+        filtered_content
+    };
     let subwords = subword_tokens(effective);
     let anchors = extract_anchors(effective);
     let upper_identifiers = literal_upper_identifiers(effective);

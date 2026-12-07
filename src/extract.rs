@@ -66,6 +66,18 @@ static MULTI_CORR_CUE_RE: Lazy<Regex> = Lazy::new(|| {
     .unwrap()
 });
 
+static BETTER_SUGGESTION_CUE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?:建议以后|最好以后|以后尽量|以后统一|以后优先|推荐以后|更好的做法是|更好的方式是|更好的方案是|最佳实践是|通用规则|全局规则)
+        | \b(?:better\s+(?:approach|practice|way)\s+is|prefer\s+to\s+always|best\s+practice\s+(?:here\s+)?is|we\s+should\s+always|recommend\s+always)\b
+        | (?:今後は.{1,24}(?:方がよい|ほうがいい|推奨))
+        | (?:앞으로는.{1,24}(?:하는\s*게\s*좋|권장))
+        ",
+    )
+    .unwrap()
+});
+
 static OVERRIDE_CUE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:改成|改为|改回|改用|换成|换回|换用|\binstead\s+of\b|\bchange\s+to\b|\bswitch\s+to\b)").unwrap()
 });
@@ -158,14 +170,17 @@ pub fn detect_correction_cue(text: &str) -> Option<(String, String)> {
         if let Some(m) = MULTI_CORR_CUE_RE.find(s) {
             return Some((classify_category(s, None), m.as_str().to_string()));
         }
+        if let Some(m) = BETTER_SUGGESTION_CUE_RE.find(s) {
+            return Some(("better_practice".into(), m.as_str().to_string()));
+        }
     }
     None
 }
 
-/// Deterministic multilingual extraction fallback (no LLM required).
-pub fn extract_from_turns_local(project: &str, turns: &[RawTurnRef<'_>]) -> Vec<MemoryItem> {
+/// Deterministic multilingual extraction fallback starting from `start_idx` while reading `start_idx - 1` for context (no LLM required).
+pub fn extract_from_turns_local(project: &str, turns: &[RawTurnRef<'_>], start_idx: usize) -> Vec<MemoryItem> {
     let mut items = Vec::new();
-    for (idx, t) in turns.iter().enumerate() {
+    for (idx, t) in turns.iter().enumerate().skip(start_idx) {
         let ask = t.ask.trim();
         if ask.is_empty() || ask.chars().count() > 1000 {
             continue;
@@ -205,7 +220,7 @@ pub fn extract_from_turns_local(project: &str, turns: &[RawTurnRef<'_>]) -> Vec<
             let rule = clean_rule_sentence(ask, 280);
             items.push(MemoryItem {
                 kind: "guardrail".into(),
-                scope: "project".into(),
+                scope: String::new(), // leave empty so upsert_guardrail infers global vs project conservatively
                 entity: project.to_string(),
                 slot: compact_norm(if !when.is_empty() { &when } else { &rule }).chars().take(24).collect(),
                 value: rule,
@@ -223,7 +238,6 @@ pub fn extract_from_turns_local(project: &str, turns: &[RawTurnRef<'_>]) -> Vec<
 
 #[derive(Deserialize)]
 struct LlmExtractResp {
-    #[serde(default)]
     items: Vec<MemoryItem>,
 }
 
@@ -277,15 +291,21 @@ pub fn extract_from_turns_llm(
             lines.join("\n")
         };
         let prompt = format!(
-            "Analyze this coding/assistant conversation segment in ANY language (or mixed languages) for project \"{}\".\n\
-             Extract durable memory items across two categories:\n\
+            "Perform post-session reflection on this coding/assistant conversation segment in ANY language (or mixed languages) for project \"{}\".\n\
+             Extract ONLY durable, actionable memory items across two categories:\n\
              1. `decision` / `fact` / `preference` / `correction`: concrete architectural choices, settled configs, user preferences, and intra-session overrides where a later turn replaces an earlier turn (`old_value` -> `value`).\n\
-             2. `guardrail`: mistakes made by the AI (wrong edit, bad advice, skipped test) corrected by the user, or explicit rules/prohibitions to follow in future sessions.\n\
-             Rules:\n\
+             2. `guardrail` (future anti-mistake & best-practice rules to prevent repeating mistakes):\n\
+                - **AI mistakes pointed out by the user** (`wrong_edit` | `bad_advice` | `missing_test`): what the AI got wrong (`old_value`), the concrete rule to follow next time (`value`), and the trigger scenario (`when`).\n\
+                - **Better suggestions, workflows, or engineering practices proposed by the user** (`better_practice` | `process_rule`): even if no error occurred, record the inferior/default approach if any in `old_value`, the user's better practice in `value`, and when it applies in `when`.\n\
+             Scope classification rules (CRITICAL):\n\
+             - `\"global\"`: universal cross-project engineering, workflow, verification, communication, or safety rules applicable to ANY repo (must NOT mention project-specific paths, symbols, or project names).\n\
+             - `\"project\"`: rules tied to this repo's paths, build/CI, schema, tests, or project-specific conventions. Default conservatively to `\"project\"` whenever uncertain.\n\
+             Chitchat & noise filter:\n\
+             - Output `{{\"items\":[]}}` for ordinary Q&A, greetings, acknowledgements, or one-off commands with no reusable rule or durable decision.\n\
+             Formatting:\n\
              - Preserve the original language of `value`, `old_value`, `when`, and keep ALL commands, paths, identifiers, versions, and numbers verbatim.\n\
              - Normalize `entity` and `slot` into concise canonical lowercase snake_case keys (e.g. `order_timeout`, `cache_backend`, `db_pool_max`) and put cross-lingual synonyms in `aliases`.\n\
-             - Set `scope` conservatively to `\"project\"` unless clearly a universal cross-project engineering rule (`\"global\"`).\n\
-             - Output ONLY valid JSON: {{\"items\":[{{\"kind\":\"decision|fact|preference|correction|guardrail\",\"scope\":\"project|global\",\"entity\":\"...\",\"slot\":\"...\",\"value\":\"...\",\"old_value\":\"...\",\"when\":\"...\",\"category\":\"wrong_edit|bad_advice|missing_test|process_rule\",\"ts\":\"HH:MM\",\"turn_idx\":1,\"aliases\":\"...\"}}]}} (max 12 items; empty array if none).\n\n\
+             - Output ONLY valid JSON: {{\"items\":[{{\"kind\":\"decision|fact|preference|correction|guardrail\",\"scope\":\"project|global\",\"entity\":\"...\",\"slot\":\"...\",\"value\":\"...\",\"old_value\":\"...\",\"when\":\"...\",\"category\":\"wrong_edit|bad_advice|missing_test|better_practice|process_rule\",\"ts\":\"HH:MM\",\"turn_idx\":1,\"aliases\":\"...\"}}]}} (max 12 items; empty array if none).\n\n\
              Prior state:\n{}\n\nSegment (turns {}..{}):\n{}",
             if project.is_empty() { "general" } else { project },
             state_ctx,
@@ -294,17 +314,23 @@ pub fn extract_from_turns_llm(
             chunk
         );
         let raw = crate::llm::complete_for_agent(Some(vault), &prompt, "distill", Some(agent), cli_opt, model_opt)?;
+        let mut parsed_ok = false;
         if let (Some(s), Some(e)) = (raw.find('{'), raw.rfind('}')) {
             if s <= e {
                 if let Ok(parsed) = serde_json::from_str::<LlmExtractResp>(&raw[s..=e]) {
+                    parsed_ok = true;
                     for mut it in parsed.items.into_iter().take(12) {
                         if it.value.trim().is_empty() { continue; }
-                        if it.scope != "global" { it.scope = "project".into(); }
+                        let sc = it.scope.trim().to_lowercase();
+                        it.scope = if sc == "global" { "global".into() } else { "project".into() };
                         if it.kind.is_empty() { it.kind = "decision".into(); }
                         all_items.push(it);
                     }
                 }
             }
+        }
+        if !parsed_ok {
+            return Err(format!("invalid LLM JSON response: {}", raw.chars().take(160).collect::<String>()));
         }
     }
     Ok(dedupe_intra_session_items(all_items))

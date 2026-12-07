@@ -431,6 +431,17 @@ fn extract_existing_digest_and_supplements(raw: &str) -> (String, usize, String,
     (bullets.join("\n"), covers, manual.join("\n").trim().into(), sup_by, secret)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DistillMode { Off, LlmOnly, LlmOrLocal, LocalOnly }
+
+pub(crate) fn session_reflect_mode() -> DistillMode {
+    match env::var("LMEMORY_SESSION_REFLECT").unwrap_or_default().trim().to_lowercase().as_str() {
+        "0" | "off" | "false" | "none" => DistillMode::Off,
+        "local" | "offline" => DistillMode::LocalOnly,
+        _ => DistillMode::LlmOrLocal,
+    }
+}
+
 fn slice_needs_distill(sess: &RawSession, day: NaiveDate, dturns: &[RawTurn], existing: &HashMap<(String, String), Vec<PathBuf>>) -> bool {
     dturns.len() >= 2 && existing.get(&(sess.session_id.clone(), day.format("%Y-%m-%d").to_string())).into_iter().flatten()
         .filter_map(|p| fs::read_to_string(p).ok()).filter_map(|s| split_frontmatter(&s).0.get("digest_turns")?.parse::<usize>().ok())
@@ -441,7 +452,13 @@ fn render_excerpt_page(en: bool, agent: &str, sid: &str, day: NaiveDate, project
     let day_s = day.format("%Y-%m-%d").to_string();
     let full_t = if tot_p > 1 { format!("{title} (part {p_idx}/{tot_p})") } else { title.into() };
     let how = digest_body.lines().map(str::trim).find(|l| l.starts_with("- ")).map(|l| clean_trunc(l.trim_start_matches("- ").trim(), 80))
-        .unwrap_or_else(|| clean_trunc(&if en { format!("session excerpt ({} turns, not distilled yet): {full_t}", turns.len()) } else { format!("会话摘录（{} 轮，还没提炼）：{full_t}", turns.len()) }, 80));
+        .unwrap_or_else(|| clean_trunc(&if digest_covers > 0 {
+            if en { format!("session excerpt ({} turns, reflected): {full_t}", turns.len()) } else { format!("会话摘录（{} 轮，已反思提炼）：{full_t}", turns.len()) }
+        } else if en {
+            format!("session excerpt ({} turns, not distilled yet): {full_t}", turns.len())
+        } else {
+            format!("会话摘录（{} 轮，还没提炼）：{full_t}", turns.len())
+        }, 80));
     let mut fm = vec!["---".into(), format!("title: \"{}\"", full_t.replace('"', "'")), "type: session-excerpt".into(), format!("source: {MARK_SOURCE}"),
         "excerpt_format: role-lines-v2".into(), format!("status: {}", if sup_by.is_empty() { "imported" } else { "superseded" }), format!("date: {day_s}")];
     if agent == "cursor" && turns.iter().any(|t| t.ts.is_empty()) { fm.push("undated_turns: file-mtime".into()); }
@@ -450,7 +467,7 @@ fn render_excerpt_page(en: bool, agent: &str, sid: &str, day: NaiveDate, project
     if !proj_root.is_empty() { fm.push(format!("project_root: \"{}\"", proj_root.replace('"', "'"))); }
     fm.push(format!("turns: {}", turns.len()));
     if !first_fp.is_empty() { fm.push(format!("first_turn: {first_fp}")); }
-    if !digest_body.is_empty() && digest_covers > 0 { fm.push(format!("digest_turns: {digest_covers}")); }
+    if digest_covers > 0 { fm.push(format!("digest_turns: {digest_covers}")); }
     if !sup_by.is_empty() { fm.push(format!("superseded_by: \"{}\"", sup_by.replace('"', "'"))); }
     fm.extend([format!("how: \"{}\"", how.replace('"', "'")), "---".into()]);
     let mut body = vec![format!("# {full_t}"), String::new()];
@@ -499,14 +516,14 @@ fn publish_excerpt_parts(folder: &Path, paths: &[PathBuf], bodies: &[String]) ->
     Ok(())
 }
 
-fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSession, day: NaiveDate, dturns: &[RawTurn], existing: &HashMap<(String, String), Vec<PathBuf>>, do_distill: bool, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool) -> Result<(usize, bool, bool, usize), String> {
+fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSession, day: NaiveDate, dturns: &[RawTurn], existing: &HashMap<(String, String), Vec<PathBuf>>, mode: DistillMode, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool) -> Result<(usize, bool, bool, usize), String> {
     if dturns.is_empty() { return Ok((0, false, false, 0)); }
     let (day_s, sid_tag) = (day.format("%Y-%m-%d").to_string(), short_sid_tag(&sess.agent, &sess.session_id));
     let prior = existing.get(&(sess.session_id.clone(), day_s.clone())).cloned().unwrap_or_default();
     let (mut db, mut dc, mut supps, mut sup_by, mut prot) = (String::new(), 0, Vec::new(), String::new(), false);
     let mut by_t: HashMap<&str, Vec<&RawTurn>> = HashMap::new();
-    let proot = if sess.cwd.is_empty() { String::new() } else { project_root(&sess.cwd) };
-    let proj = Path::new(&proot).file_name().and_then(|s| s.to_str()).unwrap_or(&sess.project_hint).to_string();
+    let (mut proj, proot) = if sess.cwd.is_empty() { (String::new(), String::new()) } else { crate::ops::resolve_proj_pair(Some(&sess.cwd), None) };
+    if proj.is_empty() { proj = sess.project_hint.clone(); }
     if !prior.is_empty() { for t in dturns { by_t.entry(&t.hm).or_default().push(t); } }
     for p in &prior {
         let raw = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -530,31 +547,54 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
             return Ok((0, false, false, 0));
         }
         let (dg, cov, man, sb, sec) = extract_existing_digest_and_supplements(&raw);
-        if !dg.is_empty() && (db.is_empty() || cov > dc) { db = dg; dc = cov; }
+        if cov > dc { dc = cov; }
+        if !dg.is_empty() && (db.is_empty() || cov >= dc) { db = dg; }
         if !man.is_empty() && !supps.contains(&man) { supps.push(man); }
         if sup_by.is_empty() { sup_by = sb; }
         prot |= sec;
     }
     let (mut dist_now, mut dist_fail, mut ext_guards) = (false, false, Vec::new());
-    if do_distill && !dry_run && dturns.len() >= 2 && dc < dturns.len() {
+    let min_turns = if mode == DistillMode::LlmOnly { 2 } else { 1 };
+    if mode != DistillMode::Off && !dry_run && dturns.len() >= min_turns && dc < dturns.len() {
         let mut bullets: Vec<String> = db.lines().map(str::trim).filter(|l| l.starts_with("- ")).map(String::from).collect();
-        let refs: Vec<_> = dturns[dc..].iter().map(|t| crate::extract::RawTurnRef { hm: &t.hm, ask: &t.ask, answer: &t.answer }).collect();
-        match crate::extract::extract_from_turns_llm(vault, &sess.agent, &proj, &refs, &bullets, cli_opt, model_opt) {
-            Ok(items) => {
-                for it in items {
-                    if it.kind == "guardrail" { ext_guards.push(DistillGuardrail { when: it.when, wrong: it.old_value, rule: it.value, scope: it.scope, category: it.category }); }
-                    else { let l = crate::extract::format_item_bullet(&it); if !bullets.contains(&l) { bullets.push(l); } }
+        let all_refs: Vec<_> = dturns.iter().map(|t| crate::extract::RawTurnRef { hm: &t.hm, ask: &t.ask, answer: &t.answer }).collect();
+        let collect_local = |guards: &mut Vec<DistillGuardrail>| {
+            for it in crate::extract::extract_from_turns_local(&proj, &all_refs, dc) {
+                if it.kind == "guardrail" {
+                    guards.push(DistillGuardrail { when: it.when, wrong: it.old_value, rule: it.value, scope: it.scope, category: it.category });
                 }
-                if bullets.len() > 24 {
-                    let (mut arr, pl): (Vec<_>, Vec<_>) = bullets.into_iter().partition(|b| b.contains('→'));
-                    arr.truncate(16);
-                    let skip = pl.len().saturating_sub(24usize.saturating_sub(arr.len()));
-                    arr.extend(pl.into_iter().skip(skip));
-                    bullets = arr;
-                }
-                db = bullets.join("\n"); dc = dturns.len(); if !db.is_empty() { dist_now = true; }
             }
-            Err(e) => { dist_fail = true; eprintln!("distill {} {sid_tag}: {}", sess.agent, e.chars().take(180).collect::<String>()); }
+        };
+        if matches!(mode, DistillMode::LlmOnly | DistillMode::LlmOrLocal) {
+            let ctx_bullets: Vec<String> = if dc > 0 && bullets.is_empty() {
+                let p = &dturns[dc - 1];
+                vec![format!("- [prior turn {}] User: {} | Agent: {}", p.hm, clean_trunc(&p.ask, 120), clean_trunc(&p.answer, 140))]
+            } else {
+                bullets.clone()
+            };
+            match crate::extract::extract_from_turns_llm(vault, &sess.agent, &proj, &all_refs[dc..], &ctx_bullets, cli_opt, model_opt) {
+                Ok(items) => {
+                    for it in items {
+                        if it.kind == "guardrail" { ext_guards.push(DistillGuardrail { when: it.when, wrong: it.old_value, rule: it.value, scope: it.scope, category: it.category }); }
+                        else { let l = crate::extract::format_item_bullet(&it); if !bullets.contains(&l) { bullets.push(l); } }
+                    }
+                    if bullets.len() > 24 {
+                        let (mut arr, pl): (Vec<_>, Vec<_>) = bullets.into_iter().partition(|b| b.contains('→'));
+                        arr.truncate(16);
+                        let skip = pl.len().saturating_sub(24usize.saturating_sub(arr.len()));
+                        arr.extend(pl.into_iter().skip(skip));
+                        bullets = arr;
+                    }
+                    db = bullets.join("\n"); dc = dturns.len();
+                    if !db.is_empty() || !ext_guards.is_empty() { dist_now = true; }
+                }
+                Err(e) => {
+                    dist_fail = true; eprintln!("distill {} {sid_tag}: {}", sess.agent, e.chars().take(180).collect::<String>());
+                    if mode == DistillMode::LlmOrLocal { collect_local(&mut ext_guards); }
+                }
+            }
+        } else {
+            collect_local(&mut ext_guards);
         }
     }
     let title_slug = safe_title_slug(if sess.custom_title.is_empty() { &dturns[0].ask } else { &sess.custom_title }, 40);
@@ -609,12 +649,13 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     if !ext_guards.is_empty() {
         let srel = wpaths.first().and_then(|p| p.strip_prefix(vault).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         let slink = (!srel.is_empty()).then(|| format!("[[{}]]", srel.strip_suffix(".md").unwrap_or(&srel)));
+        let src_kind = if matches!(mode, DistillMode::LlmOrLocal | DistillMode::LocalOnly) { "lmemory-session-reflect" } else { "lmemory-distill" };
         fn non_e(s: &str) -> Option<&str> { let t = s.trim(); (!t.is_empty()).then_some(t) }
         for g in &ext_guards {
             if crate::ops::upsert_guardrail(vault, &crate::ops::GuardrailInput {
                 new_text: g.rule.trim(), old_text: non_e(&g.wrong), when: non_e(&g.when), scope: non_e(&g.scope),
                 project: non_e(&proj), project_root: non_e(&proot), category: non_e(&g.category),
-                source: Some("lmemory-distill"), source_ref: slink.as_deref(), commit_git: false, ..Default::default()
+                source: Some(src_kind), source_ref: slink.as_deref(), commit_git: false, ..Default::default()
             }).is_ok() { gw += 1; }
         }
     }
@@ -634,12 +675,14 @@ fn index_existing_imported_pages(folder: &Path) -> HashMap<(String, String), Vec
     map
 }
 
-pub fn import_single_file_local(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>) -> Result<(), String> {
+pub fn import_single_file_reflect(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>) -> Result<(usize, bool, usize), String> {
     let _g = acquire_named_lock("import").map_err(|e| e.to_string())?;
-    import_single_file_unlocked(vault, file, agent_hint, cid_hint, cwd_hint, false)
+    let st = load_import_state();
+    let cli_o = (!st.cli.trim().is_empty()).then_some(st.cli.as_str());
+    import_single_file_unlocked(vault, file, agent_hint, cid_hint, cwd_hint, session_reflect_mode(), cli_o, None, false)
 }
 
-fn import_single_file_unlocked(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>, dry_run: bool) -> Result<(), String> {
+fn import_single_file_unlocked(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>, mode: DistillMode, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool) -> Result<(usize, bool, usize), String> {
     let (st, ps) = (load_import_state(), file.to_string_lossy());
     let fn_ = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let mut sess = if agent_hint == Some("antigravity") || ps.contains("/antigravity/") || ps.contains("/antigravity-cli/") || matches!(fn_, "transcript.jsonl" | "transcript_full.jsonl") { read_antigravity_transcript(file) }
@@ -653,16 +696,25 @@ fn import_single_file_unlocked(vault: &Path, file: &Path, agent_hint: Option<&st
     let existing = index_existing_imported_pages(&folder);
     let proot = if sess.cwd.is_empty() { String::new() } else { project_root(&sess.cwd) };
     let excl = !proot.is_empty() && st.exclude_roots.iter().any(|r| proot == *r || proot.starts_with(&format!("{r}/")));
-    if !sess.nocapture && is_excluded_eval_session(&sess) { return Ok(()); }
+    if !sess.nocapture && is_excluded_eval_session(&sess) { return Ok((0, false, 0)); }
     if sess.nocapture || excl {
         if !dry_run { for ((s, _), ps) in &existing { if s == &sess.session_id { for p in ps { let _ = fs::remove_file(p); } } } }
-        return Ok(());
+        return Ok((0, false, 0));
     }
     let en = zones::lang(vault) == "en";
     let mut by_day: BTreeMap<NaiveDate, Vec<RawTurn>> = BTreeMap::new();
     for t in &sess.turns { by_day.entry(t.day).or_default().push(t.clone()); }
-    for (day, dt) in by_day { write_session_day_pages(vault, &folder, en, &sess, day, &dt, &existing, false, None, None, dry_run)?; }
-    Ok(())
+    let (mut pages_tot, mut dist_any, mut gw_tot) = (0usize, false, 0usize);
+    for (day, dt) in by_day {
+        let (pw, dn, _, gw) = write_session_day_pages(vault, &folder, en, &sess, day, &dt, &existing, mode, cli_opt, model_opt, dry_run)?;
+        pages_tot += pw; dist_any |= dn; gw_tot += gw;
+    }
+    if !dry_run && (gw_tot > 0 || dist_any) {
+        if let Ok(mut con) = crate::index::connect(&crate::index::cache_path(vault)) {
+            let _ = crate::index::refresh(vault, &mut con, false);
+        }
+    }
+    Ok((pages_tot, dist_any, gw_tot))
 }
 
 pub(crate) fn codex_session_roots() -> Vec<PathBuf> {
@@ -759,8 +811,17 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     if local_o { dist = false; }
     let Ok(_g) = acquire_named_lock("import") else { eprintln!("lock failed"); return 1; };
     if !exp_f.is_empty() {
-        let ok = exp_f.iter().filter(|f| match import_single_file_unlocked(&v, f, None, None, None, dry) { Ok(()) => true, Err(r) => { eprintln!("import {}: {r}", f.display()); false } }).count();
-        println!("{}", serde_json::json!({"import": if dry { "dry-run" } else { "done" }, "files": exp_f.len(), "updated": ok}));
+        let mode = if local_o { DistillMode::Off } else { session_reflect_mode() };
+        if !local_o && cli_o.is_none() && !st.cli.is_empty() { cli_o = Some(st.cli.clone()); }
+        let a_hint = ag_flt.first().map(String::as_str);
+        let (mut ok, mut dist_ok, mut gw_tot) = (0usize, 0usize, 0usize);
+        for f in &exp_f {
+            match import_single_file_unlocked(&v, f, a_hint, None, None, mode, cli_o.as_deref(), mod_o.as_deref(), dry) {
+                Ok((_, dn, gw)) => { ok += 1; dist_ok += usize::from(dn); gw_tot += gw; }
+                Err(r) => eprintln!("import {}: {r}", f.display()),
+            }
+        }
+        println!("{}", serde_json::json!({"import": if dry { "dry-run" } else { "done" }, "files": exp_f.len(), "updated": ok, "distilled": dist_ok, "guardrails": gw_tot, "chars": 0}));
         return i32::from(ok != exp_f.len());
     }
     let today = Local::now().date_naive();
@@ -829,7 +890,7 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         turns_tot += dt.len(); *ag_cnt.entry(sess.agent.clone()).or_insert(0) += 1;
         let allow_d = dist && dist_ok < dmax && needs_d[idx];
         if allow_d { d_att += 1; emit_progress(&format!("distilling {d_att}/{pend} ({} {day})...", sess.agent)); }
-        match write_session_day_pages(&v, &folder, en, sess, *day, dt, &existing, allow_d, cli_o.as_deref(), mod_o.as_deref(), dry) {
+        match write_session_day_pages(&v, &folder, en, sess, *day, dt, &existing, if allow_d { DistillMode::LlmOnly } else { DistillMode::Off }, cli_o.as_deref(), mod_o.as_deref(), dry) {
             Ok((pw, dok, derr, gw)) => {
                 pres += usize::from(pw == 0); pw_tot += pw; guard_c += gw;
                 if dok { dist_ok += 1; } if derr { dist_err += 1; }
@@ -888,8 +949,6 @@ pub(crate) fn force_init_regexes() { for re in [&*NO_CAPTURE_RE, &*UNSAFE_FNAME_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_read_pi_transcript_v3_tree_and_filters() {
@@ -939,7 +998,8 @@ mod tests {
 
     #[test]
     fn test_cli_import_all_history_pi_and_agents_filter() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
         let base = env::temp_dir().join(format!("lmemory-import-all-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let (pi_proj, vault, state) = (base.join("pi-sessions/--Users-libo-projects-demo--"), base.join("vault"), base.join("state"));
@@ -954,12 +1014,232 @@ mod tests {
         for (k, val) in [("LMEMORY_PI_SESSIONS", base.join("pi-sessions").to_string_lossy().into_owned()), ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
             ("LMEMORY_CLAUDE_PROJECTS", base.join("empty-claude").to_string_lossy().into_owned()), ("LMEMORY_CODEX_SESSIONS", base.join("empty-codex").to_string_lossy().into_owned()),
             ("LMEMORY_CURSOR_PROJECTS", base.join("empty-cursor").to_string_lossy().into_owned()), ("LMEMORY_ANTIGRAVITY_BRAIN", String::new())] {
-            env::set_var(k, val);
+            _env.set(k, val);
         }
         assert_eq!(cli_import(Some(&vault), &["--all".into(), "--agents".into(), "pi".into(), "--local".into()]), 0);
         let written: Vec<_> = fs::read_dir(vault.join("05 时间日志/会话摘录")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(written.len(), 1); assert!(written[0].starts_with("2026-08-01｜"));
-        for k in ["LMEMORY_PI_SESSIONS", "LMEMORY_STATE_DIR", "LMEMORY_CLAUDE_PROJECTS", "LMEMORY_CODEX_SESSIONS", "LMEMORY_CURSOR_PROJECTS", "LMEMORY_ANTIGRAVITY_BRAIN"] { env::remove_var(k); }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn spawn_stub_openai(replies: Vec<(u16, String)>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::thread::JoinHandle<()>) {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = srv.server_addr().to_ip().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let total = replies.len().max(1);
+        let handle = std::thread::spawn(move || {
+            for idx in 0..total {
+                let Ok(mut req) = srv.recv() else { break; };
+                let mut _body = String::new();
+                let _ = req.as_reader().read_to_string(&mut _body);
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let (code, content) = replies.get(idx).cloned().unwrap_or((500, "unexpected extra call".into()));
+                let resp = if code == 200 {
+                    serde_json::json!({"choices":[{"message":{"content": content}}]}).to_string()
+                } else {
+                    content
+                };
+                let r = tiny_http::Response::from_string(resp)
+                    .with_status_code(code)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+                let _ = req.respond(r);
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1"), hits, handle)
+    }
+
+    fn setup_stub_env(e: &mut crate::tests::TestEnvGuard, base: &Path, state: &Path, cache: &Path, api_url: String) {
+        let empty_keys = base.join("empty.env");
+        fs::write(&empty_keys, "").unwrap();
+        for &(k, _, _, _) in crate::llm::CHAT_SPECS {
+            e.remove(k);
+        }
+        for k in ["LMEMORY_LEARN_CLI", "LMEMORY_WRITER"] {
+            e.remove(k);
+        }
+        for (k, v) in [
+            ("LMEMORY_KEYS_ENV", empty_keys.to_string_lossy().into_owned()),
+            ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
+            ("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned()),
+            ("LMEMORY_HOST_CLI", "0".into()),
+            ("LMEMORY_KEYS", "1".into()),
+            ("OPENAI_API_KEY", "test-key".into()),
+            ("OPENAI_BASE_URL", api_url),
+            ("LMEMORY_LEARN_MODEL", "mock-reflect".into()),
+            ("LMEMORY_NO_QUERY_LOG", "1".into()),
+            ("LMEMORY_EMBED", "0".into()),
+            ("LMEMORY_SESSION_REFLECT", "auto".into()),
+        ] {
+            e.set(k, v);
+        }
+        save_import_state(&ImportState { consent: true, distill: true, ..Default::default() });
+    }
+
+    #[test]
+    fn post_session_llm_reflection_scopes_idempotency_and_recall() {
+        use std::sync::atomic::Ordering;
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-reflect-llm-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, state, cache, sess_dir) = (base.join("vault"), base.join("state"), base.join("cache"), base.join("sessions"));
+        fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
+        fs::create_dir_all(vault.join("90 系统文件/Agent记忆")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&sess_dir).unwrap();
+        fs::write(vault.join("90 系统文件/Agent记忆/纠错与取代记录.md"), "---\ntitle: 纠错与取代记录\nstatus: active\n---\n\n# 纠错与取代记录\n").unwrap();
+
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        fs::write(
+            vault.join(format!("05 时间日志/会话摘录/{today}｜纠正候选.md")),
+            format!("---\ntitle: \"{today} 纠正候选\"\ntype: correction-candidates\nstatus: provisional\ndate: {today}\n---\n\n- （10:00）改错了！修改 ProjectA 路由时不要删除 fallback 分支，先跑单测 — 项目 ProjectA，会话 `codex:11111111`，命中「改错了」，待下次蒸馏判定\n"),
+        ).unwrap();
+
+        let ts1 = format!("{today}T02:00:00Z");
+        let ts2 = format!("{today}T02:01:00Z");
+        let ts3 = format!("{today}T02:02:00Z");
+        let codex_file = sess_dir.join("rollout-projecta.jsonl");
+        let rows_pa = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"11111111-2222-3333-4444-555555555555","cwd":"/Users/dev/repos/ProjectA"}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"把 ProjectA 的路由回退修一下"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"我直接删掉了 fallback 分支。"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts2,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"改错了！修改 ProjectA 路由时不要删除 fallback 分支，先跑路由单测再交付"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts2,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"好的，我已恢复 fallback 分支。"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts3,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"另外给你一个更好的工程建议：以后任意项目改完核心模块后统一先跑定向回归再回答"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts3,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"收到，以后会先跑定向回归再汇报。"}]}}),
+        ];
+        fs::write(&codex_file, rows_pa.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let chat_file = sess_dir.join("rollout-chitchat.jsonl");
+        let rows_chat = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"22222222-2222-3333-4444-555555555555","cwd":"/Users/dev/repos/ProjectA"}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"早上好，今天天气怎么样"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"早上好，今天适合推进开发！"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts2,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"谢谢，喝杯咖啡开工"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts2,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"好的，随时叫我。"}]}}),
+        ];
+        fs::write(&chat_file, rows_chat.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let reply_pa = serde_json::json!({
+            "items": [
+                {"kind": "guardrail", "scope": "project", "entity": "projecta_router", "slot": "fallback_rule", "value": "修改 ProjectA 路由时不要删除 fallback 分支，并先跑路由单测再交付", "old_value": "直接删除了 fallback 分支", "when": "修改 ProjectA 路由回退", "category": "wrong_edit", "ts": "10:01"},
+                {"kind": "guardrail", "scope": "global", "entity": "verification", "slot": "targeted_regression", "value": "改完核心模块后统一先跑定向回归测试再向用户汇报", "old_value": "修改后未跑定向回归就直接汇报完成", "when": "所有项目核心代码修改交付前", "category": "better_practice", "ts": "10:02"},
+                {"kind": "decision", "scope": "project", "entity": "projecta", "slot": "route_fallback", "value": "保留 fallback 分支", "old_value": "", "ts": "10:01"}
+            ]
+        }).to_string();
+        let reply_chat = r#"{"items":[]}"#.to_string();
+        let (api_url, hits, _srv) = spawn_stub_openai(vec![(200, reply_pa), (200, reply_chat)]);
+        setup_stub_env(&mut _env, &base, &state, &cache, api_url);
+
+        let (_, dist1, gw1) = import_single_file_reflect(&vault, &codex_file, Some("codex"), None, None).unwrap();
+        assert!(dist1 && gw1 == 2, "expected distill + 2 guardrails, got dist={dist1} gw={gw1}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second invocation on identical session must NOT re-call LLM or duplicate guardrails
+        let (_, dist1b, gw1b) = import_single_file_reflect(&vault, &codex_file, Some("codex"), None, None).unwrap();
+        assert!(!dist1b && gw1b == 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Chitchat session writes 0 guardrails and is also idempotent on repeat run
+        let (_, _, gw_chat) = import_single_file_reflect(&vault, &chat_file, Some("codex"), None, None).unwrap();
+        assert_eq!(gw_chat, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let _ = import_single_file_reflect(&vault, &chat_file, Some("codex"), None, None).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let global_files: Vec<_> = fs::read_dir(vault.join("02 经验与方法/防错规则/通用")).unwrap().flatten().collect();
+        let proj_files: Vec<_> = fs::read_dir(vault.join("02 经验与方法/防错规则/项目/ProjectA")).unwrap().flatten().collect();
+        assert_eq!(global_files.len(), 1);
+        assert_eq!(proj_files.len(), 1);
+        let g_txt = fs::read_to_string(global_files[0].path()).unwrap();
+        let p_txt = fs::read_to_string(proj_files[0].path()).unwrap();
+        assert!(g_txt.contains("status: active") && g_txt.contains("scope: global") && g_txt.contains("better_practice"));
+        assert!(p_txt.contains("status: active") && p_txt.contains("scope: project") && p_txt.contains("wrong_edit"));
+        let cand_txt = fs::read_to_string(vault.join(format!("05 时间日志/会话摘录/{today}｜纠正候选.md"))).unwrap();
+        assert!(cand_txt.contains("判定：成立"), "cand_txt={cand_txt}");
+
+        // Scope isolation & immediate recall in subsequent SessionStart and lmemory_ask
+        let st_a = crate::capture::start_text(&vault, "/Users/dev/repos/ProjectA", "default");
+        let st_b = crate::capture::start_text(&vault, "/Users/dev/repos/ProjectB", "default");
+        assert!(st_a.contains("不要删除 fallback 分支") && st_a.contains("定向回归"), "st_a={st_a}");
+        assert!(st_b.contains("定向回归") && !st_b.contains("ProjectA 路由"), "st_b={st_b}");
+
+        let mut rcon = crate::index::connect(&crate::index::cache_path(&vault)).unwrap();
+        let rec_p = crate::recall::recall(&vault, &mut rcon, "修改 ProjectA 路由 fallback 时怎么避免出错", "", 4, 3, true, true);
+        assert!(rec_p.hits.first().is_some_and(|h| h.rel.contains("ProjectA") && h.how.contains("fallback")), "rec_p={:?}", rec_p.hits);
+        let rec_g = crate::recall::recall(&vault, &mut rcon, "改完核心模块后有什么通用最佳实践规则", "", 4, 3, true, true);
+        assert!(rec_g.hits.first().is_some_and(|h| h.rel.contains("通用") && h.how.contains("定向回归")), "rec_g={:?}", rec_g.hits);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_session_local_fallback_better_practice_and_idempotency() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-reflect-fb-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(2)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, state, cache, sess_dir) = (base.join("vault"), base.join("state"), base.join("cache"), base.join("sessions"));
+        fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&sess_dir).unwrap();
+
+        let (api_url, _hits, _srv) = spawn_stub_openai(vec![
+            (200, "Sorry, I cannot output JSON here.".into()),
+            (200, r#"{"error":"rate limit"}"#.into()),
+            (500, "upstream down".into()),
+            (500, "upstream down".into()),
+        ]);
+        setup_stub_env(&mut _env, &base, &state, &cache, api_url);
+
+        // Non-JSON and non-schema JSON (missing "items" array) must return Err so callers do not mark turns as reflected
+        let probe_turns = [crate::extract::RawTurnRef { hm: "10:00", ask: "test", answer: "ok" }];
+        assert!(crate::extract::extract_from_turns_llm(&vault, "codex", "ProjFb", &probe_turns, &[], None, None).is_err());
+        assert!(crate::extract::extract_from_turns_llm(&vault, "codex", "ProjFb", &probe_turns, &[], None, None).is_err());
+
+        // Resumed-session local fallback from start_idx = 1 sees turn 0 context without re-emitting turn 0
+        let resumed_turns = [
+            crate::extract::RawTurnRef { hm: "09:58", ask: "修复 ProjFb 缓存配置", answer: "直接修改了默认配置文件" },
+            crate::extract::RawTurnRef { hm: "09:59", ask: "改错了！不要修改默认配置文件", answer: "收到" },
+        ];
+        let resumed_ext = crate::extract::extract_from_turns_local("ProjFb", &resumed_turns, 1);
+        assert_eq!(resumed_ext.len(), 1);
+        assert_eq!(resumed_ext[0].when, "修复 ProjFb 缓存配置");
+        assert_eq!(resumed_ext[0].old_value, "直接修改了默认配置文件");
+
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let ts = format!("{today}T03:00:00Z");
+        let fpath = sess_dir.join("rollout-fallback.jsonl");
+        let rows = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"33333333-2222-3333-4444-555555555555","cwd":"/Users/dev/repos/ProjFb"}}),
+            serde_json::json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"建议以后在任何项目发版前先执行 smoke_check 脚本"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"明白"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"That's wrong, don't ever edit generated protobuf files in ProjFb directly."}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Fixed."}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"今天天气真不错，谢谢"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"不客气"}]}}),
+        ];
+        fs::write(&fpath, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let (_, dist_ok, gw) = import_single_file_reflect(&vault, &fpath, Some("codex"), None, None).unwrap();
+        assert!(!dist_ok && gw == 2, "expected local fallback gw=2, got dist={dist_ok} gw={gw}");
+        // digest_turns must NOT advance on LLM failure
+        let exc = fs::read_dir(vault.join("05 时间日志/会话摘录")).unwrap().flatten().next().unwrap().path();
+        assert!(!fs::read_to_string(&exc).unwrap().contains("digest_turns:"));
+
+        // Repeat fallback run must remain idempotent (no extra files, occurrences stays 1)
+        let _ = import_single_file_reflect(&vault, &fpath, Some("codex"), None, None).unwrap();
+        let proj_files: Vec<_> = fs::read_dir(vault.join("02 经验与方法/防错规则/项目/ProjFb")).unwrap().flatten().collect();
+        let global_files: Vec<_> = fs::read_dir(vault.join("02 经验与方法/防错规则/通用")).map(|rd| rd.flatten().collect()).unwrap_or_default();
+        assert_eq!(proj_files.len() + global_files.len(), 2);
+        for e in proj_files.into_iter().chain(global_files) {
+            assert!(fs::read_to_string(e.path()).unwrap().contains("occurrences: 1"));
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

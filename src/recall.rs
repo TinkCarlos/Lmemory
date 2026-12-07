@@ -666,7 +666,8 @@ pub fn recall_with_project(
     }
 
     // Stage 1B: Lexical + Subword FTS5 Passage, Turn & Document Retrieval
-    let mut ranked_toks: Vec<(usize, &String)> = passage_query.raw_tokens.iter().map(|t| (*df_map.get(t).unwrap_or(&0), t)).collect();
+    let tok_pool = if passage_query.content_tokens.is_empty() { &passage_query.raw_tokens } else { &passage_query.content_tokens };
+    let mut ranked_toks: Vec<(usize, &String)> = tok_pool.iter().map(|t| (*df_map.get(t).unwrap_or(&0), t)).collect();
     ranked_toks.sort_by_key(|&(df, t)| (if df == 0 { 1 } else { df }, std::cmp::Reverse(t.len())));
     let mut fts_toks: Vec<String> = ranked_toks.into_iter().take(14).map(|x| x.1.clone()).collect();
     for sw in &passage_query.subwords {
