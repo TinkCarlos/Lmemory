@@ -679,10 +679,10 @@ pub fn import_single_file_reflect(vault: &Path, file: &Path, agent_hint: Option<
     let _g = acquire_named_lock("import").map_err(|e| e.to_string())?;
     let st = load_import_state();
     let cli_o = (!st.cli.trim().is_empty()).then_some(st.cli.as_str());
-    import_single_file_unlocked(vault, file, agent_hint, cid_hint, cwd_hint, session_reflect_mode(), cli_o, None, false)
+    import_single_file_unlocked(vault, file, agent_hint, cid_hint, cwd_hint, session_reflect_mode(), cli_o, None, false, false)
 }
 
-fn import_single_file_unlocked(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>, mode: DistillMode, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool) -> Result<(usize, bool, usize), String> {
+fn import_single_file_unlocked(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>, mode: DistillMode, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool, sync_embed: bool) -> Result<(usize, bool, usize), String> {
     let (st, ps) = (load_import_state(), file.to_string_lossy());
     let fn_ = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let mut sess = if agent_hint == Some("antigravity") || ps.contains("/antigravity/") || ps.contains("/antigravity-cli/") || matches!(fn_, "transcript.jsonl" | "transcript_full.jsonl") { read_antigravity_transcript(file) }
@@ -711,7 +711,7 @@ fn import_single_file_unlocked(vault: &Path, file: &Path, agent_hint: Option<&st
     }
     if !dry_run && (gw_tot > 0 || dist_any) {
         if let Ok(mut con) = crate::index::connect(&crate::index::cache_path(vault)) {
-            let _ = crate::index::refresh(vault, &mut con, false);
+            let _ = crate::index::refresh_with_embed(vault, &mut con, false, sync_embed);
         }
     }
     Ok((pages_tot, dist_any, gw_tot))
@@ -816,7 +816,7 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         let a_hint = ag_flt.first().map(String::as_str);
         let (mut ok, mut dist_ok, mut gw_tot) = (0usize, 0usize, 0usize);
         for f in &exp_f {
-            match import_single_file_unlocked(&v, f, a_hint, None, None, mode, cli_o.as_deref(), mod_o.as_deref(), dry) {
+            match import_single_file_unlocked(&v, f, a_hint, None, None, mode, cli_o.as_deref(), mod_o.as_deref(), dry, true) {
                 Ok((_, dn, gw)) => { ok += 1; dist_ok += usize::from(dn); gw_tot += gw; }
                 Err(r) => eprintln!("import {}: {r}", f.display()),
             }

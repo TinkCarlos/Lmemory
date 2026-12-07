@@ -506,12 +506,33 @@ fn recompute_causal_fact_supersedes(con: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn clear_embed_dirty_if_complete(con: &Connection, model: &str) {
+    let _ = con.execute(
+        "DELETE FROM meta
+         WHERE k = 'embed_dirty'
+           AND NOT EXISTS (
+               SELECT 1
+               FROM passages p
+               JOIN docs_meta dm ON dm.rid = p.rid
+               LEFT JOIN embeddings e ON e.unit_kind = 'passage' AND e.unit_id = p.passage_id
+               WHERE p.is_refusal = 0 AND dm.tier <> 'dead' AND (e.unit_id IS NULL OR e.model <> ?1)
+               LIMIT 1
+           )",
+        params![model],
+    );
+}
+
 /// Incrementally embed any passage rows missing an up-to-date vector for the active embedding model.
 pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutated: bool) {
     let model = embed::model_tag();
     if model.is_empty() { return; }
+    let embed_dirty = con
+        .query_row("SELECT v FROM meta WHERE k = 'embed_dirty'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .as_deref()
+        == Some("1");
     let explicit_budget = env::var("LMEMORY_EMBED_BUDGET").ok().and_then(|s| s.trim().parse::<usize>().ok());
-    if !rebuild && !files_mutated && explicit_budget.is_none() {
+    if !rebuild && !files_mutated && !embed_dirty && explicit_budget.is_none() {
         let has_any: bool = con.query_row("SELECT EXISTS(SELECT 1 FROM embeddings WHERE model = ?1 LIMIT 1)", params![model], |r| r.get(0)).unwrap_or(false);
         if has_any { return; }
     }
@@ -541,12 +562,16 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
         }
     }
     drop(stmt);
-    if pending.is_empty() { return; }
+    if pending.is_empty() {
+        clear_embed_dirty_if_complete(con, &model);
+        return;
+    }
 
     let budget = explicit_budget.unwrap_or_else(|| {
         if rebuild || pending.len() <= 256 { 0 } else { 128 }
     });
-    if budget > 0 && pending.len() > budget {
+    let truncated = budget > 0 && pending.len() > budget;
+    if truncated {
         pending.truncate(budget);
     }
 
@@ -554,10 +579,17 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
     if show_prog {
         eprintln!("[progress] embedding {} passages ({model})...", pending.len());
     }
+    let mut completed_all = true;
     for chunk in pending.chunks(64) {
         let texts: Vec<String> = chunk.iter().map(|x| x.3.clone()).collect();
-        let Some(vecs) = embed::embed_passages(&texts) else { return; };
-        if vecs.len() != chunk.len() { return; }
+        let Some(vecs) = embed::embed_passages(&texts) else {
+            completed_all = false;
+            break;
+        };
+        if vecs.len() != chunk.len() {
+            completed_all = false;
+            break;
+        }
         match con.transaction() {
             Ok(tx) => {
                 let mut ok = true;
@@ -577,15 +609,33 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
                     }
                     Err(e) => { eprintln!("embedding prepare failed: {e}"); ok = false; }
                 }
-                if !ok { break; }
-                if let Err(e) = tx.commit() { eprintln!("embedding commit failed: {e}"); break; }
+                if !ok {
+                    completed_all = false;
+                    break;
+                }
+                if let Err(e) = tx.commit() {
+                    eprintln!("embedding commit failed: {e}");
+                    completed_all = false;
+                    break;
+                }
             }
-            Err(e) => { eprintln!("embedding transaction failed: {e}"); break; }
+            Err(e) => {
+                eprintln!("embedding transaction failed: {e}");
+                completed_all = false;
+                break;
+            }
         }
+    }
+    if completed_all && !truncated {
+        clear_embed_dirty_if_complete(con, &model);
     }
 }
 
 pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusqlite::Result<RefreshStats> {
+    refresh_with_embed(vault, con, force_rebuild, true)
+}
+
+pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: bool, sync_embed: bool) -> rusqlite::Result<RefreshStats> {
     if force_rebuild {
         con.execute_batch("DELETE FROM meta WHERE k='schema';")?;
         ensure_schema(con)?;
@@ -704,10 +754,17 @@ pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusql
         tx.execute("INSERT INTO term_stats(term, df) SELECT term, COUNT(*) FROM doc_terms GROUP BY term", [])?;
         recompute_causal_fact_supersedes(&tx)?;
         tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('built_at', ?1)", params![Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()])?;
+        if !sync_embed {
+            // Defer vector generation for short-lived hooks; next full refresh catches up.
+            tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('embed_dirty', '1')", [])?;
+        }
         tx.commit()?;
     }
 
-    sync_missing_embeddings(con, force_rebuild, added + changed + !removed_list.is_empty() as usize > 0);
+    let files_mutated = added + changed + usize::from(!removed_list.is_empty()) > 0;
+    if sync_embed {
+        sync_missing_embeddings(con, force_rebuild, files_mutated);
+    }
     let _ = sync_cocite_jsonl(vault, con);
 
     let mut tiers = BTreeMap::new();
@@ -838,6 +895,50 @@ mod tests {
         assert_eq!(refresh(&view_users, &mut con_u, false).unwrap().docs, 5);
         let res_u = crate::recall::recall(&view_users, &mut con_u, "is allergic to peanuts", "_", 30, 1, false, true);
         assert_eq!(res_u.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), vec!["_/bob/memories/diet.md"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refresh_with_embed_false_marks_embed_dirty_until_all_passages_embedded() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("lmemory-embed-dirty-{nanos}"));
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("02 经验与方法")).unwrap();
+        fs::write(
+            vault.join("02 经验与方法").join("note.md"),
+            "---\ntitle: Dirty Test\nstatus: active\n---\n\n# Dirty Test\n\nDeferred embedding state check.\n",
+        )
+        .unwrap();
+
+        let mut con = connect(&root.join("idx.sqlite")).unwrap();
+        let st = refresh_with_embed(&vault, &mut con, false, false).unwrap();
+        assert_eq!(st.docs, 1);
+        let dirty: Option<String> = con
+            .query_row("SELECT v FROM meta WHERE k = 'embed_dirty'", [], |r| r.get(0))
+            .ok();
+        assert_eq!(dirty.as_deref(), Some("1"));
+
+        // Simulating a concurrent import-bg leaving an unembedded passage must NOT clear embed_dirty.
+        clear_embed_dirty_if_complete(&con, "multilingual-e5-small");
+        let still_dirty: Option<String> = con
+            .query_row("SELECT v FROM meta WHERE k = 'embed_dirty'", [], |r| r.get(0))
+            .ok();
+        assert_eq!(still_dirty.as_deref(), Some("1"));
+
+        // Once all active non-refusal passages have embeddings for this model, embed_dirty is cleared.
+        con.execute(
+            "INSERT INTO embeddings(unit_kind, unit_id, rid, model, content_hash, dim, vec)
+             SELECT 'passage', p.passage_id, p.rid, 'multilingual-e5-small', 'h', 4, X'01020304'
+             FROM passages p",
+            [],
+        )
+        .unwrap();
+        clear_embed_dirty_if_complete(&con, "multilingual-e5-small");
+        let cleared: Option<String> = con
+            .query_row("SELECT v FROM meta WHERE k = 'embed_dirty'", [], |r| r.get(0))
+            .ok();
+        assert!(cleared.is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

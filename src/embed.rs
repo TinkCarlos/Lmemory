@@ -1,5 +1,8 @@
 use crate::config::home_dir;
-use fastembed::{EmbeddingModel, RerankInitOptions, RerankerModel, TextEmbedding, TextInitOptions, TextRerank};
+use fastembed::{
+    AutoDevicePolicy, EmbeddingModel, RerankInitOptions, RerankerModel, TextEmbedding,
+    TextInitOptions, TextRerank,
+};
 use serde_json::{json, Value};
 use std::env;
 use std::path::PathBuf;
@@ -77,18 +80,31 @@ fn is_e5_model(name: &str) -> bool {
     name.to_lowercase().contains("e5")
 }
 
+// PreferCPU prevents ort's default MaxEfficiency from registering CoreML on macOS, which leaks ~733MB onnxruntime-* files into $TMPDIR per process.
+fn build_text_init_options(model: EmbeddingModel, cache: PathBuf) -> TextInitOptions {
+    TextInitOptions::new(model)
+        .with_cache_dir(cache)
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+}
+
+fn build_rerank_init_options(cache: PathBuf) -> RerankInitOptions {
+    RerankInitOptions::new(RerankerModel::JINARerankerV2BaseMultilingual)
+        .with_cache_dir(cache)
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+}
+
 fn init_local_embedder(model_name: &str) -> Option<TextEmbedding> {
     let cache = model_cache_dir();
     let _ = std::fs::create_dir_all(&cache);
     let model_enum = parse_fastembed_model(model_name);
-    let opts = TextInitOptions::new(model_enum.clone()).with_cache_dir(cache.clone());
+    let opts = build_text_init_options(model_enum.clone(), cache.clone());
     if let Ok(m) = TextEmbedding::try_new(opts) {
         return Some(m);
     }
     // Fallback to HF mirror when direct HuggingFace access is throttled or blocked.
     if env::var("HF_ENDPOINT").map_or(true, |v| v.trim().is_empty()) {
         env::set_var("HF_ENDPOINT", "https://hf-mirror.com");
-        let opts_mirror = TextInitOptions::new(model_enum).with_cache_dir(cache);
+        let opts_mirror = build_text_init_options(model_enum, cache);
         if let Ok(m) = TextEmbedding::try_new(opts_mirror) {
             return Some(m);
         }
@@ -250,7 +266,7 @@ pub fn rerank_passages(query: &str, docs: &[String]) -> Option<Vec<(usize, f32)>
     if matches!(*guard, RerankState::Uninit) {
         let cache = model_cache_dir();
         let _ = std::fs::create_dir_all(&cache);
-        let opts = RerankInitOptions::new(RerankerModel::JINARerankerV2BaseMultilingual).with_cache_dir(cache);
+        let opts = build_rerank_init_options(cache);
         *guard = match TextRerank::try_new(opts) {
             Ok(rr) => RerankState::Ready(rr),
             Err(_) => RerankState::Disabled,
@@ -279,5 +295,14 @@ mod tests {
         assert!(cosine_i8(&a, &qa) > 0.99);
         assert!(cosine_i8(&a, &qb) > 0.98);
         assert!(cosine_i8(&a, &qc) < -0.98);
+    }
+
+    #[test]
+    fn init_options_pin_prefer_cpu() {
+        let tmp = PathBuf::from("/tmp/lmemory-test-models");
+        let text_opts = build_text_init_options(EmbeddingModel::MultilingualE5Small, tmp.clone());
+        assert_eq!(text_opts.auto_device, Some(AutoDevicePolicy::PreferCPU));
+        let rerank_opts = build_rerank_init_options(tmp);
+        assert_eq!(rerank_opts.auto_device, Some(AutoDevicePolicy::PreferCPU));
     }
 }

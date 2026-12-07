@@ -1,5 +1,5 @@
 use crate::canonical;
-use crate::config::{atomic_write, env_flag_on, expand_tilde, home_dir, project_root, sha256_hex, state_dir, vault_path};
+use crate::config::{atomic_write, env_flag_on, expand_tilde, home_dir, project_root, sha256_hex, state_dir, try_acquire_named_lock, vault_path};
 use crate::import;
 use crate::index;
 use crate::kb;
@@ -905,6 +905,11 @@ fn agy_scan_transcript(tpath: &Path, conv_id: &str) -> (AgyScanState, bool) {
     (cur, nc)
 }
 
+fn agy_import_lock_name(cid: &str, ts: &str) -> String {
+    let key = if !cid.trim().is_empty() { cid.trim() } else { ts.trim() };
+    format!("agy-import-{}", &sha256_hex(key.as_bytes())[..16])
+}
+
 pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let (mut sub, mut vault_ov, mut rest, mut i) = (String::new(), vault_opt.map(Path::to_path_buf), Vec::new(), 0);
     while i < args.len() {
@@ -916,6 +921,7 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         if rest.is_empty() || in_distill_env() || import::capture_disabled_by_env() || !consented() { return 0; }
         let (tp, cid, cwd) = (expand_tilde(&rest[0]), rest.get(1).map(String::as_str).unwrap_or(""), rest.get(2).map(String::as_str).unwrap_or(""));
         if import::is_eval_or_temp_cwd(cwd) { return 0; }
+        let Ok(Some(_bg_guard)) = try_acquire_named_lock(&agy_import_lock_name(cid, &rest[0])) else { return 0; };
         let cand = tp.with_file_name("transcript_full.jsonl");
         let ftp = if cand.is_file() { cand } else { tp };
         if ftp.is_file() { if let Some(v) = vault_ov.or_else(|| vault_path(None)).filter(|p| p.is_dir()) {
@@ -985,7 +991,10 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                     bg_args.push(v.as_os_str());
                 }
                 bg_args.extend([std::ffi::OsStr::new("import-bg"), std::ffi::OsStr::new(ts), std::ffi::OsStr::new(cid), std::ffi::OsStr::new(&cwd)]);
-                spawn_detached_args(&bg_args);
+                let lock_name = agy_import_lock_name(cid, ts);
+                if !matches!(try_acquire_named_lock(&lock_name), Ok(None)) {
+                    spawn_detached_args(&bg_args);
+                }
             }
             println!("{{}}");
         }
@@ -1017,4 +1026,68 @@ pub fn cli_exec_gate() -> i32 {
 #[cfg(test)]
 pub(crate) fn force_init_regexes() {
     for re in [&*UNCLOSED_ATTACHED_RE, &*SELF_CLOSING_TAG_RE, &*OPEN_TAG_RE, &*LOG_LINE_RE, &*KEYWORD_LINE_RE, &*SQL_LINE_RE, &*CODE_LINE_RE, &*SENTENCE_PUNCT_RE, &*CHANGED_NOTE_RE, &*WIKILINK_CAPTURE_RE, &*AGY_META_OUTER_RE, &*KILL_CMD_RE, &*DESTRUCTIVE_CMD_RE] { let _ = re.as_str(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_import_lock_name_prefers_cid_and_import_bg_skips_when_held() {
+        let _env_guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        assert_eq!(agy_import_lock_name("conv-123", "/tmp/a.jsonl"), agy_import_lock_name("conv-123", "/tmp/b.jsonl"));
+        assert_ne!(agy_import_lock_name("", "/tmp/a.jsonl"), agy_import_lock_name("", "/tmp/b.jsonl"));
+
+        let tmp_dir = env::temp_dir().join(format!("lmemory-capture-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let (state, cache, vault, logs) = (
+            tmp_dir.join("state"),
+            tmp_dir.join("cache"),
+            tmp_dir.join("vault"),
+            tmp_dir.join("11111111-2222-3333-4444-555555555556").join(".system_generated").join("logs"),
+        );
+        for d in [&state, &cache, &vault, &logs] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(state.join("import.json"), r#"{"consent":true}"#).unwrap();
+        let tf = logs.join("transcript_full.jsonl");
+        let rows = [
+            serde_json::json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-07T10:00:00Z","content":"如何固定 CPU Execution Provider"}),
+            serde_json::json!({"type":"PLANNER_RESPONSE","content":"在 TextInitOptions 调用 with_auto_device(AutoDevicePolicy::PreferCPU)。"}),
+        ];
+        fs::write(&tf, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_CACHE_DIR", &cache);
+        _env.set("LMEMORY_SESSION_REFLECT", "local");
+        _env.set("LMEMORY_EMBED", "0");
+        for k in ["LMEMORY_IN_DISTILL", "LMEMORY_NO_CAPTURE", "LMEMORY_NO_QUERY_LOG", "ZEROGROK_CHILD_RUN"] {
+            _env.remove(k);
+        }
+
+        let cid = "conv-singleflight";
+        let tf_str = tf.to_string_lossy().to_string();
+        let lock_name = agy_import_lock_name(cid, &tf_str);
+        let excerpt_dir = vault.join("05 时间日志").join("会话摘录");
+
+        let guard = try_acquire_named_lock(&lock_name).unwrap().unwrap();
+        let rc_locked = cli_agy_hook(
+            Some(&vault),
+            &["import-bg".into(), tf_str.clone(), cid.into(), "/work/demo".into()],
+        );
+        assert_eq!(rc_locked, 0);
+        assert!(!excerpt_dir.exists() || fs::read_dir(&excerpt_dir).unwrap().count() == 0);
+        drop(guard);
+
+        let rc_unlocked = cli_agy_hook(
+            Some(&vault),
+            &["import-bg".into(), tf_str, cid.into(), "/work/demo".into()],
+        );
+        assert_eq!(rc_unlocked, 0);
+        let written = fs::read_dir(&excerpt_dir).unwrap().count();
+        assert_eq!(written, 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

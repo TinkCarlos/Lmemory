@@ -274,6 +274,22 @@ pub fn acquire_named_lock(lock_name: &str) -> std::io::Result<FileGuard> {
     Ok(FileGuard { _file: file })
 }
 
+pub fn try_acquire_named_lock(lock_name: &str) -> std::io::Result<Option<FileGuard>> {
+    let dir = state_dir().join("locks");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{lock_name}.lock"));
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(FileGuard { _file: file })),
+        Err(e) if e.kind() == fs2::lock_contended_error().kind() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn acquire_vault_lock(vault: &Path) -> std::io::Result<FileGuard> {
     let canon = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
     let hash = &sha256_hex(canon.to_string_lossy().as_bytes())[..16];
@@ -300,4 +316,29 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
         f.flush()?;
     }
     fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_acquire_named_lock_is_nonblocking_and_releases_on_drop() {
+        let _env_guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let tmp_state = env::temp_dir().join(format!("lmemory-config-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_state);
+        _env.set("LMEMORY_STATE_DIR", &tmp_state);
+
+        let g1 = try_acquire_named_lock("unit-lock").unwrap();
+        assert!(g1.is_some());
+        let g2 = try_acquire_named_lock("unit-lock").unwrap();
+        assert!(g2.is_none());
+        drop(g1);
+        let g3 = try_acquire_named_lock("unit-lock").unwrap();
+        assert!(g3.is_some());
+        drop(g3);
+
+        let _ = fs::remove_dir_all(&tmp_state);
+    }
 }
