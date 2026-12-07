@@ -17,7 +17,7 @@ printf '%s\n' "$TOKEN" > "$WORK/token"
 chmod 644 "$WORK/token"   # 容器里的非 root 用户要能读
 sums() { (cd "$WORK/vault" && find . -type f -exec cksum {} \; | sort); }
 sums > "$WORK/before"
-docker run -d --name "$NAME" -p "127.0.0.1:$PORT:8787" \
+docker run -d --name "$NAME" -p "127.0.0.1:$PORT:8787" -e LMEMORY_COMPACT=0 \
   -v "$WORK/vault:/vault:ro" -v "$WORK/token:/run/secrets/lmemory_token:ro" "$IMAGE" >/dev/null
 state=starting
 i=0

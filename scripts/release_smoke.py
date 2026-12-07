@@ -60,6 +60,9 @@ def clean_env(home: Path, **extra: str) -> dict:
            "XDG_CONFIG_HOME": str(home / ".config"), "UV_CACHE_DIR": str(home / "uv-cache"),
            "PIPX_HOME": str(home / "pipx"), "PIPX_BIN_DIR": str(home / "bin"), "UV_TOOL_DIR": str(home / "uv-tools")}
     (home / "tmp").mkdir(parents=True, exist_ok=True)
+    for k in ("LMEMORY_RUST_BIN", "LMEMORY_EMBED"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
     env.update(extra)
     return env
 

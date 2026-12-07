@@ -64,7 +64,7 @@ def session_turns(text: str, role_lines: bool = False, captured_only: bool = Fal
 
 def recall(vault, query: str, scope: str = "", limit: int = 5, lines: int = 1, assoc: bool = True, **_) -> dict:
     args = ["--vault", str(vault), "--query", query, "--limit", str(limit), "--lines", str(lines), "--json"]
-    if scope and scope != "_":
+    if scope:
         args.extend(["--scope", scope])
     res = run_rust("recall", args)
     if res.returncode != 0:

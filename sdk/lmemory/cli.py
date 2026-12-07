@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-from . import ROUTES, __version__, ask, note, router_dir, status
+from . import ROUTES, __version__, _rust_bin as _find_rust_bin, ask, note, router_dir, status
 
 
 def env_lang() -> str:
@@ -54,32 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _find_rust_bin() -> str | None:
-    if os.environ.get("LMEMORY_FORCE_PYTHON") == "1":
-        return None
-    from pathlib import Path
-
-    repo_bin = Path(__file__).resolve().parents[2] / "target" / "release" / "lmemory"
-    for raw in (os.environ.get("LMEMORY_RUST_BIN", ""), str(repo_bin), str(Path.home() / ".local/bin/lmemory")):
-        if not raw:
-            continue
-        p = Path(raw).expanduser()
-        try:
-            if p.is_file() and os.access(p, os.X_OK):
-                with p.open("rb") as fh:
-                    magic = fh.read(2)
-                if magic and magic != b"#!":
-                    return str(p)
-        except OSError:
-            continue
-    return None
-
-
 def main(argv: list[str] | None = None) -> int:
     rust_bin = _find_rust_bin()
     if rust_bin is not None:
         eff_argv = list(sys.argv[1:] if argv is None else argv)
-        if argv is None:
+        if argv is None and os.name != "nt":
             os.execv(rust_bin, [rust_bin, *eff_argv])
         import subprocess
 

@@ -171,17 +171,12 @@ def check(bundle: Path) -> list[str]:
     work = Path(tempfile.mkdtemp(prefix="lmemory-mcpb-"))
     try:
         z.extractall(work / "ext")
-        sys.path.insert(0, str(SCRIPTS))
-        import zones
-
         vault = work / "vault"
-        zones.lay_out(ROOT / "template", vault, alias_sample=SCRIPTS / "canonical_sources.psv")
-        import skills  # 一份技能：lmemory_skill 只在库里有技能时出现，这样它也要对得上清单
-
-        sk = vault / zones.real(vault, skills.FOLDER)
+        shutil.copytree(ROOT / "template", vault)
+        sk = vault / "02 经验与方法/技能"
         sk.mkdir(parents=True, exist_ok=True)
         (sk / "Skill - check the copy that is read.md").write_text(
-            f"---\ntitle: \"Skill - check the copy that is read\"\ntype: {skills.TYPE}\nstatus: active\nskill_id: S01\n"
+            "---\ntitle: \"Skill - check the copy that is read\"\ntype: lmemory-skill\nstatus: active\nskill_id: S01\n"
             "use_when: \"a change has no effect\"\ncards: C01\ndrafted: 2026-10-01\n---\n\n# Skill - check the copy that is read\n\n"
             "## Steps\n\n1. Find which copy is read.\n\n## Sources\n\n- the bundle check\n", encoding="utf-8")
         env = {**os.environ, "HOME": str(work), "XDG_CONFIG_HOME": str(work / "cfg"), "LMEMORY_NO_QUERY_LOG": "1",
@@ -189,6 +184,10 @@ def check(bundle: Path) -> list[str]:
                "LMEMORY_VAULT_FILE": str(work / "recorded")}
         for k in ("LMEMORY_VAULT", "OBSIDIAN_VAULT"):
             env.pop(k, None)
+        if not env.get("LMEMORY_RUST_BIN"):
+            cand = ROOT / "target/release" / ("lmemory.exe" if os.name == "nt" else "lmemory")
+            if cand.is_file():
+                env["LMEMORY_RUST_BIN"] = str(cand)
         server_py = work / "ext" / entry
         problems += [f"with a folder picked: {p}" for p in round_trip(server_py, str(vault), env,
                                                                          {t.get("name") for t in m.get("tools") or []})]

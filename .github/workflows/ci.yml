@@ -6,7 +6,26 @@ on:
   pull_request:
 
 jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Rust build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev g++
+      - name: Rust unit tests and release build
+        env:
+          LMEMORY_EMBED: "0"
+        run: cargo test --locked -- --test-threads=4 && cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lmemory-linux-x86_64
+          path: target/release/lmemory
+          retention-days: 1
+
   test:
+    needs: build-linux
     strategy:
       fail-fast: false
       matrix:
@@ -14,8 +33,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       PYTHONUTF8: "1"
+      LMEMORY_EMBED: "0"
+      LMEMORY_NO_QUERY_LOG: "1"
+      LMEMORY_RUST_BIN: ${{ runner.os == 'Windows' && format('{0}\target\release\lmemory.exe', github.workspace) || format('{0}/target/release/lmemory', github.workspace) }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: lmemory-linux-x86_64
+          path: target/release
+      - name: Make Linux binary executable
+        if: runner.os == 'Linux'
+        run: chmod +x target/release/lmemory
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
+      - uses: Swatinem/rust-cache@v2
+        if: runner.os != 'Linux'
+      - name: Rust unit tests and release build
+        if: runner.os != 'Linux'
+        run: cargo test --locked -- --test-threads=4 && cargo build --release --locked
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -27,8 +64,8 @@ jobs:
         run: brew install ripgrep
       - name: Install Python deps
         run: python -m pip install -r requirements.txt -r requirements-dev.txt
-      - name: Unit tests
-        run: python -m pytest -q
+      - name: Unit & contract tests
+        run: python -m pytest -q tests/test_mcp_server.py tests/test_view.py tests/test_antigravity_hook.py tests/test_claude_desktop.py tests/test_doctor_lang.py tests/test_optional_extras.py tests/test_template_clean.py tests/test_deploy.py tests/test_router_script.py tests/test_lme_qa.py tests/test_decision_capture_bench.py
       - uses: actions/setup-node@v4
         if: runner.os != 'Windows'
         with:
@@ -47,9 +84,19 @@ jobs:
 
   integrations:
     # 第三方客户端：官方 MCP Python SDK（stdio 和 HTTP）、LlamaIndex 检索器、Kubernetes 清单的结构
+    needs: build-linux
     runs-on: ubuntu-latest
+    env:
+      LMEMORY_EMBED: "0"
+      LMEMORY_NO_QUERY_LOG: "1"
+      LMEMORY_RUST_BIN: ${{ github.workspace }}/target/release/lmemory
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lmemory-linux-x86_64
+          path: target/release
+      - run: chmod +x target/release/lmemory
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -60,6 +107,7 @@ jobs:
 
   frameworks:
     # docs/FRAMEWORKS.md 里每个框架各装在自己的环境里，照那页的写法连 Lmemory 的服务（不调模型、不要 key）
+    needs: build-linux
     strategy:
       fail-fast: false
       matrix:
@@ -70,8 +118,17 @@ jobs:
           - {name: google_adk, pip: "google-adk[mcp]"}   # without the extra, ADK skips its MCP tools silently
           - {name: crewai, pip: "crewai"}
     runs-on: ubuntu-latest
+    env:
+      LMEMORY_EMBED: "0"
+      LMEMORY_NO_QUERY_LOG: "1"
+      LMEMORY_RUST_BIN: ${{ github.workspace }}/target/release/lmemory
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lmemory-linux-x86_64
+          path: target/release
+      - run: chmod +x target/release/lmemory
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -84,6 +141,7 @@ jobs:
 
   langgraph-store:
     # lmemory.integrations.langgraph：从本仓库装 lmemory[langgraph]，在支持范围的两端各跑一遍（不调模型、不要 key）
+    needs: build-linux
     strategy:
       fail-fast: false
       matrix:
@@ -91,8 +149,17 @@ jobs:
           - {name: lowest, pin: "langgraph==1.0.0 langgraph-checkpoint==2.1.0"}
           - {name: latest, pin: ""}
     runs-on: ubuntu-latest
+    env:
+      LMEMORY_EMBED: "0"
+      LMEMORY_NO_QUERY_LOG: "1"
+      LMEMORY_RUST_BIN: ${{ github.workspace }}/target/release/lmemory
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lmemory-linux-x86_64
+          path: target/release
+      - run: chmod +x target/release/lmemory
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -101,18 +168,25 @@ jobs:
       - name: Store tests
         env:
           LMEMORY_REQUIRE_LANGGRAPH: "1"
-          LMEMORY_NO_QUERY_LOG: "1"
         run: python -m pytest -q tests/test_langgraph_store.py
       - name: The example, from the installed package
         working-directory: ${{ runner.temp }}
-        env:
-          LMEMORY_NO_QUERY_LOG: "1"
         run: python -m lmemory.integrations.langgraph_demo
 
   vercel-ai-sdk:
+    needs: build-linux
     runs-on: ubuntu-latest
+    env:
+      LMEMORY_EMBED: "0"
+      LMEMORY_NO_QUERY_LOG: "1"
+      LMEMORY_RUST_BIN: ${{ github.workspace }}/target/release/lmemory
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lmemory-linux-x86_64
+          path: target/release
+      - run: chmod +x target/release/lmemory
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

@@ -142,15 +142,30 @@ pub fn run_status_route(vault: &Path) -> String {
         format!("observed_at: {}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ")),
         format!("vault: {}", vault.display()),
         "status: active".into(),
+        "route: status".into(),
     ];
-    if let Ok(txt) = fs::read_to_string(zones::path(vault, "Agent第二大脑.md")) {
+    let home = zones::path(vault, "Agent第二大脑.md");
+    lines.push(format!("source: {}", home.display()));
+    if let Ok(bytes) = fs::read(&home) {
+        let txt = String::from_utf8_lossy(&bytes);
         let meta = split_frontmatter(&txt).0;
+        if let Some(st) = meta.get("status") { lines.push(format!("source_status: {st}")); }
+        lines.push(format!("source_sha256: {}", sha256_hex(&bytes)));
         for k in ["status", "updated", "owner"] { if let Some(v) = meta.get(k) { lines.push(format!("home_{k}: {v}")); } }
     }
     if let Ok(txt) = fs::read_to_string(zones::path(vault, "90 系统文件/自动化/日更健康.md")) {
         let meta = split_frontmatter(&txt).0;
         for k in ["health", "lamp", "self_evolution_key", "lmemory_writer", "daily_seal_status", "daily_seal_target", "daily_seal_at", "daily_seal_last_ok", "nightly", "nightly_at", "nightly_last_ok_at", "host_action"] {
             if let Some(v) = meta.get(k) { lines.push(format!("{k}: {v}")); }
+        }
+        if !meta.contains_key("host_action") {
+            let seal = meta.get("daily_seal_status").map(String::as_str).unwrap_or("");
+            if matches!(seal, "failed" | "deferred") {
+                lines.push(format!("host_action: Daily seal {seal} for {}; see the daily job output.", meta.get("daily_seal_target").map(String::as_str).unwrap_or("?")));
+            }
+            if meta.get("self_evolution_key").map(String::as_str) != Some("present") || meta.get("lmemory_writer").map(String::as_str) != Some("present") {
+                lines.push(format!("host_action: Distill needs a callable model. Configure {} or log in a local CLI. Do not print secrets.", zones::real(vault, "90 系统文件/自动化/自进化钥匙.md")));
+            }
         }
     } else {
         lines.extend(["lamp: unused".into(), "self_evolution_key: missing".into()]);
@@ -194,7 +209,10 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
     match canonical::try_lock(vault, query, &alias_rows) {
         Ok(Some(hit)) => {
             let scope_rel = scope_for_route(vault, route);
-            let scope_ok = scope_rel.is_empty() || hit.rel == scope_rel || hit.rel.starts_with(&format!("{scope_rel}/"));
+            let scope_ok = scope_rel.is_empty()
+                || hit.rel == scope_rel
+                || hit.rel.starts_with(&format!("{scope_rel}/"))
+                || (route == "correction" && hit.rel == zones::real(vault, "90 系统文件/Agent记忆/纠错与取代记录.md"));
             if scope_ok && !hit_belongs_to_other_project(vault, &hit.rel, query, project_ctx, true) {
                 let mut out = Vec::new();
                 if compact {
@@ -373,5 +391,25 @@ pub fn cli_route(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     match execute_route_with_project(&v, &mut con, rname, &q, compact, true, pctx.as_ref()) {
         Ok(text) => { println!("{text}"); 0 }
         Err(e) => { eprintln!("{e}"); 2 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_route_emits_source_hash_and_missing_key_host_action() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("lmemory-route-st-{nanos}"));
+        fs::create_dir_all(root.join("90 系统文件/自动化")).unwrap();
+        fs::write(root.join("Agent第二大脑.md"), "---\ntitle: Agent第二大脑\nstatus: active\nupdated: 2026-01-01\n---\n\n# Agent第二大脑\n").unwrap();
+        fs::write(root.join("90 系统文件/自动化/日更健康.md"), "---\nlamp: running\nself_evolution_key: missing\nlmemory_writer: missing\n---\n").unwrap();
+        let out = run_status_route(&root);
+        assert!(out.contains("route: status"));
+        assert!(out.contains("source_status: active"));
+        assert!(out.contains("source_sha256: "));
+        assert!(out.contains("host_action: Distill needs a callable model."));
+        let _ = fs::remove_dir_all(&root);
     }
 }

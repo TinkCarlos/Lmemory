@@ -11,8 +11,9 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
-SERVER = (REPO / "skill/lmemory/scripts/mcp_server.py").read_text(encoding="utf-8")
-FLAGS = set(re.findall(r'add_argument\("(--[a-z-]+)"', SERVER))
+SERVER = (REPO / "src/mcp.rs").read_text(encoding="utf-8")
+CLI_MCP = SERVER.split("pub fn cli_mcp", 1)[1].split("let is_http =", 1)[0]
+FLAGS = set(re.findall(r'"(--[a-z-]+)"', CLI_MCP))
 
 
 def _flags(args: list[str]) -> set[str]:

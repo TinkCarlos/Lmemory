@@ -149,8 +149,9 @@ def _env(vault: str | os.PathLike | None) -> dict:
 def _rust_bin() -> str | None:
     if os.environ.get("LMEMORY_FORCE_PYTHON") == "1":
         return None
-    repo_bin = Path(__file__).resolve().parents[2] / "target" / "release" / "lmemory"
-    for raw in (os.environ.get("LMEMORY_RUST_BIN", ""), str(repo_bin), str(Path.home() / ".local/bin/lmemory")):
+    exe = "lmemory.exe" if os.name == "nt" else "lmemory"
+    repo_bin = Path(__file__).resolve().parents[2] / "target" / "release" / exe
+    for raw in (os.environ.get("LMEMORY_RUST_BIN", ""), str(repo_bin), str(Path.home() / ".local/bin" / exe)):
         if not raw:
             continue
         p = Path(raw).expanduser()

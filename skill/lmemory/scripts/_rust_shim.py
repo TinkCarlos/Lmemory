@@ -15,11 +15,12 @@ def find_rust_bin() -> str | None:
     if os.environ.get("LMEMORY_FORCE_PYTHON") == "1":
         return None
     here = Path(__file__).resolve().parent
+    exe = "lmemory.exe" if os.name == "nt" else "lmemory"
     cands = [
         os.environ.get("LMEMORY_RUST_BIN", ""),
-        str(_REPO_ROOT / "target" / "release" / "lmemory"),
-        str(here / "bin" / "lmemory"),
-        str(Path.home() / ".local" / "bin" / "lmemory"),
+        str(_REPO_ROOT / "target" / "release" / exe),
+        str(here / "bin" / exe),
+        str(Path.home() / ".local" / "bin" / exe),
         shutil.which("lmemory") or "",
     ]
     for raw in cands:
@@ -42,7 +43,7 @@ def exec_rust(subcmd: str, args: list[str] | None = None) -> int:
         print("lmemory native Rust binary not found; build with `cargo build --release` or set LMEMORY_RUST_BIN", file=sys.stderr)
         return 1
     argv = [subcmd] + (list(sys.argv[1:]) if args is None else list(args))
-    if args is None:
+    if args is None and os.name != "nt":
         os.execv(rbin, [rbin, *argv])
     return subprocess.run([rbin, *argv]).returncode
 

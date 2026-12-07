@@ -87,18 +87,23 @@ fn nightly_installed(home: &Path) -> bool {
     false
 }
 
-fn bootstrap_hint(home: &Path) -> String {
-    let lm_home = env::var("LMEMORY_HOME").ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)).unwrap_or_else(|| home.join(".dsh-lmemory"));
+fn bootstrap_hint_for(home: &Path, exe: Option<&Path>, lm_home_opt: Option<&Path>) -> String {
+    let lm_home = lm_home_opt.map(Path::to_path_buf).unwrap_or_else(|| home.join(".dsh-lmemory"));
     let c1 = lm_home.join("current/scripts/bootstrap.py");
     if c1.is_file() { return format!("python3 \"{}\"", c1.display()); }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+    if let Some(ex) = exe {
+        if let Some(root) = ex.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
             let c2 = root.join("scripts/bootstrap.py");
             if c2.is_file() { return format!("python3 \"{}\"", c2.display()); }
         }
-        return format!("\"{}\" setup", exe.display());
     }
-    "lmemory setup".into()
+    "npx --yes dsh-lmemory".into()
+}
+
+fn bootstrap_hint(home: &Path) -> String {
+    let lm_home = env::var("LMEMORY_HOME").ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s));
+    let exe = env::current_exe().ok();
+    bootstrap_hint_for(home, exe.as_deref(), lm_home.as_deref())
 }
 
 fn has_usable_keys_file(kf: &Path) -> bool {
@@ -230,4 +235,27 @@ pub fn cli_doctor(vault_opt: Option<&Path>) -> i32 {
     }
     println!("{}", t(format!("结论：OK{}", if note_cnt > 0 { format!("（{note_cnt} 条提示）") } else { String::new() }), format!("verdict: OK{}", if note_cnt > 0 { format!(" ({note_cnt} note(s))") } else { String::new() })));
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_hint_never_suggests_nonexistent_setup_subcommand() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("lmemory-doc-hint-{nanos}"));
+        let standalone = root.join("bin/lmemory");
+        fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        let fallback = bootstrap_hint_for(&root, Some(&standalone), Some(&root.join("missing-home")));
+        assert_eq!(fallback, "npx --yes dsh-lmemory");
+        assert!(!fallback.contains(" setup"));
+
+        let cur_boot = root.join("dsh/current/scripts/bootstrap.py");
+        fs::create_dir_all(cur_boot.parent().unwrap()).unwrap();
+        fs::write(&cur_boot, "#!/usr/bin/env python3\n").unwrap();
+        let with_boot = bootstrap_hint_for(&root, Some(&standalone), Some(&root.join("dsh")));
+        assert_eq!(with_boot, format!("python3 \"{}\"", cur_boot.display()));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

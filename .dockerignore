@@ -1,3 +1,10 @@
 *
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/**
+!sdk/lmemory/view_ui/**
 !skill/lmemory/**
+!template/**
+!template-zh/**
 skill/lmemory/**/__pycache__

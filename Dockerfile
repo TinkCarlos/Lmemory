@@ -6,18 +6,32 @@
 #     lmemory:local
 #
 # The vault is never written; the full-text index lives in the container's own cache. See docs/TEAM.md.
-FROM python:3.12-slim
+FROM rust:1-slim-bookworm AS builder
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates g++ && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY src ./src
+COPY sdk/lmemory/view_ui ./sdk/lmemory/view_ui
+COPY skill/lmemory/scripts/zones_en.psv skill/lmemory/scripts/canonical_sources.psv ./skill/lmemory/scripts/
+COPY template ./template
+COPY template-zh ./template-zh
+RUN cargo build --release --locked
+
+FROM python:3.12-slim-bookworm
 LABEL org.opencontainers.image.source="https://github.com/TinkCarlos/Lmemory" \
       org.opencontainers.image.description="Lmemory team server: read-only MCP over HTTP for one team vault" \
       org.opencontainers.image.licenses="MIT"
 
-# Standard library only: no packages to install. (Without ripgrep the router's literal search uses Python.)
-RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin lmemory
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 libstdc++6 libgomp1 && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 --shell /usr/sbin/nologin lmemory
 
+COPY --from=builder /build/target/release/lmemory /usr/local/bin/lmemory
 COPY --chown=root:root skill/lmemory /app/skill/lmemory
 
 USER lmemory
 ENV PYTHONDONTWRITEBYTECODE=1 \
+    LMEMORY_RUST_BIN=/usr/local/bin/lmemory \
+    LMEMORY_EMBED=0 \
     LMEMORY_NO_QUERY_LOG=1 \
     LMEMORY_CACHE_DIR=/home/lmemory/.cache/lmemory \
     LMEMORY_STATE_DIR=/home/lmemory/.local/state/lmemory
