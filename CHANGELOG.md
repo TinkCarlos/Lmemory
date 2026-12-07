@@ -4,6 +4,12 @@
 
 Nothing yet.
 
+## 2.3.3 — 2026-12-07
+
+Unifies auto-skill distribution around a single canonical `~/.agents/skills/` directory with cross-host symlinks and cleans up redundant Antigravity duplicates.
+
+- **Single-source `~/.agents/skills/` store & host symlinks (`src/ops.rs`).** Stores canonical `lmemory-auto-*` skill directories and `.lmemory-auto-skills.json` (`mode: "canonical"`) in `~/.agents/skills/`, symlinks existing `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, and `~/.pi/agent/skills` mirrors (`mode: "symlink"`, falling back to copy as `"mixed"` where symlinks are unavailable), enforces `same_real_dir` + double-lock manifest guards across canonical/mirror/explicit targets, and safely removes legacy duplicates and manifests from `~/.gemini/config/skills/` without touching manual skills.
+
 ## 2.3.2 — 2026-12-07
 
 Adds a layered auto-skill reflection lifecycle with isolated host directory sync, cross-segment context continuity for long/compacted sessions, and safer hook throttling.
