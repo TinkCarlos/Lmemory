@@ -35,7 +35,7 @@ jobs:
       PYTHONUTF8: "1"
       LMEMORY_EMBED: "0"
       LMEMORY_NO_QUERY_LOG: "1"
-      LMEMORY_RUST_BIN: ${{ runner.os == 'Windows' && format('{0}\target\release\lmemory.exe', github.workspace) || format('{0}/target/release/lmemory', github.workspace) }}
+      LMEMORY_RUST_BIN: ${{ matrix.os == 'windows-latest' && format('{0}\target\release\lmemory.exe', github.workspace) || format('{0}/target/release/lmemory', github.workspace) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
