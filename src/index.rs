@@ -823,6 +823,22 @@ mod tests {
         let res_climb = crate::recall::recall(&view_solo, &mut con_s, "where does go climbing", "_", 10, 1, false, true);
         assert_eq!(res_climb.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), vec!["_/Weekend plans.md"]);
 
+        // Multi-subdir prefix ("users",) must NOT include zero-strong subword noise from alice/pet ("called" ~= "alle" in "allergic")
+        let ns_users = root.join("users");
+        let view_users = root.join("view_users");
+        for sub in ["alice/memories", "bob/memories"] { fs::create_dir_all(ns_users.join(sub)).unwrap(); }
+        fs::create_dir_all(&view_users).unwrap();
+        fs::write(ns_users.join("alice/memories/diet.md"), "---\nkey: \"diet\"\nstatus: active\n---\n\nAlice is vegetarian and never eats fish.\n").unwrap();
+        fs::write(ns_users.join("alice/memories/pet.md"), "---\nkey: \"pet\"\nstatus: active\n---\n\nAlice has a dog called Biscuit who is afraid of thunder.\n").unwrap();
+        fs::write(ns_users.join("bob/memories/diet.md"), "---\nkey: \"diet\"\nstatus: active\n---\n\nBob is allergic to peanuts and loves spicy ramen.\n").unwrap();
+        fs::write(ns_users.join("bob/memories/car.md"), "---\nkey: \"car\"\nstatus: active\n---\n\nBob drives an old red Volvo estate.\n").unwrap();
+        std::os::unix::fs::symlink(&ns_users, view_users.join("_")).unwrap();
+        std::os::unix::fs::symlink(&corpus, view_users.join("__corpus0")).unwrap();
+        let mut con_u = connect(&root.join("idx_u.sqlite")).unwrap();
+        assert_eq!(refresh(&view_users, &mut con_u, false).unwrap().docs, 5);
+        let res_u = crate::recall::recall(&view_users, &mut con_u, "is allergic to peanuts", "_", 30, 1, false, true);
+        assert_eq!(res_u.hits.iter().map(|h| h.rel.as_str()).collect::<Vec<_>>(), vec!["_/bob/memories/diet.md"]);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

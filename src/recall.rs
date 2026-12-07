@@ -1155,6 +1155,21 @@ pub fn recall_with_project(
         };
     }
 
+    if live_cands[0].strong_count >= 1 {
+        let top_sc = live_cands[0].score;
+        let mut idx = 0usize;
+        live_cands.retain(|d| {
+            let keep = idx == 0
+                || d.strong_count > 0
+                || d.exact_memory_hit
+                || d.anchor_hits > 0
+                || d.sem_cos >= 0.79
+                || d.score >= top_sc * 0.25;
+            idx += 1;
+            keep
+        });
+    }
+
     let mut top_tuples: Vec<_> = live_cands.iter().take(2).map(|d| (d.rel.clone(), d.tier.clone(), d.status.clone(), d.date.clone(), d.score)).collect();
     let strong_pair = (live_cands[0].strong_count, live_cands.get(1).map_or(0, |d| d.strong_count));
     let conflict_info = associate::resolve_top_conflict(vault, con, &mut top_tuples, strong_pair);
