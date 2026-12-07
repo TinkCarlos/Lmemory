@@ -688,17 +688,17 @@ fn index_existing_imported_pages(folder: &Path) -> HashMap<(String, String), Vec
     map
 }
 
-pub fn import_single_file_reflect(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>) -> Result<(usize, bool, usize), String> {
+pub fn import_single_file_reflect(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>) -> Result<(usize, bool, usize, bool), String> {
     let _g = acquire_named_lock("import").map_err(|e| e.to_string())?;
     let st = load_import_state();
     let cli_o = (!st.cli.trim().is_empty()).then_some(st.cli.as_str());
-    let (pages, dist, gw, _) = import_single_file_unlocked(vault, file, agent_hint, cid_hint, cwd_hint, session_reflect_mode(), cli_o, None, false, false)?;
-    Ok((pages, dist, gw))
+    let (pages, dist, dist_fail, gw, _) = import_single_file_unlocked(vault, file, agent_hint, cid_hint, cwd_hint, session_reflect_mode(), cli_o, None, false, false)?;
+    Ok((pages, dist, gw, dist_fail))
 }
 
 pub(crate) fn import_single_file_local(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>) -> Result<(usize, bool, usize), String> {
     let _g = acquire_named_lock("import").map_err(|e| e.to_string())?;
-    let (pages, dist, gw, _) = import_single_file_unlocked(vault, file, agent_hint, cid_hint, cwd_hint, DistillMode::Off, None, None, false, false)?;
+    let (pages, dist, _, gw, _) = import_single_file_unlocked(vault, file, agent_hint, cid_hint, cwd_hint, DistillMode::Off, None, None, false, false)?;
     Ok((pages, dist, gw))
 }
 
@@ -706,7 +706,7 @@ pub(crate) fn inspect_antigravity_asks_for_throttle(file: &Path) -> Option<Vec<S
     read_antigravity_transcript(file).map(|s| s.turns.into_iter().map(|t| t.ask).collect())
 }
 
-fn import_single_file_unlocked(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>, mode: DistillMode, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool, sync_embed: bool) -> Result<(usize, bool, usize, usize), String> {
+fn import_single_file_unlocked(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>, mode: DistillMode, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool, sync_embed: bool) -> Result<(usize, bool, bool, usize, usize), String> {
     let (st, ps) = (load_import_state(), file.to_string_lossy());
     let fn_ = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let mut sess = if agent_hint == Some("antigravity") || ps.contains("/antigravity/") || ps.contains("/antigravity-cli/") || matches!(fn_, "transcript.jsonl" | "transcript_full.jsonl") { read_antigravity_transcript(file) }
@@ -720,25 +720,25 @@ fn import_single_file_unlocked(vault: &Path, file: &Path, agent_hint: Option<&st
     let existing = index_existing_imported_pages(&folder);
     let proot = if sess.cwd.is_empty() { String::new() } else { project_root(&sess.cwd) };
     let excl = !proot.is_empty() && st.exclude_roots.iter().any(|r| proot == *r || proot.starts_with(&format!("{r}/")));
-    if !sess.nocapture && is_excluded_eval_session(&sess) { return Ok((0, false, 0, 0)); }
+    if !sess.nocapture && is_excluded_eval_session(&sess) { return Ok((0, false, false, 0, 0)); }
     if sess.nocapture || excl {
         if !dry_run { for ((s, _), ps) in &existing { if s == &sess.session_id { for p in ps { let _ = fs::remove_file(p); } } } }
-        return Ok((0, false, 0, 0));
+        return Ok((0, false, false, 0, 0));
     }
     let en = zones::lang(vault) == "en";
     let mut by_day: BTreeMap<NaiveDate, Vec<RawTurn>> = BTreeMap::new();
     for t in &sess.turns { by_day.entry(t.day).or_default().push(t.clone()); }
-    let (mut pages_tot, mut dist_any, mut gw_tot, mut sk_tot) = (0usize, false, 0usize, 0usize);
+    let (mut pages_tot, mut dist_any, mut dist_fail_any, mut gw_tot, mut sk_tot) = (0usize, false, false, 0usize, 0usize);
     for (day, dt) in by_day {
-        let (pw, dn, _, gw, sk) = write_session_day_pages(vault, &folder, en, &sess, day, &dt, &existing, mode, cli_opt, model_opt, dry_run)?;
-        pages_tot += pw; dist_any |= dn; gw_tot += gw; sk_tot += sk;
+        let (pw, dn, df, gw, sk) = write_session_day_pages(vault, &folder, en, &sess, day, &dt, &existing, mode, cli_opt, model_opt, dry_run)?;
+        pages_tot += pw; dist_any |= dn; dist_fail_any |= df; gw_tot += gw; sk_tot += sk;
     }
     if !dry_run && (gw_tot > 0 || sk_tot > 0 || dist_any) {
         if let Ok(mut con) = crate::index::connect(&crate::index::cache_path(vault)) {
             let _ = crate::index::refresh_with_embed(vault, &mut con, false, sync_embed);
         }
     }
-    Ok((pages_tot, dist_any, gw_tot, sk_tot))
+    Ok((pages_tot, dist_any, dist_fail_any, gw_tot, sk_tot))
 }
 
 pub(crate) fn codex_session_roots() -> Vec<PathBuf> {
@@ -841,7 +841,7 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         let (mut ok, mut dist_ok, mut gw_tot, mut sk_tot) = (0usize, 0usize, 0usize, 0usize);
         for f in &exp_f {
             match import_single_file_unlocked(&v, f, a_hint, None, None, mode, cli_o.as_deref(), mod_o.as_deref(), dry, true) {
-                Ok((_, dn, gw, sk)) => { ok += 1; dist_ok += usize::from(dn); gw_tot += gw; sk_tot += sk; }
+                Ok((_, dn, _, gw, sk)) => { ok += 1; dist_ok += usize::from(dn); gw_tot += gw; sk_tot += sk; }
                 Err(r) => eprintln!("import {}: {r}", f.display()),
             }
         }
@@ -1167,17 +1167,17 @@ mod tests {
         let (api_url, hits, _srv) = spawn_stub_openai(vec![(200, reply_pa), (200, reply_chat)]);
         setup_stub_env(&mut _env, &base, &state, &cache, api_url);
 
-        let (_, dist1, gw1) = import_single_file_reflect(&vault, &codex_file, Some("codex"), None, None).unwrap();
-        assert!(dist1 && gw1 == 2, "expected distill + 2 guardrails, got dist={dist1} gw={gw1}");
+        let (_, dist1, gw1, dist_fail1) = import_single_file_reflect(&vault, &codex_file, Some("codex"), None, None).unwrap();
+        assert!(dist1 && !dist_fail1 && gw1 == 2, "expected distill + 2 guardrails, got dist={dist1} gw={gw1} fail={dist_fail1}");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         // Second invocation on identical session must NOT re-call LLM or duplicate guardrails
-        let (_, dist1b, gw1b) = import_single_file_reflect(&vault, &codex_file, Some("codex"), None, None).unwrap();
+        let (_, dist1b, gw1b, _) = import_single_file_reflect(&vault, &codex_file, Some("codex"), None, None).unwrap();
         assert!(!dist1b && gw1b == 0);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         // Chitchat session writes 0 guardrails and is also idempotent on repeat run
-        let (_, _, gw_chat) = import_single_file_reflect(&vault, &chat_file, Some("codex"), None, None).unwrap();
+        let (_, _, gw_chat, _) = import_single_file_reflect(&vault, &chat_file, Some("codex"), None, None).unwrap();
         assert_eq!(gw_chat, 0);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         let _ = import_single_file_reflect(&vault, &chat_file, Some("codex"), None, None).unwrap();
@@ -1258,8 +1258,8 @@ mod tests {
         ];
         fs::write(&fpath, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
 
-        let (_, dist_ok, gw) = import_single_file_reflect(&vault, &fpath, Some("codex"), None, None).unwrap();
-        assert!(!dist_ok && gw == 2, "expected local fallback gw=2, got dist={dist_ok} gw={gw}");
+        let (_, dist_ok, gw, dist_fail) = import_single_file_reflect(&vault, &fpath, Some("codex"), None, None).unwrap();
+        assert!(!dist_ok && dist_fail && gw == 2, "expected local fallback gw=2, got dist={dist_ok} gw={gw} fail={dist_fail}");
         // digest_turns must NOT advance on LLM failure
         let exc = fs::read_dir(vault.join("05 时间日志/会话摘录")).unwrap().flatten().next().unwrap().path();
         assert!(!fs::read_to_string(&exc).unwrap().contains("digest_turns:"));
@@ -1341,7 +1341,7 @@ mod tests {
         _env.set("LMEMORY_SKILL_SYNC_DIRS", host_dir.to_string_lossy().into_owned());
 
         write_turns(1);
-        let (_, dist1, gw1) = import_single_file_reflect(&vault, &fpath, Some("codex"), None, None).unwrap();
+        let (_, dist1, gw1, _) = import_single_file_reflect(&vault, &fpath, Some("codex"), None, None).unwrap();
         assert!(dist1 && gw1 == 1, "dist1={dist1} gw1={gw1}");
         assert!(host_dir.join("lmemory-auto-npm-smoke/SKILL.md").is_file(), "high-confidence active skill should sync");
         assert!(host_dir.join("lmemory-auto-global-guardrails/SKILL.md").is_file(), "aggregated global guardrails should sync");
@@ -1426,11 +1426,11 @@ mod tests {
         let (api_url, hits, _srv) = spawn_stub_openai(vec![(200, reply_leak), (200, reply_dup2)]);
         setup_stub_env(&mut _env, &base, &state, &cache, api_url);
 
-        let (_, dist_sop, gw_sop) = import_single_file_reflect(&vault, &sop_file, Some("codex"), None, None).unwrap();
+        let (_, dist_sop, gw_sop, _) = import_single_file_reflect(&vault, &sop_file, Some("codex"), None, None).unwrap();
         assert!(!dist_sop && gw_sop == 0 && hits.load(Ordering::SeqCst) == 0);
 
-        let (_, _, gw_leak) = import_single_file_reflect(&vault, &leak_file, Some("codex"), None, None).unwrap();
-        let (_, _, gw_dup2) = import_single_file_reflect(&vault, &leak_file2, Some("codex"), None, None).unwrap();
+        let (_, _, gw_leak, _) = import_single_file_reflect(&vault, &leak_file, Some("codex"), None, None).unwrap();
+        let (_, _, gw_dup2, _) = import_single_file_reflect(&vault, &leak_file2, Some("codex"), None, None).unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(gw_leak + gw_dup2, 3);
         let global_rules = crate::ops::list_guardrails(&vault, "global", "");
@@ -1447,6 +1447,79 @@ mod tests {
         assert!(!crate::extract::has_project_specific_leak("Always build pipeline checks cleanly", "pi"));
         assert!(crate::extract::has_project_specific_leak("Only run pi command in pi repo", "pi"));
         assert!(!crate::ops::auto_skills_context_for_prompt(&vault, "/Users/dev/repos/OtherRepo", 20).contains("检查 ProjectX 构建脚本"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn long_session_multi_segment_propagates_pending_skill_actions() {
+        use std::sync::atomic::Ordering;
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-long-seg-skill-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(6)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, state, cache, sess_dir, host_dir) = (base.join("vault"), base.join("state"), base.join("cache"), base.join("sessions"), base.join("host_skills"));
+        for d in [&vault.join("05 时间日志/会话摘录"), &vault.join("02 经验与方法/技能"), &state, &cache, &sess_dir, &host_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let ts1 = format!("{today}T06:00:00Z");
+        let ts2 = format!("{today}T06:10:00Z");
+        let pad1 = "细节".repeat(2600);
+        let pad2 = "验证".repeat(2600);
+        let fpath = sess_dir.join("rollout-long-seg.jsonl");
+        let rows = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"88888888-2222-3333-4444-555555555555","cwd":"/Users/dev/repos/LongSvc"}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text": format!("整理长对话分段发布流程：{pad1}")}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已完成初版发布步骤整理。"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts2,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text": format!("补充避坑：不要跳过校验并转正刚才那套流程：{pad2}")}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts2,"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已补充避坑并转正。"}]}}),
+        ];
+        fs::write(&fpath, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let reply_seg1 = serde_json::json!({
+            "items": [],
+            "skill_actions": [
+                {"action": "create", "slug": "lmemory-auto-invalid-one-step", "name": "无效单步流程", "scope": "global", "use_when": "测试过滤", "steps": ["仅一步"]},
+                {"action": "create", "slug": "lmemory-auto-long-compact-flow", "name": "长对话分段发布流程", "scope": "global", "use_when": "发布 LongSvc 版本时按标准核对清单逐步执行", "steps": ["构建 release 二进制并记录校验摘要与版本号", "运行定向回归测试并确认零告警通过"], "pitfalls": [], "verify_cmd": "cargo test --bin lmemory", "confidence": "medium"}
+            ]
+        }).to_string();
+        let reply_seg2 = serde_json::json!({
+            "items": [],
+            "skill_actions": [
+                {"action": "update", "skill_id": "lmemory-auto-long-compact-flow", "pitfalls": ["不要跳过发版校验步骤"], "reason": "压缩后段补充避坑并转正", "promote": true}
+            ]
+        }).to_string();
+        let (api_url, hits, reqs, _srv) = spawn_stub_openai_with_log(vec![(200, reply_seg1), (200, reply_seg2)]);
+        setup_stub_env(&mut _env, &base, &state, &cache, api_url);
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "1");
+        _env.set("LMEMORY_SKILL_SYNC_DIRS", host_dir.to_string_lossy().into_owned());
+
+        let (_, dist_ok, _, dist_fail) = import_single_file_reflect(&vault, &fpath, Some("codex"), None, None).unwrap();
+        assert!(dist_ok && !dist_fail);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "turns > 8500 chars should split into 2 segments");
+        let req2_body = reqs.lock().unwrap()[1].clone();
+        assert!(req2_body.contains("[pending-in-session]") && req2_body.contains("use skill_id=\\\"lmemory-auto-long-compact-flow\\\""), "segment 2 prompt missing pending skill context: {req2_body}");
+        assert!(!req2_body.contains("lmemory-auto-invalid-one-step"), "invalid 1-step create must not leak to segment 2: {req2_body}");
+
+        let skill_files: Vec<_> = fs::read_dir(vault.join("02 经验与方法/技能")).unwrap().flatten().collect();
+        assert_eq!(skill_files.len(), 1, "should keep 1 unified skill without fragmenting");
+        let skill_txt = fs::read_to_string(skill_files[0].path()).unwrap();
+        assert!(skill_txt.contains("status: active") && skill_txt.contains("version: 2"), "skill_txt={skill_txt}");
+        assert!(skill_txt.contains("构建 release 二进制") && skill_txt.contains("不要跳过发版校验步骤"), "skill_txt={skill_txt}");
+        assert!(host_dir.join("lmemory-auto-long-compact-flow/SKILL.md").is_file(), "promoted skill should sync to host dir");
+
+        // Verify empty slug with Chinese-only name normalizes deterministically across segments
+        let mut zh_act = crate::extract::SkillAction::Create {
+            slug: String::new(), name: "纯中文发布检查".into(), scope: "project".into(),
+            use_when: "发版前核对".into(), steps: vec!["第一步".into(), "第二步".into()],
+            pitfalls: Vec::new(), verify_cmd: String::new(), confidence: "medium".into(),
+        };
+        if let crate::extract::SkillAction::Create { ref mut slug, ref name, ref use_when, .. } = zh_act {
+            let fb_id = format!("S{}", &crate::config::sha256_hex(format!("{}|{}", name.trim(), use_when.trim()).as_bytes())[..4]);
+            *slug = crate::ops::normalize_auto_slug(slug, name, &fb_id);
+            assert!(slug.starts_with("lmemory-auto-s") && slug.len() > "lmemory-auto-".len(), "slug={slug}");
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

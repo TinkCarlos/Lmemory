@@ -1535,7 +1535,7 @@ pub struct SkillLifecycleReport {
     pub touched: Vec<String>,
 }
 
-fn normalize_auto_slug(raw_slug: &str, name: &str, sid: &str) -> String {
+pub(crate) fn normalize_auto_slug(raw_slug: &str, name: &str, sid: &str) -> String {
     let base = if raw_slug.trim().is_empty() { name } else { raw_slug.trim() };
     let tail: String = base.to_lowercase()
         .strip_prefix(AUTO_SKILL_PREFIX).unwrap_or(&base.to_lowercase())

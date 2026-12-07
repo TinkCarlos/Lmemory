@@ -371,6 +371,41 @@ struct LlmExtractResp {
     skill_actions: Vec<Value>,
 }
 
+fn format_skills_ctx_with_pending(existing_skills: &str, pending_actions: &[SkillAction]) -> String {
+    let mut lines: Vec<String> = if existing_skills.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![existing_skills.trim().to_string()]
+    };
+    for act in pending_actions {
+        let row = match act {
+            SkillAction::Noop { .. } => continue,
+            SkillAction::Create { slug, name, scope, use_when, steps, confidence, .. } => {
+                let st = if confidence.trim().eq_ignore_ascii_case("high") { "active" } else { "draft" };
+                let step_prev: String = steps.iter().take(2).cloned().collect::<Vec<_>>().join("; ").chars().take(72).collect();
+                format!(
+                    "- [pending-in-session] slug={slug} (use skill_id=\"{slug}\" to update/promote/retire) scope={scope} status={st} name=\"{name}\" when=\"{use_when}\" | steps: {step_prev}"
+                )
+            }
+            SkillAction::Update { skill_id, name, reason, promote, .. } => {
+                format!("- [pending-update] target={skill_id} promote={promote} name=\"{name}\" reason=\"{reason}\"")
+            }
+            SkillAction::Merge { keep_id, drop_ids, reason, .. } => {
+                format!("- [pending-merge] keep={keep_id} drop={} reason=\"{reason}\"", drop_ids.join(","))
+            }
+            SkillAction::Retire { skill_id, reason } => {
+                format!("- [pending-retire] target={skill_id} reason=\"{reason}\"")
+            }
+        };
+        lines.push(row.chars().take(220).collect::<String>());
+    }
+    if lines.is_empty() {
+        "(none)".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
 /// Unified language-agnostic LLM structured reflection returning durable items + Skill lifecycle actions.
 pub fn reflect_from_turns_llm(
     vault: &Path,
@@ -393,7 +428,6 @@ pub fn reflect_from_turns_llm(
     let mut idx = 0usize;
     const SEG_CHARS: usize = 8500;
     let guard_ctx = if existing_guardrails.trim().is_empty() { "(none)" } else { existing_guardrails.trim() };
-    let skill_ctx = if existing_skills.trim().is_empty() { "(none)" } else { existing_skills.trim() };
 
     while idx < turns.len() {
         chunk.clear();
@@ -416,6 +450,7 @@ pub fn reflect_from_turns_llm(
                 break;
             }
         }
+        let skill_ctx = format_skills_ctx_with_pending(existing_skills, &all_actions);
         let state_ctx = if prior_bullets.is_empty() && all_items.is_empty() {
             "(none yet)".to_string()
         } else {
@@ -434,7 +469,7 @@ pub fn reflect_from_turns_llm(
              2. `skill_actions` (ONLY for reusable multi-step procedures >=2 steps with concrete commands/checks; never turn single-sentence rules or scheduled SOP prompt checklists into skills):\n\
                 - `noop`: {{\"action\":\"noop\",\"reason\":\"...\"}} when existing skills cover it or nothing procedural is worth saving.\n\
                 - `create`: {{\"action\":\"create\",\"slug\":\"lmemory-auto-...\",\"name\":\"...\",\"scope\":\"project|global\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"confidence\":\"high|medium\"}} (use `high` only when verified end-to-end in session).\n\
-                - `update`: {{\"action\":\"update\",\"skill_id\":\"S...\",\"name\":\"...\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"reason\":\"...\",\"promote\":true|false}} when an existing auto-skill needs new pitfalls, fixed commands, or promotion.\n\
+                - `update`: {{\"action\":\"update\",\"skill_id\":\"S... or lmemory-auto-...\",\"name\":\"...\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"reason\":\"...\",\"promote\":true|false}} when an existing auto-skill needs new pitfalls, fixed commands, or promotion.\n\
                 - `merge`: {{\"action\":\"merge\",\"keep_id\":\"S...\",\"drop_ids\":[\"S...\"],\"name\":\"...\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"reason\":\"...\"}} when two existing auto-skills overlap.\n\
                 - `retire`: {{\"action\":\"retire\",\"skill_id\":\"S...\",\"reason\":\"...\"}} when an existing auto-skill is obsolete, wrong, or superseded.\n\
              CRITICAL filters & scope rules:\n\
@@ -469,10 +504,15 @@ pub fn reflect_from_turns_llm(
                     }
                     for raw_act in parsed.skill_actions.into_iter().take(6) {
                         if let Ok(mut act) = serde_json::from_value::<SkillAction>(raw_act) {
-                            if let SkillAction::Create { ref mut scope, ref name, ref use_when, ref steps, ref pitfalls, ref verify_cmd, .. } = act {
+                            if let SkillAction::Create { ref mut slug, ref mut scope, ref name, ref use_when, ref steps, ref pitfalls, ref verify_cmd, .. } = act {
+                                if name.trim().is_empty() || use_when.trim().is_empty() || steps.iter().filter(|s| !s.trim().is_empty()).count() < 2 {
+                                    continue;
+                                }
                                 let sc_g = scope.trim().eq_ignore_ascii_case("global");
                                 let comb = format!("{name} {use_when} {} {} {verify_cmd}", steps.join(" "), pitfalls.join(" "));
                                 *scope = if sc_g && !has_project_specific_leak(&comb, project) { "global".into() } else { "project".into() };
+                                let fb_id = format!("S{}", &crate::config::sha256_hex(format!("{}|{}", name.trim(), use_when.trim()).as_bytes())[..4]);
+                                *slug = crate::ops::normalize_auto_slug(slug, name, &fb_id);
                             }
                             all_actions.push(act);
                         }

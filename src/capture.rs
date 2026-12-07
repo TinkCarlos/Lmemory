@@ -969,15 +969,19 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 if trigger == "stop" {
                     let (do_reflect, turn_count) = should_reflect_on_agy_stop(cid, &ftp);
                     if do_reflect {
-                        if import::import_single_file_reflect(&v, &ftp, Some("antigravity"), cid_o, cwd_o).is_ok() {
-                            record_agy_reflect_state(cid, &ftp, turn_count);
+                        if let Ok((_, _, _, dist_fail)) = import::import_single_file_reflect(&v, &ftp, Some("antigravity"), cid_o, cwd_o) {
+                            if !dist_fail {
+                                record_agy_reflect_state(cid, &ftp, turn_count);
+                            }
                         }
                     } else {
                         let _ = import::import_single_file_local(&v, &ftp, Some("antigravity"), cid_o, cwd_o);
                     }
-                } else if import::import_single_file_reflect(&v, &ftp, Some("antigravity"), cid_o, cwd_o).is_ok() {
-                    if let Some(asks) = import::inspect_antigravity_asks_for_throttle(&ftp) {
-                        record_agy_reflect_state(cid, &ftp, asks.len());
+                } else if let Ok((_, _, _, dist_fail)) = import::import_single_file_reflect(&v, &ftp, Some("antigravity"), cid_o, cwd_o) {
+                    if !dist_fail {
+                        if let Some(asks) = import::inspect_antigravity_asks_for_throttle(&ftp) {
+                            record_agy_reflect_state(cid, &ftp, asks.len());
+                        }
                     }
                 }
             }
@@ -1240,6 +1244,85 @@ mod tests {
         // 4) end trigger reflects immediately even on normal turn (hits == 2)
         assert_eq!(cli_agy_hook(Some(&vault), &["import-bg".into(), tf_str, cid.into(), "/work/demo".into(), "end".into()]), 0);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn agy_hook_stop_does_not_advance_throttle_state_on_distill_failure() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let _env_guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let tmp_dir = env::temp_dir().join(format!("lmemory-capture-fail-throttle-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(6)));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let (state, cache, vault, logs) = (
+            tmp_dir.join("state"), tmp_dir.join("cache"), tmp_dir.join("vault"),
+            tmp_dir.join("33333333-2222-3333-4444-555555555556/.system_generated/logs"),
+        );
+        for d in [&state, &cache, &vault.join("05 时间日志/会话摘录"), &logs] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(state.join("import.json"), r#"{"consent":true,"distill":true}"#).unwrap();
+        let empty_keys = tmp_dir.join("empty.env");
+        fs::write(&empty_keys, "").unwrap();
+
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = srv.server_addr().to_ip().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let _srv = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let Ok(mut req) = srv.recv() else { break; };
+                let mut _b = String::new();
+                let _ = req.as_reader().read_to_string(&mut _b);
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let (code, body) = if idx == 0 {
+                    (500u16, "upstream error".to_string())
+                } else {
+                    (200u16, serde_json::json!({"choices":[{"message":{"content": r#"{"items":[],"skill_actions":[]}"#}}]}).to_string())
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(code)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap()));
+            }
+        });
+
+        for &(k, _, _, _) in crate::llm::CHAT_SPECS { _env.remove(k); }
+        for k in ["LMEMORY_LEARN_CLI", "LMEMORY_WRITER", "LMEMORY_IN_DISTILL", "LMEMORY_NO_CAPTURE", "LMEMORY_NO_QUERY_LOG", "ZEROGROK_CHILD_RUN", "LMEMORY_SKILL_SYNC_DIRS"] { _env.remove(k); }
+        for (k, v) in [
+            ("LMEMORY_KEYS_ENV", empty_keys.to_string_lossy().into_owned()),
+            ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
+            ("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned()),
+            ("LMEMORY_HOST_CLI", "0".into()),
+            ("LMEMORY_KEYS", "1".into()),
+            ("OPENAI_API_KEY", "test-key".into()),
+            ("OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
+            ("LMEMORY_LEARN_MODEL", "mock-reflect".into()),
+            ("LMEMORY_EMBED", "0".into()),
+            ("LMEMORY_SESSION_REFLECT", "auto".into()),
+            ("LMEMORY_AUTO_SKILL_SYNC", "0".into()),
+        ] {
+            _env.set(k, v);
+        }
+
+        let tf = logs.join("transcript_full.jsonl");
+        let cid = "conv-fail-throttle";
+        let tf_str = tf.to_string_lossy().to_string();
+        let rows = [
+            serde_json::json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-07T10:00:00Z","content":"改错了！不要跳过验证直接提交"}),
+            serde_json::json!({"type":"PLANNER_RESPONSE","content":"已收到。"}),
+        ];
+        fs::write(&tf, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let sf = agy_reflect_state_file(cid, &tf);
+        assert_eq!(cli_agy_hook(Some(&vault), &["import-bg".into(), tf_str.clone(), cid.into(), "/work/demo".into(), "stop".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!sf.exists(), "throttle cursor must NOT advance when distill failed");
+
+        // Retry same turn without adding new turns -> must retry reflection and then record state
+        assert_eq!(cli_agy_hook(Some(&vault), &["import-bg".into(), tf_str, cid.into(), "/work/demo".into(), "stop".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let st_txt = fs::read_to_string(&sf).expect("throttle state should exist after successful retry");
+        assert!(st_txt.contains("\"last_reflect_turns\":1"), "st_txt={st_txt}");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
