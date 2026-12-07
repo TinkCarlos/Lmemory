@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "2.3.1";
+pub const VERSION: &str = "2.3.2";
 pub const ROUTES: &[&str] = &[
     "search",
     "preference",

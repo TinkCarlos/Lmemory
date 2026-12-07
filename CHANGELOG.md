@@ -4,6 +4,14 @@
 
 Nothing yet.
 
+## 2.3.2 — 2026-12-07
+
+Adds a layered auto-skill reflection lifecycle with isolated host directory sync, cross-segment context continuity for long/compacted sessions, and safer hook throttling.
+
+- **Layered auto-skill lifecycle & `.lmemory-auto-skills.json` host sync (`src/extract.rs`, `src/ops.rs`, `src/import.rs`, `docs/SKILL_REFLECTION.md`).** Separates post-session outcomes into reusable multi-step skills (`managed: auto`, `lmemory-auto-*`, promoted on 1 adoption or high confidence) and aggregated global guardrails (`lmemory-auto-global-guardrails`), supporting `create` / `update` / `merge` / `retire` actions and safe prefix+manifest locked sync to host skill directories without touching manual skills.
+- **Cross-segment skill context continuity (`src/extract.rs`, `src/ops.rs`).** Propagates validated pending `skill_actions` from earlier `SEG_CHARS = 8500` chunks into later segments with deterministic slug normalization so long or compacted sessions update/promote unified skills instead of fragmenting duplicates.
+- **SOP filter, scope hard-downgrade & throttled `agy-hook stop` (`src/extract.rs`, `src/capture.rs`, `src/import.rs`).** Filters recurring scheduled SOP prompt checklists unless user-corrected, enforces project-path hard-downgrade on leaked `global` items, excludes non-git container parent directories, throttles normal `agy-hook stop` turns while reflecting immediately on correction cues or session `end`, and preserves the throttle cursor when distillation fails or hits `LMEMORY_HOST_CLI_MAX`.
+
 ## 2.3.1 — 2026-12-07
 
 Fixes macOS CoreML `$TMPDIR` leaks, deduplicates concurrent `agy-hook` background imports, and defers short-lived local embedding passes.
