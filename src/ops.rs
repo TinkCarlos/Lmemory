@@ -49,8 +49,8 @@ const LIST_ACTIVE_SKILLS: usize = 15;
 const LIST_DRAFT_SKILLS: usize = 5;
 const SKILL_PROMPT_MAX: usize = 24_000;
 const AUTO_SKILL_PREFIX: &str = "lmemory-auto-";
-const AUTO_SKILL_GLOBAL_CAP: usize = 15;
-const AUTO_SKILL_PROJECT_CAP: usize = 5;
+const AUTO_SKILL_GLOBAL_CAP: usize = 30;
+const AUTO_SKILL_PROJECT_CAP: usize = 12;
 const AUTO_SYNC_MANIFEST: &str = ".lmemory-auto-skills.json";
 const AUTO_GLOBAL_GUARDRAILS_SLUG: &str = "lmemory-auto-global-guardrails";
 const BACKUP_PASS_KEY: &str = "LMEMORY_BACKUP_PASSPHRASE";
@@ -1654,20 +1654,25 @@ pub fn apply_skill_actions(
         skills.iter().find(|s| s.id.eq_ignore_ascii_case(needle) || (!s.slug.is_empty() && s.slug.eq_ignore_ascii_case(needle))).cloned()
     };
 
+    let sanitize_field = |s: &str| -> String {
+        let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        crate::redact::redact_secrets_always(&collapsed)
+    };
+
     for act in actions {
         match act {
             SkillAction::Noop { .. } => {}
             SkillAction::Create { slug, name, scope, use_when, steps, pitfalls, verify_cmd, confidence } => {
-                let name_c = name.split_whitespace().collect::<Vec<_>>().join(" ");
-                let when_c = use_when.split_whitespace().collect::<Vec<_>>().join(" ");
-                let steps_c: Vec<String> = steps.iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).take(8).collect();
-                let pits_c: Vec<String> = pitfalls.iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).take(6).collect();
-                let vcmd_c = verify_cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+                let name_c = sanitize_field(name);
+                let when_c = sanitize_field(use_when);
+                let steps_c: Vec<String> = steps.iter().map(|s| sanitize_field(s)).filter(|s| !s.is_empty()).take(12).collect();
+                let pits_c: Vec<String> = pitfalls.iter().map(|s| sanitize_field(s)).filter(|s| !s.is_empty()).take(8).collect();
+                let vcmd_c = sanitize_field(verify_cmd);
                 if name_c.is_empty() || when_c.is_empty() || steps_c.len() < 2 { continue; }
                 let comb = format!("{name_c} {when_c} {} {} {vcmd_c}", steps_c.join(" "), pits_c.join(" "));
-                if secret_like_text(&comb) { continue; }
+                if crate::redact::contains_raw_secret(&comb) { continue; }
                 let mut eff_scope = if scope.trim().eq_ignore_ascii_case("global") { "global".to_string() } else { "project".to_string() };
-                if eff_scope == "global" && crate::extract::has_project_specific_leak(&comb, &eff_pname) { eff_scope = "project".into(); }
+                if eff_scope == "global" && crate::extract::has_skill_project_leak(&comb, &eff_pname) { eff_scope = "project".into(); }
                 let p_name = if eff_scope == "project" { sanitize_project_slug(&eff_pname, zones::lang(vault) == "en") } else { String::new() };
                 let p_root = if eff_scope == "project" { eff_proot.clone() } else { String::new() };
                 let tmp_sid = sha1_tag("S", &format!("{name_c}|{when_c}"), 4);
@@ -1678,13 +1683,22 @@ pub fn apply_skill_actions(
                 }).cloned();
                 if let Some(ex) = dup {
                     let Ok(raw) = fs::read_to_string(&ex.path) else { continue; };
-                    let (old_steps, mut old_pits, old_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&raw).1);
-                    for p in pits_c { if !old_pits.contains(&p) { old_pits.push(p); } }
-                    let new_steps = if steps_c.len() >= 2 { steps_c } else { old_steps };
-                    let new_vcmd = if vcmd_c.is_empty() { old_vcmd } else { vcmd_c };
+                    let (old_steps, old_pits, old_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&raw).1);
+                    let mut merged_pits: Vec<String> = old_pits.into_iter().map(|p| sanitize_field(&p)).filter(|p| !p.is_empty()).take(8).collect();
+                    for p in pits_c {
+                        if !merged_pits.contains(&p) && merged_pits.len() < 8 { merged_pits.push(p); }
+                    }
+                    let new_steps: Vec<String> = if steps_c.len() >= 2 {
+                        steps_c
+                    } else {
+                        old_steps.into_iter().map(|s| sanitize_field(&s)).filter(|s| !s.is_empty()).take(12).collect()
+                    };
+                    let new_vcmd = if vcmd_c.is_empty() { sanitize_field(&old_vcmd) } else { vcmd_c };
+                    let comb_d = format!("{name_c} {when_c} {} {} {new_vcmd}", new_steps.join(" "), merged_pits.join(" "));
+                    if crate::redact::contains_raw_secret(&comb_d) { continue; }
                     let next_v = ex.version + 1;
                     hist.push(format!("- {today} 合并去重更新 v{next_v}（{src_note}）"));
-                    let content = render_auto_skill_md(vault, &ex.id, &ex.slug, &name_c, &ex.scope, &ex.project, &ex.project_root, &ex.status, next_v, &ex.drafted, &ex.promoted, &today, &when_c, &new_steps, &old_pits, &new_vcmd, &hist);
+                    let content = render_auto_skill_md(vault, &ex.id, &ex.slug, &name_c, &ex.scope, &ex.project, &ex.project_root, &ex.status, next_v, &ex.drafted, &ex.promoted, &today, &when_c, &new_steps, &merged_pits, &new_vcmd, &hist);
                     if atomic_write(&ex.path, redact(&content).as_bytes()).is_ok() {
                         rep.updated += 1;
                         if !rep.touched.contains(&ex.rel) { rep.touched.push(ex.rel.clone()); }
@@ -1721,13 +1735,23 @@ pub fn apply_skill_actions(
                 let Some(sk) = find_auto(&all_skills, skill_id) else { continue; };
                 if sk.managed != "auto" { continue; }
                 let Ok(raw) = fs::read_to_string(&sk.path) else { continue; };
-                let (old_steps, mut old_pits, old_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&raw).1);
-                let new_name = if name.trim().is_empty() { sk.name.clone() } else { name.split_whitespace().collect::<Vec<_>>().join(" ") };
-                let new_when = if use_when.trim().is_empty() { sk.use_when.clone() } else { use_when.split_whitespace().collect::<Vec<_>>().join(" ") };
-                let steps_c: Vec<String> = steps.iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).take(8).collect();
-                let new_steps = if steps_c.len() >= 2 { steps_c } else { old_steps };
-                for p in pitfalls { let pc = p.split_whitespace().collect::<Vec<_>>().join(" "); if !pc.is_empty() && !old_pits.contains(&pc) { old_pits.push(pc); } }
-                let new_vcmd = if verify_cmd.trim().is_empty() { old_vcmd } else { verify_cmd.split_whitespace().collect::<Vec<_>>().join(" ") };
+                let (old_steps, old_pits, old_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&raw).1);
+                let new_name = if name.trim().is_empty() { sanitize_field(&sk.name) } else { sanitize_field(name) };
+                let new_when = if use_when.trim().is_empty() { sanitize_field(&sk.use_when) } else { sanitize_field(use_when) };
+                let steps_c: Vec<String> = steps.iter().map(|s| sanitize_field(s)).filter(|s| !s.is_empty()).take(12).collect();
+                let new_steps: Vec<String> = if steps_c.len() >= 2 {
+                    steps_c
+                } else {
+                    old_steps.into_iter().map(|s| sanitize_field(&s)).filter(|s| !s.is_empty()).take(12).collect()
+                };
+                let mut merged_pits: Vec<String> = old_pits.into_iter().map(|p| sanitize_field(&p)).filter(|p| !p.is_empty()).take(8).collect();
+                for p in pitfalls {
+                    let pc = sanitize_field(p);
+                    if !pc.is_empty() && !merged_pits.contains(&pc) && merged_pits.len() < 8 { merged_pits.push(pc); }
+                }
+                let new_vcmd = if verify_cmd.trim().is_empty() { sanitize_field(&old_vcmd) } else { sanitize_field(verify_cmd) };
+                let comb_u = format!("{new_name} {new_when} {} {} {new_vcmd}", new_steps.join(" "), merged_pits.join(" "));
+                if crate::redact::contains_raw_secret(&comb_u) { continue; }
                 let cap = if sk.scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
                 let prom_now = *promote && sk.status == "draft" && active_in_scope(&all_skills, &sk.scope, &sk.project_root) < cap;
                 let (st_str, prom_str) = if prom_now { ("active", today.clone()) } else { (sk.status.as_str(), sk.promoted.clone()) };
@@ -1735,7 +1759,7 @@ pub fn apply_skill_actions(
                 let slug = if sk.slug.is_empty() { normalize_auto_slug("", &new_name, &sk.id) } else { sk.slug.clone() };
                 let rnote = if reason.trim().is_empty() { "增量更新" } else { reason.trim() };
                 hist.push(format!("- {today} 更新 v{next_v}：{rnote}（{src_note}）"));
-                let content = render_auto_skill_md(vault, &sk.id, &slug, &new_name, &sk.scope, &sk.project, &sk.project_root, st_str, next_v, &sk.drafted, &prom_str, &today, &new_when, &new_steps, &old_pits, &new_vcmd, &hist);
+                let content = render_auto_skill_md(vault, &sk.id, &slug, &new_name, &sk.scope, &sk.project, &sk.project_root, st_str, next_v, &sk.drafted, &prom_str, &today, &new_when, &new_steps, &merged_pits, &new_vcmd, &hist);
                 if atomic_write(&sk.path, redact(&content).as_bytes()).is_ok() {
                     rep.updated += 1;
                     if !rep.touched.contains(&sk.rel) { rep.touched.push(sk.rel.clone()); }
@@ -1750,29 +1774,42 @@ pub fn apply_skill_actions(
                     .filter(|d| d.managed == "auto" && d.id != keep.id).collect();
                 if drops.is_empty() { continue; }
                 let Ok(keep_raw) = fs::read_to_string(&keep.path) else { continue; };
-                let (mut m_steps, mut m_pits, m_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&keep_raw).1);
-                let steps_c: Vec<String> = steps.iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).take(8).collect();
+                let (k_steps, k_pits, m_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&keep_raw).1);
+                let mut m_steps: Vec<String> = k_steps.into_iter().map(|s| sanitize_field(&s)).filter(|s| !s.is_empty()).take(12).collect();
+                let mut m_pits: Vec<String> = k_pits.into_iter().map(|p| sanitize_field(&p)).filter(|p| !p.is_empty()).take(8).collect();
+                let steps_c: Vec<String> = steps.iter().map(|s| sanitize_field(s)).filter(|s| !s.is_empty()).take(12).collect();
                 if steps_c.len() >= 2 { m_steps = steps_c; }
-                for p in pitfalls { let pc = p.split_whitespace().collect::<Vec<_>>().join(" "); if !pc.is_empty() && !m_pits.contains(&pc) { m_pits.push(pc); } }
-                let keep_link = canon_wikilink(vault, &keep.path);
-                let mut merged_ids = Vec::new();
+                for p in pitfalls { let pc = sanitize_field(p); if !pc.is_empty() && !m_pits.contains(&pc) && m_pits.len() < 8 { m_pits.push(pc); } }
+                let mut drop_reads: Vec<(&SkillDoc, String)> = Vec::new();
                 for d in &drops {
                     if let Ok(draw) = fs::read_to_string(&d.path) {
                         let (ds, dp, _, _) = parse_skill_sections(split_frontmatter(&draw).1);
-                        if m_steps.len() < 2 { m_steps = ds; }
-                        for p in dp { if !m_pits.contains(&p) { m_pits.push(p); } }
-                        let upd = set_frontmatter_fields(&draw, &[
-                            ("status", "superseded".into()), ("superseded_by", format!("\"{keep_link}\"")), ("superseded_at", today.clone()), ("updated_at", today.clone()),
-                        ]);
-                        if atomic_write(&d.path, upd.as_bytes()).is_ok() {
-                            if !rep.touched.contains(&d.rel) { rep.touched.push(d.rel.clone()); }
-                            merged_ids.push(d.id.clone());
+                        if m_steps.len() < 2 {
+                            m_steps = ds.into_iter().map(|s| sanitize_field(&s)).filter(|s| !s.is_empty()).take(12).collect();
                         }
+                        for p in dp {
+                            let pc = sanitize_field(&p);
+                            if !pc.is_empty() && !m_pits.contains(&pc) && m_pits.len() < 8 { m_pits.push(pc); }
+                        }
+                        drop_reads.push((d, draw));
                     }
                 }
-                let new_name = if name.trim().is_empty() { keep.name.clone() } else { name.split_whitespace().collect::<Vec<_>>().join(" ") };
-                let new_when = if use_when.trim().is_empty() { keep.use_when.clone() } else { use_when.split_whitespace().collect::<Vec<_>>().join(" ") };
-                let new_vcmd = if verify_cmd.trim().is_empty() { m_vcmd } else { verify_cmd.split_whitespace().collect::<Vec<_>>().join(" ") };
+                let new_name = if name.trim().is_empty() { sanitize_field(&keep.name) } else { sanitize_field(name) };
+                let new_when = if use_when.trim().is_empty() { sanitize_field(&keep.use_when) } else { sanitize_field(use_when) };
+                let new_vcmd = if verify_cmd.trim().is_empty() { sanitize_field(&m_vcmd) } else { sanitize_field(verify_cmd) };
+                let comb_m = format!("{new_name} {new_when} {} {} {new_vcmd}", m_steps.join(" "), m_pits.join(" "));
+                if crate::redact::contains_raw_secret(&comb_m) { continue; }
+                let keep_link = canon_wikilink(vault, &keep.path);
+                let mut merged_ids = Vec::new();
+                for (d, draw) in drop_reads {
+                    let upd = set_frontmatter_fields(&draw, &[
+                        ("status", "superseded".into()), ("superseded_by", format!("\"{keep_link}\"")), ("superseded_at", today.clone()), ("updated_at", today.clone()),
+                    ]);
+                    if atomic_write(&d.path, upd.as_bytes()).is_ok() {
+                        if !rep.touched.contains(&d.rel) { rep.touched.push(d.rel.clone()); }
+                        merged_ids.push(d.id.clone());
+                    }
+                }
                 let next_v = keep.version + 1;
                 let slug = if keep.slug.is_empty() { normalize_auto_slug("", &new_name, &keep.id) } else { keep.slug.clone() };
                 let rnote = if reason.trim().is_empty() { "合并重复技能" } else { reason.trim() };
@@ -1881,7 +1918,7 @@ fn write_canonical_auto_entries(
             }
             Err(_) => {}
         }
-        atomic_write(&entry_dir.join("SKILL.md"), redact(text).as_bytes()).map_err(|e| e.to_string())?;
+        atomic_write(&entry_dir.join("SKILL.md"), crate::redact::redact_secrets_always(text).as_bytes()).map_err(|e| e.to_string())?;
         written.push(slug.clone());
         all_written.push(entry_dir.display().to_string());
     }
@@ -2005,7 +2042,7 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
                     Err(_) => false,
                 };
                 if !already_linked && create_dir_symlink(&src, &dst).is_err() {
-                    atomic_write(&dst.join("SKILL.md"), redact(text).as_bytes()).map_err(|e| e.to_string())?;
+                    atomic_write(&dst.join("SKILL.md"), crate::redact::redact_secrets_always(text).as_bytes()).map_err(|e| e.to_string())?;
                     used_copy_fallback = true;
                 }
                 m_written.push(slug.clone());
@@ -3049,6 +3086,107 @@ mod tests {
         assert!(canon_entry.join("SKILL.md").is_file(), "canonical entry must survive when legacy_agy links to canonical");
         assert!(read_auto_sync_manifest(&canonical).is_some(), "canonical manifest must survive when legacy_agy links to canonical");
         assert!(fs::read_to_string(untracked_canon.join("SKILL.md")).unwrap().contains("user owned"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_merge_does_not_supersede_drops_on_secret_abort_and_caps_dup_pitfalls() {
+        let base = env::temp_dir().join(format!("lmemory-merge-cap-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(17)));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        fs::create_dir_all(vault.join("02 经验与方法/技能")).unwrap();
+
+        // 1) Duplicate-merge on Create caps total pitfalls at 8
+        let seed_act = crate::extract::SkillAction::Create {
+            slug: "lmemory-auto-dup-cap".into(),
+            name: "测试去重坑点上限".into(),
+            scope: "global".into(),
+            use_when: "测试去重合并".into(),
+            steps: vec!["第一步检查配置".into(), "第二步验证输出".into()],
+            pitfalls: (1..=6).map(|i| format!("坑{i}")).collect(),
+            verify_cmd: "echo ok".into(),
+            confidence: "medium".into(),
+        };
+        let rep1 = apply_skill_actions(&vault, &[seed_act], "", "", None, false);
+        assert_eq!(rep1.created, 1);
+
+        let dup_act = crate::extract::SkillAction::Create {
+            slug: "lmemory-auto-dup-cap".into(),
+            name: "测试去重坑点上限".into(),
+            scope: "global".into(),
+            use_when: "测试去重合并".into(),
+            steps: vec!["第一步检查配置".into(), "第二步验证输出".into()],
+            pitfalls: (7..=11).map(|i| format!("坑{i}")).collect(),
+            verify_cmd: "echo ok".into(),
+            confidence: "medium".into(),
+        };
+        let rep2 = apply_skill_actions(&vault, &[dup_act], "", "", None, false);
+        assert_eq!(rep2.updated, 1);
+        let sk_txt = fs::read_to_string(vault.join("02 经验与方法/技能/技能｜测试去重坑点上限.md")).unwrap();
+        let (_, pits, _, _) = parse_skill_sections(split_frontmatter(&sk_txt).1);
+        assert_eq!(pits.len(), 8, "dup-merge pitfalls must cap at 8: {pits:?}");
+
+        // 2) Merge validates combined content BEFORE superseding drop_ids (cross-field Bearer + token triggers abort without touching drop_ids)
+        let drop_act = crate::extract::SkillAction::Create {
+            slug: "lmemory-auto-drop-cand".into(),
+            name: "待合并技能".into(),
+            scope: "global".into(),
+            use_when: "测试合并中止不破坏原件".into(),
+            steps: vec!["打开面板".into(), "确认结果".into()],
+            pitfalls: vec![],
+            verify_cmd: String::new(),
+            confidence: "medium".into(),
+        };
+        let rep3 = apply_skill_actions(&vault, &[drop_act], "", "", None, false);
+        assert_eq!(rep3.created, 1);
+
+        let merge_abort = crate::extract::SkillAction::Merge {
+            keep_id: "lmemory-auto-dup-cap".into(),
+            drop_ids: vec!["lmemory-auto-drop-cand".into()],
+            name: "Prefix Bearer".into(),
+            use_when: "abcdefghijklmnopqrstuvwx".into(),
+            steps: vec![],
+            pitfalls: vec![],
+            verify_cmd: String::new(),
+            reason: "abort check".into(),
+        };
+        let rep_abort = apply_skill_actions(&vault, &[merge_abort], "", "", None, false);
+        assert_eq!(rep_abort.merged, 0, "cross-field secret must abort merge");
+        assert!(rep_abort.touched.is_empty(), "aborted merge must not touch drop_ids: {:?}", rep_abort.touched);
+        let drop_txt = fs::read_to_string(vault.join("02 经验与方法/技能/技能｜待合并技能.md")).unwrap();
+        assert!(drop_txt.contains("status: draft"), "drop skill must remain draft on abort: {drop_txt}");
+
+        // 3) Update sanitizes legacy fields injected into disk skill & clean Merge supersedes drop_id
+        let upd_clean = crate::extract::SkillAction::Update {
+            skill_id: "lmemory-auto-drop-cand".into(),
+            name: String::new(),
+            use_when: String::new(),
+            steps: vec![],
+            pitfalls: vec!["新增避坑 password=RawSecret888".into()],
+            verify_cmd: String::new(),
+            reason: "sanitized update".into(),
+            promote: false,
+        };
+        let rep_upd = apply_skill_actions(&vault, &[upd_clean], "", "", None, false);
+        assert_eq!(rep_upd.updated, 1);
+        let drop_upd_txt = fs::read_to_string(vault.join("02 经验与方法/技能/技能｜待合并技能.md")).unwrap();
+        assert!(drop_upd_txt.contains("password=<redacted>") && !drop_upd_txt.contains("RawSecret888"));
+
+        let merge_ok = crate::extract::SkillAction::Merge {
+            keep_id: "lmemory-auto-dup-cap".into(),
+            drop_ids: vec!["lmemory-auto-drop-cand".into()],
+            name: "测试去重坑点上限".into(),
+            use_when: "合并后保留完整验证步骤".into(),
+            steps: vec![],
+            pitfalls: vec![],
+            verify_cmd: String::new(),
+            reason: "clean merge".into(),
+        };
+        let rep_ok = apply_skill_actions(&vault, &[merge_ok], "", "", None, false);
+        assert_eq!(rep_ok.merged, 1);
+        let drop_after = fs::read_to_string(vault.join("02 经验与方法/技能/技能｜待合并技能.md")).unwrap();
+        assert!(drop_after.contains("status: superseded"), "clean merge must supersede drop_id: {drop_after}");
 
         let _ = fs::remove_dir_all(&base);
     }

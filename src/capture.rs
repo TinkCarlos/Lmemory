@@ -1,5 +1,5 @@
 use crate::canonical;
-use crate::config::{atomic_write, env_flag_on, expand_tilde, home_dir, project_root, sha256_hex, state_dir, try_acquire_named_lock, vault_path};
+use crate::config::{acquire_named_lock, atomic_write, env_flag_on, expand_tilde, home_dir, project_root, sha256_hex, state_dir, try_acquire_named_lock, vault_path};
 use crate::import;
 use crate::index;
 use crate::kb;
@@ -755,15 +755,68 @@ fn scan_agent_transcript(agent: &str, sid: &str, transcript: &Path) -> (Incremen
     (cur, nc)
 }
 
+fn capture_import_lock_name(agent: &str, sid: &str, ts: &str) -> String {
+    let key = if !sid.trim().is_empty() { sid.trim() } else { ts.trim() };
+    format!("capture-import-{agent}-{}", &sha256_hex(key.as_bytes())[..16])
+}
+
+fn capture_reflect_state_file(agent: &str, sid: &str, tf: &Path) -> PathBuf {
+    let key = if !sid.trim().is_empty() { sid.trim().to_string() } else { tf.to_string_lossy().into_owned() };
+    state_dir().join(format!("capture-reflect-{agent}-{}.json", &sha256_hex(key.as_bytes())[..16]))
+}
+
 pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
-    let (mut which, mut agent, mut vault_ov, mut i) = (String::new(), "claude".to_string(), vault_opt.map(Path::to_path_buf), 0);
+    let (mut which, mut agent, mut vault_ov, mut rest, mut i) = (String::new(), "claude".to_string(), vault_opt.map(Path::to_path_buf), Vec::new(), 0);
     while i < args.len() {
         match args[i].as_str() {
             "--agent" if i + 1 < args.len() => { if matches!(args[i + 1].as_str(), "claude" | "codex" | "cursor") { agent = args[i + 1].clone(); } i += 2; }
             "--vault" if i + 1 < args.len() => { vault_ov = Some(expand_tilde(&args[i + 1])); i += 2; }
-            s if !s.starts_with('-') && which.is_empty() => { which = s.into(); i += 1; }
-            _ => i += 1,
+            s if which.is_empty() && !s.starts_with('-') => { which = s.into(); i += 1; }
+            _ => { rest.push(args[i].clone()); i += 1; }
         }
+    }
+    if which == "import-bg" {
+        if rest.is_empty() || in_distill_env() || import::capture_disabled_by_env() || !consented() { return 0; }
+        let (tp, sid, cwd, trigger) = (
+            expand_tilde(&rest[0]),
+            rest.get(1).map(String::as_str).unwrap_or(""),
+            rest.get(2).map(String::as_str).unwrap_or(""),
+            rest.get(3).map(String::as_str).unwrap_or("end"),
+        );
+        if import::is_eval_or_temp_cwd(cwd) { return 0; }
+        let lock_name = capture_import_lock_name(&agent, sid, &rest[0]);
+        let Ok(Some(_bg_guard)) = (if trigger == "turn" {
+            try_acquire_named_lock(&lock_name)
+        } else {
+            acquire_named_lock(&lock_name).map(Some)
+        }) else { return 0; };
+        if tp.is_file() {
+            if let Some(v) = vault_ov.or_else(|| vault_path(None)).filter(|p| p.is_dir()) {
+                let (cid_o, cwd_o) = ((!sid.is_empty()).then_some(sid), (!cwd.is_empty()).then_some(cwd));
+                let sf = capture_reflect_state_file(&agent, sid, &tp);
+                if trigger == "turn" {
+                    let (do_reflect, turn_count, action_count) = import::inspect_session_for_throttle(&tp, Some(&agent))
+                        .map(|(asks, actions)| should_reflect_from_asks(&sf, &asks, actions))
+                        .unwrap_or((false, 0, 0));
+                    if do_reflect {
+                        if let Ok((_, _, _, dist_fail)) = import::import_single_file_reflect(&v, &tp, Some(&agent), cid_o, cwd_o) {
+                            if !dist_fail {
+                                record_reflect_state(&sf, turn_count, action_count);
+                            }
+                        }
+                    } else {
+                        let _ = import::import_single_file_local(&v, &tp, Some(&agent), cid_o, cwd_o);
+                    }
+                } else if let Ok((_, _, _, dist_fail)) = import::import_single_file_reflect(&v, &tp, Some(&agent), cid_o, cwd_o) {
+                    if !dist_fail {
+                        if let Some((asks, actions)) = import::inspect_session_for_throttle(&tp, Some(&agent)) {
+                            record_reflect_state(&sf, asks.len(), actions);
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
     }
     let emit_cursor = |w: &str, ag: &str| if ag == "cursor" { if w == "prompt" { println!(r#"{{"continue": true}}"#); } else if w == "turn" { println!("{{}}"); } };
     let mut raw_stdin = String::new(); let _ = io::stdin().read_to_string(&mut raw_stdin);
@@ -817,10 +870,22 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         }
         "turn" | "end" => {
             if let Some(ref v) = res_v { if !tstr.is_empty() && Path::new(&tstr).is_file() && consented() && !import::capture_disabled_by_env() && !import::is_eval_or_temp_cwd(&cwd) {
-                let (os, ot, oa) = (std::ffi::OsStr::new("import"), std::ffi::OsStr::new(&tstr), std::ffi::OsStr::new(&agent));
-                let mut a = vec![os, std::ffi::OsStr::new("--vault"), v.as_os_str(), std::ffi::OsStr::new("--file"), ot, std::ffi::OsStr::new("--agent"), oa];
-                if which == "turn" { a.push(std::ffi::OsStr::new("--local")); }
-                spawn_detached_args(&a);
+                let lock_name = capture_import_lock_name(&agent, &sid, &tstr);
+                let should_spawn = which != "turn" || !matches!(try_acquire_named_lock(&lock_name), Ok(None));
+                if should_spawn {
+                    let (oc, ov, oa, oib, ot, osid, ocwd, ow) = (
+                        std::ffi::OsStr::new("capture"),
+                        v.as_os_str(),
+                        std::ffi::OsStr::new(&agent),
+                        std::ffi::OsStr::new("import-bg"),
+                        std::ffi::OsStr::new(&tstr),
+                        std::ffi::OsStr::new(&sid),
+                        std::ffi::OsStr::new(&cwd),
+                        std::ffi::OsStr::new(&which),
+                    );
+                    let a = [oc, std::ffi::OsStr::new("--vault"), ov, std::ffi::OsStr::new("--agent"), oa, oib, ot, osid, ocwd, ow];
+                    spawn_detached_args(&a);
+                }
             } }
             emit_cursor(&which, &agent);
         }
@@ -911,9 +976,11 @@ fn agy_import_lock_name(cid: &str, ts: &str) -> String {
 }
 
 #[derive(Serialize, Deserialize, Default)]
-struct AgyReflectThrottleState {
+struct ReflectThrottleState {
     last_reflect_epoch: i64,
     last_reflect_turns: usize,
+    #[serde(default)]
+    last_reflect_actions: usize,
 }
 
 fn agy_reflect_state_file(cid: &str, tf: &Path) -> PathBuf {
@@ -921,27 +988,44 @@ fn agy_reflect_state_file(cid: &str, tf: &Path) -> PathBuf {
     agy_scan_state_file(cid).with_file_name(format!("agy-reflect-{}.json", &sha256_hex(key.as_bytes())[..16]))
 }
 
-fn should_reflect_on_agy_stop(cid: &str, tf: &Path) -> (bool, usize) {
-    let Some(asks) = import::inspect_antigravity_asks_for_throttle(tf) else { return (false, 0); };
+fn should_reflect_from_asks(sf: &Path, asks: &[String], action_count: usize) -> (bool, usize, usize) {
     let total = asks.len();
-    if total == 0 { return (false, 0); }
-    let sf = agy_reflect_state_file(cid, tf);
-    let st: AgyReflectThrottleState = fs::read_to_string(&sf).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    if total <= st.last_reflect_turns { return (false, total); }
-    if asks[st.last_reflect_turns..].iter().any(|a| crate::extract::detect_correction_cue(a).is_some()) {
-        return (true, total);
+    if total == 0 { return (false, 0, action_count); }
+    let st: ReflectThrottleState = fs::read_to_string(sf).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    if total <= st.last_reflect_turns && action_count <= st.last_reflect_actions { return (false, total, action_count); }
+    if total > st.last_reflect_turns && asks[st.last_reflect_turns..].iter().any(|a| crate::extract::detect_correction_cue(a).is_some()) {
+        return (true, total, action_count);
     }
+    let now = chrono::Utc::now().timestamp();
+    let elapsed = now - st.last_reflect_epoch;
     let min_turns: usize = env::var("LMEMORY_AGY_STOP_MIN_TURNS").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(4);
     let cooldown: i64 = env::var("LMEMORY_AGY_STOP_COOLDOWN_SECS").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(300);
-    let now = chrono::Utc::now().timestamp();
-    let due = (total - st.last_reflect_turns) >= min_turns && (now - st.last_reflect_epoch) >= cooldown;
-    (due, total)
+    if total.saturating_sub(st.last_reflect_turns) >= min_turns && elapsed >= cooldown {
+        return (true, total, action_count);
+    }
+    let min_actions: usize = env::var("LMEMORY_REFLECT_MIN_ACTIONS").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(5);
+    let action_cooldown: i64 = env::var("LMEMORY_REFLECT_ACTION_COOLDOWN_SECS").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(60);
+    let due_actions = action_count.saturating_sub(st.last_reflect_actions) >= min_actions
+        && (st.last_reflect_epoch == 0 || elapsed >= action_cooldown);
+    (due_actions, total, action_count)
 }
 
-fn record_agy_reflect_state(cid: &str, tf: &Path, turn_count: usize) {
-    let sf = agy_reflect_state_file(cid, tf);
-    let st = AgyReflectThrottleState { last_reflect_epoch: chrono::Utc::now().timestamp(), last_reflect_turns: turn_count };
-    if let Ok(js) = serde_json::to_string(&st) { let _ = atomic_write(&sf, js.as_bytes()); }
+fn record_reflect_state(sf: &Path, turn_count: usize, action_count: usize) {
+    let st = ReflectThrottleState {
+        last_reflect_epoch: chrono::Utc::now().timestamp(),
+        last_reflect_turns: turn_count,
+        last_reflect_actions: action_count,
+    };
+    if let Ok(js) = serde_json::to_string(&st) { let _ = atomic_write(sf, js.as_bytes()); }
+}
+
+fn should_reflect_on_agy_stop(cid: &str, tf: &Path) -> (bool, usize, usize) {
+    let Some((asks, actions)) = import::inspect_session_for_throttle(tf, Some("antigravity")) else { return (false, 0, 0); };
+    should_reflect_from_asks(&agy_reflect_state_file(cid, tf), &asks, actions)
+}
+
+fn record_agy_reflect_state(cid: &str, tf: &Path, turn_count: usize, action_count: usize) {
+    record_reflect_state(&agy_reflect_state_file(cid, tf), turn_count, action_count);
 }
 
 pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
@@ -967,11 +1051,11 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if let Some(v) = vault_ov.or_else(|| vault_path(None)).filter(|p| p.is_dir()) {
                 let (cid_o, cwd_o) = ((!cid.is_empty()).then_some(cid), (!cwd.is_empty()).then_some(cwd));
                 if trigger == "stop" {
-                    let (do_reflect, turn_count) = should_reflect_on_agy_stop(cid, &ftp);
+                    let (do_reflect, turn_count, action_count) = should_reflect_on_agy_stop(cid, &ftp);
                     if do_reflect {
                         if let Ok((_, _, _, dist_fail)) = import::import_single_file_reflect(&v, &ftp, Some("antigravity"), cid_o, cwd_o) {
                             if !dist_fail {
-                                record_agy_reflect_state(cid, &ftp, turn_count);
+                                record_agy_reflect_state(cid, &ftp, turn_count, action_count);
                             }
                         }
                     } else {
@@ -979,8 +1063,8 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                     }
                 } else if let Ok((_, _, _, dist_fail)) = import::import_single_file_reflect(&v, &ftp, Some("antigravity"), cid_o, cwd_o) {
                     if !dist_fail {
-                        if let Some(asks) = import::inspect_antigravity_asks_for_throttle(&ftp) {
-                            record_agy_reflect_state(cid, &ftp, asks.len());
+                        if let Some((asks, actions)) = import::inspect_session_for_throttle(&ftp, Some("antigravity")) {
+                            record_agy_reflect_state(cid, &ftp, asks.len(), actions);
                         }
                     }
                 }
@@ -1323,6 +1407,357 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         let st_txt = fs::read_to_string(&sf).expect("throttle state should exist after successful retry");
         assert!(st_txt.contains("\"last_reflect_turns\":1"), "st_txt={st_txt}");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn codex_capture_turn_throttles_normal_turns_reflects_on_correction_or_min_turns_and_end() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let _env_guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let tmp_dir = env::temp_dir().join(format!("lmemory-codex-throttle-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(7)));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let (state, cache, vault, sess_dir) = (
+            tmp_dir.join("state"), tmp_dir.join("cache"), tmp_dir.join("vault"), tmp_dir.join("codex-sessions"),
+        );
+        for d in [&state, &cache, &vault.join("05 时间日志/会话摘录"), &sess_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(state.join("import.json"), r#"{"consent":true,"distill":true}"#).unwrap();
+        let empty_keys = tmp_dir.join("empty.env");
+        fs::write(&empty_keys, "").unwrap();
+
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = srv.server_addr().to_ip().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let _srv = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok(mut req) = srv.recv() else { break; };
+                let mut _b = String::new();
+                let _ = req.as_reader().read_to_string(&mut _b);
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let resp = serde_json::json!({"choices":[{"message":{"content": r#"{"items":[],"skill_actions":[]}"#}}]}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(resp).with_status_code(200)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap()));
+            }
+        });
+
+        for &(k, _, _, _) in crate::llm::CHAT_SPECS { _env.remove(k); }
+        for k in ["LMEMORY_LEARN_CLI", "LMEMORY_WRITER", "LMEMORY_IN_DISTILL", "LMEMORY_NO_CAPTURE", "LMEMORY_NO_QUERY_LOG", "ZEROGROK_CHILD_RUN", "LMEMORY_SKILL_SYNC_DIRS"] { _env.remove(k); }
+        for (k, v) in [
+            ("LMEMORY_KEYS_ENV", empty_keys.to_string_lossy().into_owned()),
+            ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
+            ("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned()),
+            ("LMEMORY_HOST_CLI", "0".into()),
+            ("LMEMORY_KEYS", "1".into()),
+            ("OPENAI_API_KEY", "test-key".into()),
+            ("OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
+            ("LMEMORY_LEARN_MODEL", "mock-reflect".into()),
+            ("LMEMORY_EMBED", "0".into()),
+            ("LMEMORY_SESSION_REFLECT", "auto".into()),
+            ("LMEMORY_AUTO_SKILL_SYNC", "0".into()),
+        ] {
+            _env.set(k, v);
+        }
+
+        let sid = "01a2500d-1111-2222-3333-444444444444";
+        let tf = sess_dir.join(format!("rollout-2026-12-07T18-00-00-{sid}.jsonl"));
+        let tf_str = tf.to_string_lossy().to_string();
+        let write_codex = |path: &Path, sess_id: &str, pairs: &[(&str, &str)]| {
+            let mut rows = vec![serde_json::json!({
+                "timestamp": "2026-12-07T10:00:00Z",
+                "type": "session_meta",
+                "payload": {"id": sess_id, "cwd": "/work/demo"}
+            })];
+            for (idx, (ask, ans)) in pairs.iter().enumerate() {
+                let ts_u = format!("2026-12-07T10:{idx:02}:00Z");
+                let ts_a = format!("2026-12-07T10:{idx:02}:30Z");
+                rows.push(serde_json::json!({"timestamp": ts_u, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": ask}]}}));
+                rows.push(serde_json::json!({"timestamp": ts_a, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ans}]}}));
+            }
+            fs::write(path, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        };
+
+        // 1) Normal turn 1 -> local import only (0 LLM calls)
+        write_codex(&tf, sid, &[("查看当前数据库配置", "已核对连接参数。")]);
+        assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str.clone(), sid.into(), "/work/demo".into(), "turn".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read_dir(vault.join("05 时间日志/会话摘录")).unwrap().count(), 1);
+
+        // 2) Turn 2 has a correction cue -> reflects immediately (1 LLM call) & advances cursor
+        write_codex(&tf, sid, &[
+            ("查看当前数据库配置", "已核对连接参数。"),
+            ("改错了！不要修改全局配置，只改这一条只读连接", "已按要求只改当前只读连接。"),
+        ]);
+        assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str.clone(), sid.into(), "/work/demo".into(), "turn".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let sf = capture_reflect_state_file("codex", sid, &tf);
+        assert!(fs::read_to_string(&sf).unwrap().contains("\"last_reflect_turns\":2"));
+
+        // 3) Turn 3 normal turn within cooldown -> local only (still 1 LLM call)
+        write_codex(&tf, sid, &[
+            ("查看当前数据库配置", "已核对连接参数。"),
+            ("改错了！不要修改全局配置，只改这一条只读连接", "已按要求只改当前只读连接。"),
+            ("再查一下最新写入行数", "共 531,523 条。"),
+        ]);
+        assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str.clone(), sid.into(), "/work/demo".into(), "turn".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 4) end trigger reflects immediately even on normal turn (2 LLM calls)
+        assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str, sid.into(), "/work/demo".into(), "end".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(fs::read_to_string(&sf).unwrap().contains("\"last_reflect_turns\":3"));
+
+        // 5) Fresh normal session hits 4 turns -> turn 4 reflects automatically without correction cue (3 LLM calls)
+        let sid2 = "01a2500d-5555-6666-7777-888888888888";
+        let tf2 = sess_dir.join(format!("rollout-2026-12-07T18-10-00-{sid2}.jsonl"));
+        let tf2_str = tf2.to_string_lossy().to_string();
+        write_codex(&tf2, sid2, &[
+            ("第一步检查日志", "已检查。"),
+            ("第二步检查端口", "已检查。"),
+            ("第三步检查配置", "已检查。"),
+            ("第四步核对结果", "全部完成。"),
+        ]);
+        assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf2_str, sid2.into(), "/work/demo".into(), "turn".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let sf2 = capture_reflect_state_file("codex", sid2, &tf2);
+        assert!(fs::read_to_string(&sf2).unwrap().contains("\"last_reflect_turns\":4"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn codex_capture_turn_does_not_advance_throttle_state_on_distill_failure() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let _env_guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let tmp_dir = env::temp_dir().join(format!("lmemory-codex-fail-throttle-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(8)));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let (state, cache, vault, sess_dir) = (
+            tmp_dir.join("state"), tmp_dir.join("cache"), tmp_dir.join("vault"), tmp_dir.join("codex-sessions"),
+        );
+        for d in [&state, &cache, &vault.join("05 时间日志/会话摘录"), &sess_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(state.join("import.json"), r#"{"consent":true,"distill":true}"#).unwrap();
+        let empty_keys = tmp_dir.join("empty.env");
+        fs::write(&empty_keys, "").unwrap();
+
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = srv.server_addr().to_ip().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let _srv = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let Ok(mut req) = srv.recv() else { break; };
+                let mut _b = String::new();
+                let _ = req.as_reader().read_to_string(&mut _b);
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let (code, body) = if idx == 0 {
+                    (500u16, "upstream error".to_string())
+                } else {
+                    (200u16, serde_json::json!({"choices":[{"message":{"content": r#"{"items":[],"skill_actions":[]}"#}}]}).to_string())
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(code)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap()));
+            }
+        });
+
+        for &(k, _, _, _) in crate::llm::CHAT_SPECS { _env.remove(k); }
+        for k in ["LMEMORY_LEARN_CLI", "LMEMORY_WRITER", "LMEMORY_IN_DISTILL", "LMEMORY_NO_CAPTURE", "LMEMORY_NO_QUERY_LOG", "ZEROGROK_CHILD_RUN", "LMEMORY_SKILL_SYNC_DIRS"] { _env.remove(k); }
+        for (k, v) in [
+            ("LMEMORY_KEYS_ENV", empty_keys.to_string_lossy().into_owned()),
+            ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
+            ("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned()),
+            ("LMEMORY_HOST_CLI", "0".into()),
+            ("LMEMORY_KEYS", "1".into()),
+            ("OPENAI_API_KEY", "test-key".into()),
+            ("OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
+            ("LMEMORY_LEARN_MODEL", "mock-reflect".into()),
+            ("LMEMORY_EMBED", "0".into()),
+            ("LMEMORY_SESSION_REFLECT", "auto".into()),
+            ("LMEMORY_AUTO_SKILL_SYNC", "0".into()),
+        ] {
+            _env.set(k, v);
+        }
+
+        let sid = "01a2500d-9999-8888-7777-666666666666";
+        let tf = sess_dir.join(format!("rollout-2026-12-07T18-20-00-{sid}.jsonl"));
+        let tf_str = tf.to_string_lossy().to_string();
+        let rows = [
+            serde_json::json!({"timestamp":"2026-12-07T10:00:00Z","type":"session_meta","payload":{"id":sid,"cwd":"/work/demo"}}),
+            serde_json::json!({"timestamp":"2026-12-07T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"改错了！不要跳过验证直接提交"}]}}),
+            serde_json::json!({"timestamp":"2026-12-07T10:00:10Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已收到。"}]}}),
+        ];
+        fs::write(&tf, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let sf = capture_reflect_state_file("codex", sid, &tf);
+        assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str.clone(), sid.into(), "/work/demo".into(), "turn".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!sf.exists(), "codex throttle cursor must NOT advance when distill failed");
+
+        assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str, sid.into(), "/work/demo".into(), "turn".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let st_txt = fs::read_to_string(&sf).expect("codex throttle state should exist after successful retry");
+        assert!(st_txt.contains("\"last_reflect_turns\":1"), "st_txt={st_txt}");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn codex_capture_end_waits_for_inflight_turn_lock_and_ignores_agy_state_dir() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let _env_guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let tmp_dir = env::temp_dir().join(format!("lmemory-codex-end-lock-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(9)));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let (state, agy_state, cache, vault, sess_dir) = (
+            tmp_dir.join("state"), tmp_dir.join("agy-state"), tmp_dir.join("cache"), tmp_dir.join("vault"), tmp_dir.join("codex-sessions"),
+        );
+        for d in [&state, &agy_state, &cache, &vault.join("05 时间日志/会话摘录"), &sess_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(state.join("import.json"), r#"{"consent":true,"distill":true}"#).unwrap();
+        let empty_keys = tmp_dir.join("empty.env");
+        fs::write(&empty_keys, "").unwrap();
+
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = srv.server_addr().to_ip().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let _srv = std::thread::spawn(move || {
+            if let Ok(mut req) = srv.recv() {
+                let mut _b = String::new();
+                let _ = req.as_reader().read_to_string(&mut _b);
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let resp = serde_json::json!({"choices":[{"message":{"content": r#"{"items":[],"skill_actions":[]}"#}}]}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(resp).with_status_code(200)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap()));
+            }
+        });
+
+        for &(k, _, _, _) in crate::llm::CHAT_SPECS { _env.remove(k); }
+        for k in ["LMEMORY_LEARN_CLI", "LMEMORY_WRITER", "LMEMORY_IN_DISTILL", "LMEMORY_NO_CAPTURE", "LMEMORY_NO_QUERY_LOG", "ZEROGROK_CHILD_RUN", "LMEMORY_SKILL_SYNC_DIRS"] { _env.remove(k); }
+        for (k, v) in [
+            ("LMEMORY_KEYS_ENV", empty_keys.to_string_lossy().into_owned()),
+            ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
+            ("AGY_HOOK_STATE_DIR", agy_state.to_string_lossy().into_owned()),
+            ("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned()),
+            ("LMEMORY_HOST_CLI", "0".into()),
+            ("LMEMORY_KEYS", "1".into()),
+            ("OPENAI_API_KEY", "test-key".into()),
+            ("OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
+            ("LMEMORY_LEARN_MODEL", "mock-reflect".into()),
+            ("LMEMORY_EMBED", "0".into()),
+            ("LMEMORY_SESSION_REFLECT", "auto".into()),
+            ("LMEMORY_AUTO_SKILL_SYNC", "0".into()),
+        ] {
+            _env.set(k, v);
+        }
+
+        let sid = "01a2500d-7777-8888-9999-000000000001";
+        let tf = sess_dir.join(format!("rollout-2026-12-07T18-30-00-{sid}.jsonl"));
+        let tf_str = tf.to_string_lossy().to_string();
+        let rows = [
+            serde_json::json!({"timestamp":"2026-12-07T10:00:00Z","type":"session_meta","payload":{"id":sid,"cwd":"/work/demo"}}),
+            serde_json::json!({"timestamp":"2026-12-07T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"查一下日志"}]}}),
+            serde_json::json!({"timestamp":"2026-12-07T10:00:10Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已查完。"}]}}),
+        ];
+        fs::write(&tf, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let sf = capture_reflect_state_file("codex", sid, &tf);
+        assert!(sf.starts_with(&state), "capture_reflect_state_file must stay under state_dir, got {sf:?}");
+
+        // Hold lock briefly to simulate an in-flight `turn`, then release so `end` blocks and completes.
+        let lock_name = capture_import_lock_name("codex", sid, &tf_str);
+        let guard = acquire_named_lock(&lock_name).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(guard);
+        });
+
+        assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str, sid.into(), "/work/demo".into(), "end".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(sf.is_file(), "state file should be written in LMEMORY_STATE_DIR after end completes");
+        assert_eq!(fs::read_dir(&agy_state).unwrap().count(), 0, "AGY_HOOK_STATE_DIR must remain untouched");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn codex_capture_turn_reflects_single_turn_heavy_action_session() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let _env_guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let tmp_dir = env::temp_dir().join(format!("lmemory-codex-heavy-turn-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(12)));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let (state, cache, vault, sess_dir) = (
+            tmp_dir.join("state"), tmp_dir.join("cache"), tmp_dir.join("vault"), tmp_dir.join("codex-sessions"),
+        );
+        for d in [&state, &cache, &vault.join("05 时间日志/会话摘录"), &sess_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(state.join("import.json"), r#"{"consent":true,"distill":true}"#).unwrap();
+        let empty_keys = tmp_dir.join("empty.env");
+        fs::write(&empty_keys, "").unwrap();
+
+        let srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = srv.server_addr().to_ip().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let _srv = std::thread::spawn(move || {
+            if let Ok(mut req) = srv.recv() {
+                let mut _b = String::new();
+                let _ = req.as_reader().read_to_string(&mut _b);
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let resp = serde_json::json!({"choices":[{"message":{"content": r#"{"items":[],"skill_actions":[]}"#}}]}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(resp).with_status_code(200)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap()));
+            }
+        });
+
+        for &(k, _, _, _) in crate::llm::CHAT_SPECS { _env.remove(k); }
+        for k in ["LMEMORY_LEARN_CLI", "LMEMORY_WRITER", "LMEMORY_IN_DISTILL", "LMEMORY_NO_CAPTURE", "LMEMORY_NO_QUERY_LOG", "ZEROGROK_CHILD_RUN", "LMEMORY_SKILL_SYNC_DIRS"] { _env.remove(k); }
+        for (k, v) in [
+            ("LMEMORY_KEYS_ENV", empty_keys.to_string_lossy().into_owned()),
+            ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
+            ("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned()),
+            ("LMEMORY_HOST_CLI", "0".into()),
+            ("LMEMORY_KEYS", "1".into()),
+            ("OPENAI_API_KEY", "test-key".into()),
+            ("OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1")),
+            ("LMEMORY_LEARN_MODEL", "mock-reflect".into()),
+            ("LMEMORY_EMBED", "0".into()),
+            ("LMEMORY_SESSION_REFLECT", "auto".into()),
+            ("LMEMORY_AUTO_SKILL_SYNC", "0".into()),
+        ] {
+            _env.set(k, v);
+        }
+
+        let sid = "01a24f86-aaaa-bbbb-cccc-111111111111";
+        let tf = sess_dir.join(format!("rollout-2026-12-07T16-01-54-{sid}.jsonl"));
+        let tf_str = tf.to_string_lossy().to_string();
+        let mut rows = vec![
+            serde_json::json!({"timestamp":"2026-12-07T08:01:54Z","type":"session_meta","payload":{"id":sid,"cwd":"/work/demo"}}),
+            serde_json::json!({"timestamp":"2026-12-07T08:01:55Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"查一下微信后台推广状态"}]}}),
+        ];
+        for i in 1..=5 {
+            rows.push(serde_json::json!({
+                "timestamp":"2026-12-07T08:02:00Z",
+                "type":"response_item",
+                "payload":{"type":"custom_tool_call","name":"js","input": serde_json::json!({"title": format!("步骤{i} 点击菜单"), "code": "await app.click(1);"}).to_string()}
+            }));
+        }
+        rows.push(serde_json::json!({"timestamp":"2026-12-07T08:03:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已查完。"}]}}));
+        fs::write(&tf, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str, sid.into(), "/work/demo".into(), "turn".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "1-turn session with >=5 actions must reflect on turn hook");
+        let sf = capture_reflect_state_file("codex", sid, &tf);
+        let st_txt = fs::read_to_string(&sf).unwrap();
+        assert!(st_txt.contains("\"last_reflect_turns\":1") && st_txt.contains("\"last_reflect_actions\":5"), "st_txt={st_txt}");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

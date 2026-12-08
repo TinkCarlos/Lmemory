@@ -118,6 +118,7 @@ pub struct RawTurnRef<'a> {
     pub hm: &'a str,
     pub ask: &'a str,
     pub answer: &'a str,
+    pub actions: &'a [String],
 }
 
 /// Multilingual structural guardrail cue detector across 14+ major language families (excludes ordinary one-off edits like "改成 admin123").
@@ -183,6 +184,9 @@ static AI_BAD_ADVICE_RE: Lazy<Regex> = Lazy::new(|| {
 });
 static GLOBAL_LEAK_PATH_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"(?i)(?:/Users/[^\s`'"）)]+|/home/[^\s`'"）)]+|[A-Z]:\\[^\s`'"）)]+|~/[^\s`'"）)]+|\b(?:src|scripts|tests|extras|bin|docs|bench)/[A-Za-z0-9_./-]+\.[a-z0-9]{1,5}\b)"#).unwrap()
+});
+static DESKTOP_APP_PATH_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?i)(?:~/Library/|~/\.config/|~/\.dbeaver|/Applications/|/Users/[^/\s`'"）)]+/Library/|/Users/[^/\s`'"）)]+/\.config/|/Users/[^/\s`'"）)]+/\.codex/|/Users/[^/\s`'"）)]+/\.dbeaver|/home/[^/\s`'"）)]+/\.config/|/home/[^/\s`'"）)]+/\.dbeaver)"#).unwrap()
 });
 
 static PENDING_CAND_ZH_RE: Lazy<Regex> = Lazy::new(|| {
@@ -271,6 +275,13 @@ pub fn has_project_specific_leak(text: &str, project_name: &str) -> bool {
         return lower.contains(&needle);
     }
     false
+}
+
+/// Skill scope leak check: allows cross-project desktop/user-app paths (e.g. `~/Library/...`, `/Applications/...`, `~/.config/...`)
+/// as `global` unless the skill mentions repo-local paths (`/Users/.../projects/...`, `src/...`) or `project_name`.
+pub fn has_skill_project_leak(text: &str, project_name: &str) -> bool {
+    let scrubbed = DESKTOP_APP_PATH_RE.replace_all(text, "<app-path>/");
+    has_project_specific_leak(&scrubbed, project_name)
 }
 
 /// Detect a correction/prohibition/override cue in ANY language while rejecting questions & self-corrections.
@@ -434,11 +445,25 @@ pub fn reflect_from_turns_llm(
         start_idx = idx;
         while idx < turns.len() {
             let t = &turns[idx];
+            let act_block = if t.actions.is_empty() {
+                String::new()
+            } else {
+                let mut acc = String::new();
+                for a in t.actions {
+                    let line = format!("  - {}\n", crate::redact::redact_secrets_always(a));
+                    if acc.chars().count() + line.chars().count() > 1400 {
+                        break;
+                    }
+                    acc.push_str(&line);
+                }
+                if acc.is_empty() { String::new() } else { format!("Actions:\n{acc}") }
+            };
             let block = format!(
-                "[Turn {} @ {}]\nUser: {}\nAgent: {}\n\n",
+                "[Turn {} @ {}]\nUser: {}\n{}Agent: {}\n\n",
                 idx + 1,
                 t.hm,
                 redact(t.ask.trim()),
+                act_block,
                 redact(t.answer.trim())
             );
             if !chunk.is_empty() && chunk.chars().count() + block.chars().count() > SEG_CHARS {
@@ -466,17 +491,28 @@ pub fn reflect_from_turns_llm(
              1. `items`:\n\
                 - `decision` / `fact` / `preference` / `correction`: concrete choices, settled configs, preferences, intra-session overrides (`old_value` -> `value`).\n\
                 - `guardrail`: concise 1-2 sentence (<=120 chars) red-line anti-mistake rules (`wrong_edit` | `bad_advice` | `missing_test` | `better_practice` | `process_rule`). Skip if already covered in Existing active guardrails below.\n\
-             2. `skill_actions` (ONLY for reusable multi-step procedures >=2 steps with concrete commands/checks; never turn single-sentence rules or scheduled SOP prompt checklists into skills):\n\
+             2. `skill_actions` (Balanced mode — extract reusable multi-step workflows >=2 concrete steps so future sessions can replay directly without re-analyzing configs or UIs):\n\
+                Eligible skill types:\n\
+                (a) CLI / build / deploy / validation procedures with concrete commands and checks;\n\
+                (b) Environment / database / tunnel / service configuration & usage runbooks (mine `Actions:` and `Agent:` for exact config file paths, tunnel/port setup, non-secret driver/connection properties, read-only vs write rules, and verification queries/commands; replace any real password/token/key with `<DB_PASSWORD>` or `<API_TOKEN>`, NEVER copy raw passwords);\n\
+                (c) Desktop software & browser operation workflows (capture target app name or portal URL, network/login prerequisites, concrete navigation path / UI labels / selectors / `ego-browser` or `cua-driver` actions, and observable completion checks).\n\
+                Precision & deduplication rules:\n\
+                - Base deduplication ONLY on the \"Existing managed auto-skills\" list provided below—IGNORE any skills or memories loaded by your own CLI host environment.\n\
+                - If an existing skill listed below covers the same software, portal, or database ONLY at a high level and misses concrete config file paths, host/port mappings, UI navigation labels, selectors, or commands observed in `Actions:`, DO NOT emit `noop`—emit `update` (or `create` if not listed below) with the complete executable steps.\n\
+                - Skip pure Q&A, static code/API explanations, one-off lookups without a reusable workflow, trivial single-step actions, and scheduled cron SOP checklists.\n\
+                - Do NOT synthesize `skill_actions` from pure Q&A or static code/API explanations when no operational workflow (config change, desktop/browser UI steps, or command execution/verification) was actually executed in the session—record API/code facts in `items` only and emit `noop` for `skill_actions`.\n\
+                - Prefer `update` or `merge` when an existing auto-skill listed below already targets the same software, portal, or database connection instead of creating duplicates.\n\
+                Actions:\n\
                 - `noop`: {{\"action\":\"noop\",\"reason\":\"...\"}} when existing skills cover it or nothing procedural is worth saving.\n\
-                - `create`: {{\"action\":\"create\",\"slug\":\"lmemory-auto-...\",\"name\":\"...\",\"scope\":\"project|global\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"confidence\":\"high|medium\"}} (use `high` only when verified end-to-end in session).\n\
-                - `update`: {{\"action\":\"update\",\"skill_id\":\"S... or lmemory-auto-...\",\"name\":\"...\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"reason\":\"...\",\"promote\":true|false}} when an existing auto-skill needs new pitfalls, fixed commands, or promotion.\n\
+                - `create`: {{\"action\":\"create\",\"slug\":\"lmemory-auto-...\",\"name\":\"...\",\"scope\":\"project|global\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"confidence\":\"high|medium\"}} (use `high` ONLY when executed and verified end-to-end in session; otherwise `medium`).\n\
+                - `update`: {{\"action\":\"update\",\"skill_id\":\"S... or lmemory-auto-...\",\"name\":\"...\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"reason\":\"...\",\"promote\":true|false}} when an existing auto-skill needs new steps, pitfalls, fixed commands, or promotion.\n\
                 - `merge`: {{\"action\":\"merge\",\"keep_id\":\"S...\",\"drop_ids\":[\"S...\"],\"name\":\"...\",\"use_when\":\"...\",\"steps\":[\"...\"],\"pitfalls\":[\"...\"],\"verify_cmd\":\"...\",\"reason\":\"...\"}} when two existing auto-skills overlap.\n\
                 - `retire`: {{\"action\":\"retire\",\"skill_id\":\"S...\",\"reason\":\"...\"}} when an existing auto-skill is obsolete, wrong, or superseded.\n\
              CRITICAL filters & scope rules:\n\
              - Exclude recurring scheduled/cron SOP checklists from Turn 1 prompts unless the user corrected a mistake.\n\
-             - `\"global\"` MUST NOT mention project-specific paths (`/Users/...`, `src/...`), repo names, or project-only files; default conservatively to `\"project\"` whenever uncertain.\n\
-             - Output `{{\"items\":[],\"skill_actions\":[]}}` for chitchat or one-off Q&A.\n\
-             - Preserve original language & exact commands/paths/identifiers. Output ONLY valid JSON: {{\"items\":[{{\"kind\":\"decision|fact|preference|correction|guardrail\",\"scope\":\"project|global\",\"entity\":\"...\",\"slot\":\"...\",\"value\":\"...\",\"old_value\":\"...\",\"when\":\"...\",\"category\":\"wrong_edit|bad_advice|missing_test|better_practice|process_rule\",\"ts\":\"HH:MM\",\"turn_idx\":1,\"aliases\":\"...\"}}],\"skill_actions\":[...]}}.\n\n\
+             - Use `\"global\"` for cross-project desktop software/browser workflows that do not reference project-specific repos or project names; use `\"project\"` for project-specific databases, services, or repos (default to `\"project\"` when uncertain).\n\
+             - Output `{{\"items\":[],\"skill_actions\":[]}}` for chitchat or pure Q&A.\n\
+             - Preserve original language & exact commands/paths/URLs/UI labels/identifiers. Output ONLY valid JSON: {{\"items\":[{{\"kind\":\"decision|fact|preference|correction|guardrail\",\"scope\":\"project|global\",\"entity\":\"...\",\"slot\":\"...\",\"value\":\"...\",\"old_value\":\"...\",\"when\":\"...\",\"category\":\"wrong_edit|bad_advice|missing_test|better_practice|process_rule\",\"ts\":\"HH:MM\",\"turn_idx\":1,\"aliases\":\"...\"}}],\"skill_actions\":[...]}}.\n\n\
              Existing active guardrails (avoid duplicates):\n{}\n\nExisting managed auto-skills (update/merge/retire instead of duplicating):\n{}\n\nPrior state:\n{}\n\nSegment (turns {}..{}):\n{}",
             if project.is_empty() { "general" } else { project },
             guard_ctx,
@@ -510,7 +546,7 @@ pub fn reflect_from_turns_llm(
                                 }
                                 let sc_g = scope.trim().eq_ignore_ascii_case("global");
                                 let comb = format!("{name} {use_when} {} {} {verify_cmd}", steps.join(" "), pitfalls.join(" "));
-                                *scope = if sc_g && !has_project_specific_leak(&comb, project) { "global".into() } else { "project".into() };
+                                *scope = if sc_g && !has_skill_project_leak(&comb, project) { "global".into() } else { "project".into() };
                                 let fb_id = format!("S{}", &crate::config::sha256_hex(format!("{}|{}", name.trim(), use_when.trim()).as_bytes())[..4]);
                                 *slug = crate::ops::normalize_auto_slug(slug, name, &fb_id);
                             }

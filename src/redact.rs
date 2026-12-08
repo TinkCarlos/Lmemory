@@ -65,9 +65,19 @@ pub fn is_secret_page(canon_rel: &str, meta: &BTreeMap<String, String>) -> bool 
     false
 }
 
-pub fn redact(text: &str) -> String {
-    if !redact_enabled() || text.is_empty() {
-        return text.to_string();
+fn is_secret_placeholder(v: &str) -> bool {
+    v.starts_with("YOUR_")
+        || v.starts_with("CHANGE")
+        || v.starts_with('<')
+        || v.starts_with('$')
+        || v.starts_with('{')
+        || v.starts_with("***")
+}
+
+/// Always mask high-confidence credentials regardless of `LMEMORY_REDACT`, while preserving placeholders (`<DB_PASSWORD>`, `${TOKEN}`, etc.).
+pub fn redact_secrets_always(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
     }
     let mut out = KNOWN_KEYS_RE.replace_all(text, "<redacted>").into_owned();
     out = BEARER_RE
@@ -77,12 +87,17 @@ pub fn redact(text: &str) -> String {
         .replace_all(&out, "${1}<redacted>")
         .into_owned();
     out = QUERY_SECRET_RE
-        .replace_all(&out, "${1}<redacted>")
+        .replace_all(&out, |caps: &Captures| {
+            if is_secret_placeholder(&caps[2]) {
+                caps[0].to_string()
+            } else {
+                format!("{}<redacted>", &caps[1])
+            }
+        })
         .into_owned();
     out = ASSIGN_SECRET_RE
         .replace_all(&out, |caps: &Captures| {
-            let v = &caps[2];
-            if v.starts_with("YOUR_") || v.starts_with("CHANGE") || v.starts_with('<') {
+            if is_secret_placeholder(&caps[2]) {
                 caps[0].to_string()
             } else {
                 format!("{}<redacted>", &caps[1])
@@ -90,6 +105,32 @@ pub fn redact(text: &str) -> String {
         })
         .into_owned();
     out
+}
+
+/// Return true only if `text` still contains an unredacted raw secret value (never triggers on placeholders or benign long IDs).
+pub fn contains_raw_secret(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if KNOWN_KEYS_RE.is_match(text) || BEARER_RE.is_match(text) || BASIC_RE.is_match(text) {
+        return true;
+    }
+    if QUERY_SECRET_RE
+        .captures_iter(text)
+        .any(|c| !is_secret_placeholder(&c[2]))
+    {
+        return true;
+    }
+    ASSIGN_SECRET_RE
+        .captures_iter(text)
+        .any(|c| !is_secret_placeholder(&c[2]))
+}
+
+pub fn redact(text: &str) -> String {
+    if !redact_enabled() || text.is_empty() {
+        return text.to_string();
+    }
+    redact_secrets_always(text)
 }
 
 // --- Symmetrical IDE / Harness Wrapper Stripping & Machine Noise Detection ---
@@ -217,5 +258,35 @@ pub(crate) fn force_init_regexes() {
         &*MACHINE_NOISE_HEAD_RE,
     ] {
         let _ = re.as_str();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn always_redacts_real_secrets_while_preserving_placeholders_and_db_props() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        _env.remove("LMEMORY_REDACT");
+
+        let raw = "OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456 password=SuperSecret123!";
+        // Default redact() respects local-first LMEMORY_REDACT=0
+        assert_eq!(redact(raw), raw);
+
+        // redact_secrets_always() masks raw credentials even when LMEMORY_REDACT is unset
+        let masked = redact_secrets_always(raw);
+        assert!(!masked.contains("sk-proj-1234567890"), "masked={masked}");
+        assert!(!masked.contains("eyJhbGciOiJIUzI1NiJ9"), "masked={masked}");
+        assert!(!masked.contains("SuperSecret123!"), "masked={masked}");
+        assert!(masked.contains("<redacted>"), "masked={masked}");
+        assert!(!contains_raw_secret(&masked), "masked still flagged: {masked}");
+
+        // Placeholders, non-secret DB properties, and benign long IDs survive cleanly
+        let safe = "连接设置 allowPublicKeyRetrieval=true，密码填 <DB_PASSWORD>，Token 用 ${API_KEY}，ID 为 stiker_179662691956b525b1a0e417b5";
+        assert_eq!(redact_secrets_always(safe), safe);
+        assert!(!contains_raw_secret(safe));
+        assert!(contains_raw_secret("password=RealPass999"));
     }
 }

@@ -1,6 +1,6 @@
 use crate::config::{acquire_named_lock, atomic_write, expand_tilde, home_dir, project_root, state_dir};
 use crate::markdown::{parse_page_turns, split_frontmatter};
-use crate::redact::{human_words, is_machine_noise, redact, unwrap_user_text};
+use crate::redact::{human_words, is_machine_noise, redact, redact_secrets_always, unwrap_user_text};
 use crate::zones;
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone, Utc};
 use once_cell::sync::Lazy;
@@ -27,6 +27,13 @@ static UNSAFE_FNAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"[\\/:*?"<>|#^\[
 static CURSOR_QUERY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<user_query>\s*(.*?)\s*</user_query>").unwrap());
 static CURSOR_TIME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)<timestamp>\s*(?:[a-z]+,\s*)?([a-z]{3,9})\s+(\d{1,2}),\s*(\d{4}),\s*(\d{1,2}):(\d{2})\s*(AM|PM)?\s*\(UTC([+-])(\d{1,2})(?::(\d{2}))?\)\s*</timestamp>").unwrap());
 static EXT_TOOL_CALL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)\[external_agent_tool_call:[^\]]*\].*?\[/external_agent_tool_call\]").unwrap());
+static EXEC_JS_CMD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"tools\.exec_command\(\s*\{\s*cmd\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`)"#).unwrap());
+static JS_GET_APP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"getApp\(\s*['"]([^'"]+)['"]\s*\)"#).unwrap());
+static URL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"https?://[^\s"'`<>)]+"#).unwrap());
+static EGO_OP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?s)(?:taskSpace|page\.(?:goto|click|fill|type|selectOption|setInputFiles|waitForSelector|waitForURL))\(\s*(?:'([^']{1,140})'|"([^"]{1,140})"|`([^`]{1,140})`)"#).unwrap());
+static EGO_LABEL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"label\s*:\s*['"]([^'"]{1,80})['"]"#).unwrap());
+
+const MAX_ACTIONS_PER_TURN: usize = 16;
 
 pub fn has_no_capture_marker(text: &str) -> bool { NO_CAPTURE_RE.is_match(text) }
 fn emit_progress(msg: &str) { if env::var("LMEMORY_PROGRESS").ok().as_deref() == Some("1") { eprintln!("[progress] {msg}"); } }
@@ -62,7 +69,7 @@ pub fn load_import_state() -> ImportState { fs::read_to_string(state_dir().join(
 pub fn save_import_state(st: &ImportState) { if let Ok(js) = serde_json::to_string_pretty(st) { let _ = atomic_write(&state_dir().join("import.json"), js.as_bytes()); } }
 
 #[derive(Debug, Clone)]
-pub struct RawTurn { pub ts: String, pub day: NaiveDate, pub hm: String, pub ask: String, pub answer: String }
+pub struct RawTurn { pub ts: String, pub day: NaiveDate, pub hm: String, pub ask: String, pub answer: String, pub actions: Vec<String> }
 #[derive(Debug, Clone)]
 struct RawSession { agent: String, project_hint: String, session_id: String, cwd: String, custom_title: String, turns: Vec<RawTurn>, nocapture: bool }
 struct DistillGuardrail { when: String, wrong: String, rule: String, scope: String, category: String }
@@ -121,6 +128,193 @@ fn find_zstd_bin() -> Option<&'static str> {
     ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"].into_iter().find(|p| Path::new(p).is_file()).or(Some("zstd"))
 }
 
+fn push_turn_action(actions: &mut Vec<String>, summary: Option<String>) {
+    let Some(s) = summary.map(|x| x.trim().to_string()).filter(|x| !x.is_empty()) else { return; };
+    if actions.iter().any(|existing| existing == &s) { return; }
+    if actions.len() >= MAX_ACTIONS_PER_TURN {
+        // Keep the first 8 setup/entry actions and slide a window over the latest 8 actions.
+        actions.remove(8);
+    }
+    actions.push(s);
+}
+
+fn is_high_signal_config_path(p: &str) -> bool {
+    let l = p.to_lowercase();
+    ["data-sources.json", ".dbeaver", "hooks.json", "launchagents", ".plist", "jenkins", "docker-compose", "nginx", "my.cnf", "config.toml", "settings.json", ".sql", ".env", "systemd", ".service"]
+        .iter().any(|k| l.contains(k))
+}
+
+fn is_high_signal_shell_cmd(cmd: &str) -> bool {
+    let l = cmd.to_lowercase();
+    let trimmed = l.trim();
+    if trimmed.is_empty() || trimmed.starts_with("cat ") || trimmed.starts_with("nl ") || trimmed.starts_with("head ")
+        || trimmed.starts_with("tail ") || trimmed.starts_with("wc ") || trimmed.starts_with("pwd") || trimmed.starts_with("ls ")
+        || trimmed.starts_with("which ") || trimmed.starts_with("command -v ") || trimmed.starts_with("echo ")
+        || trimmed.starts_with("ego-browser skill")
+    {
+        return false;
+    }
+    if trimmed.starts_with("sed -n ") && !is_high_signal_config_path(trimmed) {
+        return false;
+    }
+    let has_real_op = [
+        "ego-browser", "dbeaver", "data-sources.json", "xterminal", "mysql", "psql", "sqlite", "allowpublickeyretrieval",
+        "lsof ", "nc ", "ssh ", "scutil", "launchctl", "plutil", "docker", "kubectl", "jenkins", "curl ", "http.server",
+        "python3 ", "node ", "npm ", "pnpm ", "cargo ", "agy ", "git commit", "git push", "git merge", "git rebase",
+        "git tag", "git worktree", "chmod ", "cp ", "mv ", "mkdir ", "sed -i", "tee ",
+    ].iter().any(|k| l.contains(k)) || is_high_signal_config_path(trimmed);
+    if !has_real_op {
+        return false;
+    }
+    if ["rg ", "grep ", "git status", "git diff", "git log", "git rev-parse", "git show"]
+        .iter().any(|p| trimmed.starts_with(p))
+    {
+        return [
+            "ego-browser", "dbeaver", "data-sources.json", "xterminal", "mysql", "psql", "launchctl",
+            "docker", "kubectl", "jenkins", "ssh ", "curl ", "sed -i", "tee ",
+        ].iter().any(|k| l.contains(k));
+    }
+    true
+}
+
+fn summarize_ego_browser_cmd(cmd: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for c in URL_RE.find_iter(cmd).take(2) {
+        let u = clean_trunc(c.as_str(), 90);
+        if !parts.contains(&u) { parts.push(u); }
+    }
+    for cap in EGO_OP_RE.captures_iter(cmd).take(6) {
+        if let Some(m) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
+            let tok = clean_trunc(m.as_str(), 70);
+            if !tok.is_empty() && !parts.contains(&tok) { parts.push(tok); }
+        }
+    }
+    for cap in EGO_LABEL_RE.captures_iter(cmd).take(4) {
+        let lbl = clean_trunc(&cap[1], 50);
+        if !lbl.is_empty() && !parts.contains(&lbl) { parts.push(lbl); }
+    }
+    let body = if parts.is_empty() { clean_trunc(cmd, 160) } else { clean_trunc(&parts.join(" | "), 180) };
+    format!("browser[ego-browser]: {}", redact_secrets_always(&body))
+}
+
+fn extract_shell_commands(raw_args: &str) -> Vec<String> {
+    if let Ok(v) = serde_json::from_str::<Value>(raw_args) {
+        for k in ["cmd", "CommandLine", "command", "script"] {
+            if let Some(s) = v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return vec![s.to_string()];
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for cap in EXEC_JS_CMD_RE.captures_iter(raw_args) {
+        if let Some(m) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
+            let s = m.as_str().replace("\\n", " ").replace("\\\"", "\"");
+            if !s.trim().is_empty() { out.push(s); }
+        }
+    }
+    if out.is_empty() && !raw_args.contains("write_stdin") && raw_args.contains("tools.") {
+        for m in URL_RE.find_iter(raw_args).take(2) {
+            out.push(format!("open {}", m.as_str()));
+        }
+    }
+    out
+}
+
+pub(crate) fn summarize_tool_action(tool_name: &str, raw_args: &str) -> Option<String> {
+    let tool = tool_name.trim().to_lowercase();
+    if tool.is_empty()
+        || tool.contains("lmemory_")
+        || matches!(tool.as_str(), "wait" | "write_stdin" | "update_running_summary" | "update_focus" | "update_steps" | "list_dir" | "glob" | "manage_subagents" | "manage_task" | "search_web")
+        || tool.starts_with("codegraph_")
+        || tool.contains("batch_search")
+        || tool.contains("quick_outline")
+        || tool.contains("read_slices")
+    {
+        return None;
+    }
+
+    let parsed = serde_json::from_str::<Value>(raw_args).ok();
+    if matches!(tool.as_str(), "read_file" | "view_file" | "open_file") {
+        let path = parsed.as_ref().and_then(|v| v.get("Path").or_else(|| v.get("path")).or_else(|| v.get("file_path")).and_then(Value::as_str)).unwrap_or("");
+        return is_high_signal_config_path(path).then(|| format!("read: {}", clean_trunc(&redact_secrets_always(path), 140)));
+    }
+
+    if tool == "js" || tool.ends_with("__js") {
+        let title = parsed.as_ref().and_then(|v| v.get("title").and_then(Value::as_str)).unwrap_or("").trim();
+        let code = parsed.as_ref().and_then(|v| v.get("code").and_then(Value::as_str)).unwrap_or(raw_args);
+        let has_ui_mut = ["click(", "paste(", "type", "press", "hotkey", "performsecondaryaction", "setvalue", "getapp(", "dblclick"]
+            .iter().any(|k| code.to_lowercase().contains(k));
+        if title.is_empty() && !has_ui_mut {
+            return None;
+        }
+        let app = JS_GET_APP_RE.captures(code).map(|c| c[1].to_string()).unwrap_or_else(|| "desktop".into());
+        let mut details = Vec::new();
+        if !title.is_empty() { details.push(clean_trunc(title, 90)); }
+        for m in URL_RE.find_iter(code).take(1) { details.push(clean_trunc(m.as_str(), 80)); }
+        let safe_code = redact_secrets_always(code);
+        if details.is_empty() {
+            details.push(clean_trunc(&safe_code, 140));
+        } else if !code.to_lowercase().contains("existingsecret") && !code.to_lowercase().contains("password") {
+            if let Some(p_idx) = safe_code.find("paste(") {
+                let frag = clean_trunc(&safe_code[p_idx..], 70);
+                if !frag.is_empty() { details.push(frag); }
+            }
+        }
+        return Some(format!("gui[{app}]: {}", redact_secrets_always(&details.join(" | "))));
+    }
+
+    if matches!(tool.as_str(), "click" | "double_click" | "right_click" | "type_text" | "press_key" | "hotkey" | "launch_app" | "invoke_menu" | "set_value" | "drag")
+        || tool.contains("cua-driver")
+    {
+        let summary = parsed.as_ref().map(|v| {
+            ["app", "appName", "menu", "menuPath", "label", "target", "keys", "text", "value"]
+                .iter().filter_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+                .map(|s| clean_trunc(s, 70)).collect::<Vec<_>>().join(" | ")
+        }).filter(|s| !s.is_empty()).unwrap_or_else(|| clean_trunc(raw_args, 140));
+        return Some(format!("gui[{tool}]: {}", redact_secrets_always(&summary)));
+    }
+
+    if tool.starts_with("browser_") || tool.starts_with("playwright_") || tool.contains("ego_browser") {
+        let summary = parsed.as_ref().map(|v| {
+            ["url", "selector", "label", "text", "value", "action"]
+                .iter().filter_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+                .map(|s| clean_trunc(s, 80)).collect::<Vec<_>>().join(" | ")
+        }).filter(|s| !s.is_empty()).unwrap_or_else(|| clean_trunc(raw_args, 140));
+        return Some(format!("browser[{tool}]: {}", redact_secrets_always(&summary)));
+    }
+
+    if matches!(tool.as_str(), "edit_file" | "write_file" | "apply_patch" | "fast_apply_edits" | "edit" | "write") {
+        let path = parsed.as_ref().and_then(|v| {
+            v.get("Path").or_else(|| v.get("path")).or_else(|| v.get("file_path")).or_else(|| v.get("target_file")).and_then(Value::as_str).map(String::from)
+                .or_else(|| v.get("edits").and_then(Value::as_array).map(|arr| {
+                    arr.iter().filter_map(|e| e.get("path").and_then(Value::as_str)).take(3).collect::<Vec<_>>().join(", ")
+                }))
+        }).unwrap_or_else(|| clean_trunc(raw_args, 120));
+        if path.contains(".closed-loop/") { return None; }
+        return (!path.trim().is_empty()).then(|| format!("edit: {}", clean_trunc(&redact_secrets_always(&path), 160)));
+    }
+
+    if matches!(tool.as_str(), "exec" | "exec_command" | "run_command" | "bash" | "shell_command" | "codemode") {
+        let cmds = extract_shell_commands(raw_args);
+        let mut kept = Vec::new();
+        for c in cmds {
+            if c.contains("ego-browser") && c.contains("nodejs") {
+                kept.push(summarize_ego_browser_cmd(&c));
+            } else if is_high_signal_shell_cmd(&c) {
+                kept.push(format!("cmd: {}", clean_trunc(&redact_secrets_always(&c), 170)));
+            }
+        }
+        return (!kept.is_empty()).then(|| clean_trunc(&kept.join(" ; "), 200));
+    }
+
+    if tool.contains("web__run") {
+        let urls: Vec<String> = URL_RE.find_iter(raw_args).take(2).map(|m| clean_trunc(m.as_str(), 100)).collect();
+        return (!urls.is_empty()).then(|| format!("web: {}", redact_secrets_always(&urls.join(", "))));
+    }
+
+    None
+}
+
 fn read_codex_transcript(path: &Path) -> Option<RawSession> {
     if path.components().any(|c| c.as_os_str() == "subagents") { return None; }
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -145,7 +339,20 @@ fn read_codex_transcript(path: &Path) -> Option<RawSession> {
             if pl.get("originator").and_then(|x| x.as_str()).is_some_and(|o| o.contains("exec")) || cwd.contains("lmemory-llm-") || cwd.contains("/T/tmp") { drop_s = true; break; }
             continue;
         }
-        if typ != "response_item" || pl.get("type").and_then(|x| x.as_str()) != Some("message") { continue; }
+        if typ != "response_item" { continue; }
+        let item_type = pl.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if matches!(item_type, "function_call" | "custom_tool_call" | "mcp_tool_call") {
+            if let Some(ref mut t) = cur {
+                let tname = pl.get("name").or_else(|| pl.get("tool")).and_then(|x| x.as_str()).unwrap_or(item_type);
+                let raw_args = pl.get("arguments").or_else(|| pl.get("input")).map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                }).unwrap_or_default();
+                push_turn_action(&mut t.actions, summarize_tool_action(tname, &raw_args));
+            }
+            continue;
+        }
+        if item_type != "message" { continue; }
         let (role, ts) = (pl.get("role").and_then(|x| x.as_str()).unwrap_or(""), d["timestamp"].as_str().unwrap_or("").to_string());
         if role == "user" {
             let Some(c) = pl.get("content") else { continue; };
@@ -155,7 +362,7 @@ fn read_codex_transcript(path: &Path) -> Option<RawSession> {
                 if let Some(p) = cur.take() { if !p.ask.is_empty() { turns.push(p); } }
                 cur_fin = false;
                 let (day, hm) = parse_ts_local(&ts, fb_day);
-                cur = Some(RawTurn { ts, day, hm, ask: asks.join("\n"), answer: String::new() });
+                cur = Some(RawTurn { ts, day, hm, ask: asks.join("\n"), answer: String::new(), actions: Vec::new() });
             } else if rts.iter().any(|rt| { let st = rt.trim_start(); st.starts_with("<hook_prompt") || st.starts_with("<turn_aborted") || st.starts_with("<codex_internal_context") || st.starts_with("Error: Antigravity API error") || st.starts_with("Briefly inform the user about the task result") }) {
                 if let Some(p) = cur.take() { if !p.ask.is_empty() && !p.answer.is_empty() { turns.push(p); } }
                 cur_fin = false;
@@ -224,9 +431,19 @@ fn read_antigravity_transcript(path: &Path) -> Option<RawSession> {
                 if let Some(p) = cur.take() { if !p.ask.is_empty() { turns.push(p); } }
                 let ts = d.get("created_at").or_else(|| d.get("timestamp")).and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let (day, hm) = parse_ts_local(&ts, fb_day);
-                cur = Some(RawTurn { ts, day, hm, ask: unw, answer: String::new() });
+                cur = Some(RawTurn { ts, day, hm, ask: unw, answer: String::new(), actions: Vec::new() });
             }
             "PLANNER_RESPONSE" => if let Some(ref mut t) = cur {
+                if let Some(calls) = d.get("tool_calls").or_else(|| d.get("toolCalls")).and_then(Value::as_array) {
+                    for tc in calls {
+                        let tname = tc.get("name").and_then(Value::as_str).unwrap_or("");
+                        let raw_args = tc.get("args").or_else(|| tc.get("arguments")).map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        }).unwrap_or_default();
+                        push_turn_action(&mut t.actions, summarize_tool_action(tname, &raw_args));
+                    }
+                }
                 let a = d.get("content").or_else(|| d.get("response")).and_then(|x| x.as_str()).unwrap_or("").trim();
                 if !a.is_empty() { t.answer = a.into(); }
             }
@@ -260,10 +477,22 @@ fn read_claude_transcript(path: &Path) -> Option<RawSession> {
             if !asks.is_empty() {
                 if let Some(p) = cur.take() { turns.push(p); }
                 let (day, hm) = parse_ts_local(&ts, fb_day);
-                cur = Some(RawTurn { ts, day, hm, ask: asks.join("\n"), answer: String::new() });
+                cur = Some(RawTurn { ts, day, hm, ask: asks.join("\n"), answer: String::new(), actions: Vec::new() });
             }
         } else if typ == "assistant" {
             if let (Some(ref mut t), Some(c)) = (&mut cur, d.get("message").and_then(|m| m.get("content"))) {
+                if let Some(arr) = c.as_array() {
+                    for item in arr {
+                        if item.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let tname = item.get("name").and_then(Value::as_str).unwrap_or("");
+                            let raw_args = item.get("input").map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            }).unwrap_or_default();
+                            push_turn_action(&mut t.actions, summarize_tool_action(tname, &raw_args));
+                        }
+                    }
+                }
                 if let Some(l) = extract_content_texts(c, &["text"]).last() { t.answer = l.trim().into(); }
             }
         }
@@ -321,7 +550,7 @@ fn read_cursor_transcript(path: &Path) -> Option<RawSession> {
                     .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok()).map(|dt| dt.with_timezone(&Utc).to_rfc3339())
                     .or_else(|| cursor_question_time(&joined)).unwrap_or_default();
                 let (day, hm) = parse_ts_local(&ts, fb_day);
-                cur = Some(RawTurn { ts, day, hm, ask, answer: String::new() });
+                cur = Some(RawTurn { ts, day, hm, ask, answer: String::new(), actions: Vec::new() });
             }
         } else if role == "assistant" {
             if let Some(ref mut t) = cur { if !joined.trim().is_empty() { t.answer = joined.trim().into(); } }
@@ -390,9 +619,21 @@ fn read_pi_transcript(path: &Path) -> Option<RawSession> {
                 let tr = ask.trim();
                 if tr.is_empty() || is_machine_noise(tr) || tr.starts_with("<skill name=") || (tr.starts_with("Background subagent job ") && tr.lines().next().unwrap_or("").contains(" finished")) { continue; }
                 if let Some(ref mut t) = cur { t.ask.push('\n'); t.ask.push_str(tr); }
-                else { let (day, hm) = parse_ts_local(&ts, fb_day); cur = Some(RawTurn { ts, day, hm, ask: tr.into(), answer: String::new() }); }
+                else { let (day, hm) = parse_ts_local(&ts, fb_day); cur = Some(RawTurn { ts, day, hm, ask: tr.into(), answer: String::new(), actions: Vec::new() }); }
             }
             "assistant" => if let Some(ref mut t) = cur {
+                if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                    for item in arr {
+                        if matches!(item.get("type").and_then(Value::as_str), Some("toolCall" | "tool_use")) {
+                            let tname = item.get("name").and_then(Value::as_str).unwrap_or("");
+                            let raw_args = item.get("arguments").or_else(|| item.get("input")).map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            }).unwrap_or_default();
+                            push_turn_action(&mut t.actions, summarize_tool_action(tname, &raw_args));
+                        }
+                    }
+                }
                 if msg.get("stopReason").and_then(|x| x.as_str()) == Some("stop") {
                     if let Some(c) = msg.get("content") { t.answer = extract_content_texts(c, &["text"]).join("\n").trim().into(); }
                 } else { t.answer.clear(); }
@@ -443,7 +684,8 @@ pub(crate) fn session_reflect_mode() -> DistillMode {
 }
 
 fn slice_needs_distill(sess: &RawSession, day: NaiveDate, dturns: &[RawTurn], existing: &HashMap<(String, String), Vec<PathBuf>>) -> bool {
-    dturns.len() >= 2 && existing.get(&(sess.session_id.clone(), day.format("%Y-%m-%d").to_string())).into_iter().flatten()
+    let total_actions: usize = dturns.iter().map(|t| t.actions.len()).sum();
+    (dturns.len() >= 2 || total_actions >= 2) && existing.get(&(sess.session_id.clone(), day.format("%Y-%m-%d").to_string())).into_iter().flatten()
         .filter_map(|p| fs::read_to_string(p).ok()).filter_map(|s| split_frontmatter(&s).0.get("digest_turns")?.parse::<usize>().ok())
         .max().unwrap_or(0) < dturns.len()
 }
@@ -554,10 +796,11 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
         prot |= sec;
     }
     let (mut dist_now, mut dist_fail, mut ext_guards, mut ext_skills) = (false, false, Vec::new(), Vec::new());
-    let min_turns = if mode == DistillMode::LlmOnly { 2 } else { 1 };
+    let total_actions: usize = dturns.iter().map(|t| t.actions.len()).sum();
+    let min_turns = if mode == DistillMode::LlmOnly && total_actions < 2 { 2 } else { 1 };
     if mode != DistillMode::Off && !dry_run && dturns.len() >= min_turns && dc < dturns.len() {
         let mut bullets: Vec<String> = db.lines().map(str::trim).filter(|l| l.starts_with("- ")).map(String::from).collect();
-        let all_refs: Vec<_> = dturns.iter().map(|t| crate::extract::RawTurnRef { hm: &t.hm, ask: &t.ask, answer: &t.answer }).collect();
+        let all_refs: Vec<_> = dturns.iter().map(|t| crate::extract::RawTurnRef { hm: &t.hm, ask: &t.ask, answer: &t.answer, actions: &t.actions }).collect();
         let skip_sop = matches!(mode, DistillMode::LlmOnly | DistillMode::LlmOrLocal)
             && crate::extract::is_scheduled_sop_template_session(&all_refs);
         let collect_local = |guards: &mut Vec<DistillGuardrail>| {
@@ -575,7 +818,7 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
                 bullets.clone()
             };
             let existing_guardrails = crate::ops::active_guardrails_context_for_prompt(vault, &proot, 20);
-            let existing_skills = crate::ops::auto_skills_context_for_prompt(vault, &proot, 20);
+            let existing_skills = crate::ops::auto_skills_context_for_prompt(vault, &proot, 25);
             match crate::extract::reflect_from_turns_llm(vault, &sess.agent, &proj, &all_refs[dc..], &ctx_bullets, &existing_guardrails, &existing_skills, cli_opt, model_opt) {
                 Ok(res) => {
                     for it in res.items {
@@ -702,18 +945,33 @@ pub(crate) fn import_single_file_local(vault: &Path, file: &Path, agent_hint: Op
     Ok((pages, dist, gw))
 }
 
-pub(crate) fn inspect_antigravity_asks_for_throttle(file: &Path) -> Option<Vec<String>> {
-    read_antigravity_transcript(file).map(|s| s.turns.into_iter().map(|t| t.ask).collect())
+fn read_transcript_for_hint(file: &Path, agent_hint: Option<&str>) -> Option<RawSession> {
+    let ps = file.to_string_lossy();
+    let fn_ = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if agent_hint == Some("antigravity") || ps.contains("/antigravity/") || ps.contains("/antigravity-cli/") || matches!(fn_, "transcript.jsonl" | "transcript_full.jsonl") {
+        read_antigravity_transcript(file)
+    } else if agent_hint == Some("codex") || ps.contains("/.codex/") || fn_.starts_with("rollout-") || fn_.ends_with(".jsonl.zst") {
+        read_codex_transcript(file)
+    } else if agent_hint == Some("cursor") || ps.contains("/.cursor/") {
+        read_cursor_transcript(file)
+    } else if agent_hint == Some("pi") || ps.contains("/.pi/") {
+        read_pi_transcript(file)
+    } else {
+        read_claude_transcript(file)
+    }
+}
+
+pub(crate) fn inspect_session_for_throttle(file: &Path, agent_hint: Option<&str>) -> Option<(Vec<String>, usize)> {
+    read_transcript_for_hint(file, agent_hint).map(|s| {
+        let actions: usize = s.turns.iter().map(|t| t.actions.len()).sum();
+        let asks: Vec<String> = s.turns.into_iter().map(|t| t.ask).collect();
+        (asks, actions)
+    })
 }
 
 fn import_single_file_unlocked(vault: &Path, file: &Path, agent_hint: Option<&str>, cid_hint: Option<&str>, cwd_hint: Option<&str>, mode: DistillMode, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool, sync_embed: bool) -> Result<(usize, bool, bool, usize, usize), String> {
-    let (st, ps) = (load_import_state(), file.to_string_lossy());
-    let fn_ = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let mut sess = if agent_hint == Some("antigravity") || ps.contains("/antigravity/") || ps.contains("/antigravity-cli/") || matches!(fn_, "transcript.jsonl" | "transcript_full.jsonl") { read_antigravity_transcript(file) }
-        else if agent_hint == Some("codex") || ps.contains("/.codex/") || fn_.starts_with("rollout-") || fn_.ends_with(".jsonl.zst") { read_codex_transcript(file) }
-        else if agent_hint == Some("cursor") || ps.contains("/.cursor/") { read_cursor_transcript(file) }
-        else if agent_hint == Some("pi") || ps.contains("/.pi/") { read_pi_transcript(file) }
-        else { read_claude_transcript(file) }.ok_or_else(|| "no eligible turns in transcript".to_string())?;
+    let st = load_import_state();
+    let mut sess = read_transcript_for_hint(file, agent_hint).ok_or_else(|| "no eligible turns in transcript".to_string())?;
     if let Some(c) = cid_hint.filter(|s| !s.is_empty()) { sess.session_id = c.into(); }
     if let Some(c) = cwd_hint.filter(|s| !s.is_empty() && sess.cwd.is_empty()) { sess.cwd = c.into(); }
     let folder = zones::path(vault, FOLDER_DEFAULT);
@@ -891,6 +1149,11 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             let dk = turn_fingerprint(&t);
             if let Some(&pos) = ibk.get(&dk) {
                 if t.answer.chars().count() >= dt[pos].answer.chars().count() {
+                    if !t.actions.is_empty() {
+                        for act in t.actions {
+                            if !dt[pos].actions.contains(&act) { dt[pos].actions.push(act); }
+                        }
+                    }
                     dt[pos].answer = t.answer; if t.hm != "--:--" { dt[pos].hm = t.hm; } if !t.ts.is_empty() { dt[pos].ts = t.ts; }
                 }
             } else { ibk.insert(dk, dt.len()); dt.push(t); }
@@ -968,7 +1231,7 @@ pub fn cli_pi_backfill(vault_opt: Option<&Path>, args: &[String]) -> i32 {
 }
 
 #[cfg(test)]
-pub(crate) fn force_init_regexes() { for re in [&*NO_CAPTURE_RE, &*UNSAFE_FNAME_RE, &*CURSOR_QUERY_RE, &*EXT_TOOL_CALL_RE] { let _ = re.as_str(); } }
+pub(crate) fn force_init_regexes() { for re in [&*NO_CAPTURE_RE, &*UNSAFE_FNAME_RE, &*CURSOR_QUERY_RE, &*EXT_TOOL_CALL_RE, &*EXEC_JS_CMD_RE, &*JS_GET_APP_RE, &*URL_RE, &*EGO_OP_RE, &*EGO_LABEL_RE] { let _ = re.as_str(); } }
 
 #[cfg(test)]
 mod tests {
@@ -1230,14 +1493,14 @@ mod tests {
         setup_stub_env(&mut _env, &base, &state, &cache, api_url);
 
         // Non-JSON and non-schema JSON (missing "items" array) must return Err so callers do not mark turns as reflected
-        let probe_turns = [crate::extract::RawTurnRef { hm: "10:00", ask: "test", answer: "ok" }];
+        let probe_turns = [crate::extract::RawTurnRef { hm: "10:00", ask: "test", answer: "ok", actions: &[] }];
         assert!(crate::extract::reflect_from_turns_llm(&vault, "codex", "ProjFb", &probe_turns, &[], "", "", None, None).is_err());
         assert!(crate::extract::reflect_from_turns_llm(&vault, "codex", "ProjFb", &probe_turns, &[], "", "", None, None).is_err());
 
         // Resumed-session local fallback from start_idx = 1 sees turn 0 context without re-emitting turn 0
         let resumed_turns = [
-            crate::extract::RawTurnRef { hm: "09:58", ask: "修复 ProjFb 缓存配置", answer: "直接修改了默认配置文件" },
-            crate::extract::RawTurnRef { hm: "09:59", ask: "改错了！不要修改默认配置文件", answer: "收到" },
+            crate::extract::RawTurnRef { hm: "09:58", ask: "修复 ProjFb 缓存配置", answer: "直接修改了默认配置文件", actions: &[] },
+            crate::extract::RawTurnRef { hm: "09:59", ask: "改错了！不要修改默认配置文件", answer: "收到", actions: &[] },
         ];
         let resumed_ext = crate::extract::extract_from_turns_local("ProjFb", &resumed_turns, 1);
         assert_eq!(resumed_ext.len(), 1);
@@ -1520,6 +1783,98 @@ mod tests {
             *slug = crate::ops::normalize_auto_slug(slug, name, &fb_id);
             assert!(slug.starts_with("lmemory-auto-s") && slug.len() > "lmemory-auto-".len(), "slug={slug}");
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn action_trace_extraction_sanitization_and_single_turn_heavy_ops() {
+        use std::sync::atomic::Ordering;
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-action-trace-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(11)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, state, cache, sess_dir, host_dir) = (base.join("vault"), base.join("state"), base.join("cache"), base.join("sessions"), base.join("host_skills"));
+        for d in [&vault.join("05 时间日志/会话摘录"), &vault.join("02 经验与方法/技能"), &state, &cache, &sess_dir, &host_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let ts1 = format!("{today}T09:00:00Z");
+
+        // 1-turn Codex session with desktop GUI (`js`), `ego-browser`, and DB config command containing a raw password
+        let f_codex = sess_dir.join("rollout-single-heavy.jsonl");
+        let codex_rows = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"99999999-1111-2222-3333-444444444444","cwd":"/Users/dev/repos/InquirySvc"}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"用 DBeaver 和浏览器查一下最新状态"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"custom_tool_call","name":"mcp__codex-cu__js","input": serde_json::json!({"title":"查看 DBeaver 连接","code":"let app = await cua.getApp(\"DBeaver\"); await app.paste('Article RO');"}).to_string()}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"custom_tool_call","name":"exec","input":"const r = await tools.exec_command({cmd:\"ego-browser nodejs <<'EOF'\\nconst task = await taskSpace(\\\"查看推广\\\"); await page.goto(\\\"https://gamemp.weixin.qq.com/\\\"); await page.click('text=\\\"渠道分析\\\"',{label:\\\"查看渠道\\\"});\\nEOF\"});"}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"custom_tool_call","name":"exec","input":"const r = await tools.exec_command({cmd:\"python3 update_ds.py --file ~/Library/DBeaverData/data-sources.json password=RawSecret999\"});"}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"已完成核查。"}]}}),
+        ];
+        fs::write(&f_codex, codex_rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let sess = read_codex_transcript(&f_codex).expect("should parse heavy single-turn codex");
+        assert_eq!(sess.turns.len(), 1);
+        assert_eq!(sess.turns[0].actions.len(), 3, "actions={:?}", sess.turns[0].actions);
+        assert!(sess.turns[0].actions[0].contains("gui[DBeaver]: 查看 DBeaver 连接"));
+        assert!(sess.turns[0].actions[1].contains("browser[ego-browser]:") && sess.turns[0].actions[1].contains("gamemp.weixin.qq.com") && sess.turns[0].actions[1].contains("text=\"渠道分析\""), "actions[1]={}", sess.turns[0].actions[1]);
+        assert!(sess.turns[0].actions[2].contains("password=<redacted>") && !sess.turns[0].actions[2].contains("RawSecret999"));
+        assert!(summarize_tool_action("exec", r#"tools.exec_command({cmd:"rg -n foo src; git rev-parse --short HEAD"})"#).is_none());
+        assert!(slice_needs_distill(&sess, sess.turns[0].day, &sess.turns, &HashMap::new()));
+
+        // Verify Pi toolCall (on stopReason=toolUse) & Antigravity tool_calls extraction
+        let f_pi = sess_dir.join("pi-tools.jsonl");
+        let pi_rows = [
+            serde_json::json!({"type":"session","version":3,"id":"019fd764-d007-7f55-ab9f-a7c6a21febc0","timestamp":"2026-12-07T10:00:00Z","cwd":"/work/demo"}),
+            serde_json::json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-07T10:01:00Z","message":{"role":"user","content":[{"type":"text","text":"操作浏览器"}]}}),
+            serde_json::json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-07T10:01:05Z","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"browser_navigate","arguments":{"url":"https://example.com/admin"}}]}}),
+            serde_json::json!({"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-07T10:01:10Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"完成"}]}}),
+        ];
+        fs::write(&f_pi, pi_rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        let pi_sess = read_pi_transcript(&f_pi).expect("should parse pi tools");
+        assert!(pi_sess.turns[0].actions.iter().any(|a| a.contains("browser[browser_navigate]") && a.contains("example.com/admin")));
+
+        // Verify reflection injects Actions:, sanitizes raw password in skill output, preserves <DB_PASSWORD> and global desktop paths
+        let reply = serde_json::json!({
+            "items": [],
+            "skill_actions": [
+                {
+                    "action": "create",
+                    "slug": "lmemory-auto-dbeaver-desktop-guide",
+                    "name": "DBeaver 配置与通道连接指南",
+                    "scope": "global",
+                    "use_when": "使用 DBeaver 配置连接和允许公钥获取时",
+                    "steps": [
+                        "打开 ~/Library/DBeaverData/data-sources.json 核对 allowPublicKeyRetrieval=true 与 password=RawSecret999",
+                        "在 DBeaver 填写密码占位符 <DB_PASSWORD> 后执行只读查询"
+                    ],
+                    "pitfalls": ["保留 stiker_179662691956b525b1a0e417b5 类长 ID 不误杀"],
+                    "verify_cmd": "lsof -nP -iTCP:13341",
+                    "confidence": "high"
+                }
+            ]
+        }).to_string();
+        let (api_url, hits, reqs, _srv) = spawn_stub_openai_with_log(vec![(200, reply)]);
+        setup_stub_env(&mut _env, &base, &state, &cache, api_url);
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "1");
+        _env.set("LMEMORY_SKILL_SYNC_DIRS", host_dir.to_string_lossy().into_owned());
+
+        let (_, dist_ok, _, dist_fail) = import_single_file_reflect(&vault, &f_codex, Some("codex"), None, None).unwrap();
+        assert!(dist_ok && !dist_fail && hits.load(Ordering::SeqCst) == 1);
+        let req_body = &reqs.lock().unwrap()[0];
+        assert!(req_body.contains("Actions:") && req_body.contains("gui[DBeaver]"), "Actions missing from prompt: {req_body}");
+        assert!(!req_body.contains("RawSecret999"), "Raw secret leaked into LLM prompt: {req_body}");
+
+        let sk_path = vault.join("02 经验与方法/技能/技能｜DBeaver 配置与通道连接指南.md");
+        let sk_txt = fs::read_to_string(&sk_path).expect("skill should be persisted instead of false-dropped");
+        assert!(sk_txt.contains("scope: global"), "desktop app path should remain global: {sk_txt}");
+        assert!(sk_txt.contains("password=<redacted>") && sk_txt.contains("<DB_PASSWORD>") && !sk_txt.contains("RawSecret999"), "sk_txt={sk_txt}");
+        assert!(host_dir.join("lmemory-auto-dbeaver-desktop-guide/SKILL.md").is_file());
+
+        // Session excerpt markdown must remain clean (no raw action trace dump in excerpt file)
+        let excerpt_txt = fs::read_dir(vault.join("05 时间日志/会话摘录")).unwrap().flatten()
+            .map(|e| fs::read_to_string(e.path()).unwrap()).collect::<Vec<_>>().join("\n");
+        assert!(!excerpt_txt.contains("browser[ego-browser]"), "excerpt body should stay clean: {excerpt_txt}");
 
         let _ = fs::remove_dir_all(&base);
     }
