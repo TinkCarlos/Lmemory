@@ -253,7 +253,12 @@ fn build_standing_index(vault: &Path, room_chars: usize) -> String {
 
 pub fn start_text(vault: &Path, cwd: &str, mode: &str) -> String {
     if !vault.is_dir() { return String::new(); }
-    let root = if cwd.trim().is_empty() { String::new() } else { project_root(cwd) };
+    let raw_root = if cwd.trim().is_empty() { String::new() } else { project_root(cwd) };
+    let root = if !raw_root.is_empty() && crate::config::is_container_parent_dir(Path::new(&raw_root)) {
+        String::new()
+    } else {
+        raw_root
+    };
     let m = mode.trim().to_lowercase();
     if matches!(m.as_str(), "compact" | "confirmed") { return compact_start_text(vault, &root, &m); }
     let guardrails = query_active_guardrails(vault, &root);
@@ -655,7 +660,16 @@ fn append_correction_candidate(vault: &Path, agent: &str, session_id: &str, cwd:
     let page = folder.join(format!("{day}｜{sfx}.md"));
     let mut said = redact(text).split_whitespace().collect::<Vec<_>>().join(" ");
     if said.chars().count() > CANDIDATE_MAX { said = format!("{} …", said.chars().take(CANDIDATE_MAX).collect::<String>().trim_end()); }
-    let proj = if cwd.trim().is_empty() { String::new() } else { Path::new(&project_root(cwd)).file_name().and_then(|s| s.to_str()).unwrap_or("").into() };
+    let proj = if cwd.trim().is_empty() {
+        String::new()
+    } else {
+        let r = project_root(cwd);
+        if crate::config::is_container_parent_dir(Path::new(&r)) {
+            String::new()
+        } else {
+            Path::new(&r).file_name().and_then(|s| s.to_str()).unwrap_or("").into()
+        }
+    };
     let id: String = if agent == "codex" && !session_id.is_empty() && session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { session_id.into() } else { session_id.chars().take(8).collect() };
     let sess = format!("{agent}:{}", if id.is_empty() { "?" } else { &id });
     let line = if en { format!("- ({hm}) {said} — project {}, session `{sess}`, cue \"{cue}\", pending the next distill\n", if proj.is_empty() { "unknown" } else { &proj }) }

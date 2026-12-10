@@ -70,7 +70,7 @@ static PENDING_CAND_EN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"^- \((\d{2}:
 static EXP_FIELD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^\s*[-*]\s*(处境|做法|结果|通用说法|适用于|出处|Situation|Action|Result|Lesson|When|Source)\s*[:：]\s*(.+)$").unwrap());
 static SPLIT_PHRASE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[;；,，、/|]").unwrap());
 static FIGURE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\d+(?:[.:/×x]\d+)*").unwrap());
-static SECRET_SHAPE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(sk-[A-Za-z0-9_-]{12,}|bearer\s+\S+|api[_-]?key\s*[=:]|password\s*[=:]|token\s*[=:])").unwrap());
+static SECRET_SHAPE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:(?:^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}|\bbearer\s+\S+|\bapi[_-]?key\s*[=:]|\bpassword\s*[=:]|\btoken\s*[=:])").unwrap());
 static LONG_RUN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[A-Za-z0-9_-]{24,}").unwrap());
 static SKILL_STEP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\s*\d+[.、)]\s*(.+)$").unwrap());
 static SKILL_WHEN_LINE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^\*\*(?:什么时候用|When to use)\*\*\s*[:：]\s*(.+)$").unwrap());
@@ -391,16 +391,20 @@ fn corr_similar(a: &str, b: &str) -> bool {
     jac >= 0.72 || (min_n >= 8 && jac >= 0.64 && (min_n as f64 / max_n as f64) >= 0.78)
 }
 
-fn is_container_parent_dir(path_str: &str) -> bool {
-    let p = Path::new(path_str);
-    let leaf = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-    matches!(leaf.as_str(), "projects" | "repos" | "workspace" | "workspaces" | "code" | "dev")
-        && !p.join(".git").exists()
+fn is_real_project_name(name: &str) -> bool {
+    let t = name.trim();
+    !t.is_empty()
+        && !matches!(t, "未归类" | "unscoped" | "unknown" | "未知" | "general")
+        && !crate::config::is_container_dir_name(t)
 }
 
 fn sanitize_project_slug(raw: &str, en: bool) -> String {
     let cleaned = UNSAFE_SLUG_RE.replace_all(raw.trim(), "").trim().to_string();
-    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') || matches!(cleaned.as_str(), "未知" | "unknown" | "general") {
+    if cleaned.is_empty()
+        || cleaned.chars().all(|c| c == '.')
+        || matches!(cleaned.as_str(), "未知" | "unknown" | "general" | "未归类" | "unscoped")
+        || crate::config::is_container_dir_name(&cleaned)
+    {
         if en { "unscoped".into() } else { "未归类".into() }
     } else { cleaned.chars().take(48).collect() }
 }
@@ -426,7 +430,7 @@ pub(crate) fn resolve_proj_pair(project_opt: Option<&str>, project_root_opt: Opt
         let raw_r = project_root_opt.map(str::trim).unwrap_or("");
         pname = orig_leaf(if raw_r.is_empty() { raw_p } else { raw_r }, &pr);
     }
-    if (raw_is_path || raw_p.is_empty()) && !pr.is_empty() && is_container_parent_dir(&pr) {
+    if (raw_is_path || raw_p.is_empty()) && !pr.is_empty() && crate::config::is_container_parent_dir(Path::new(&pr)) {
         pname.clear();
         pr.clear();
     }
@@ -485,7 +489,7 @@ fn fm_head_of(updated_fm: &str) -> &str {
 pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<CorrectResult, String> {
     let _lock = acquire_vault_lock(vault).ok();
     let norm_ws = |o: Option<&str>| redact(o.unwrap_or("")).split_whitespace().collect::<Vec<_>>().join(" ");
-    let (new_clean, old_clean, when_clean) = (norm_ws(Some(input.new_text)), norm_ws(input.old_text), norm_ws(input.when));
+    let (new_clean, mut old_clean, when_clean) = (norm_ws(Some(input.new_text)), norm_ws(input.old_text), norm_ws(input.when));
     if new_clean.is_empty() { return Err("new is required: the decision or rule as it stands now, in the user's words".into()); }
     if new_clean.chars().count() > TEXT_MAX_CHARS || old_clean.chars().count() > TEXT_MAX_CHARS { return Err(format!("new and old are at most {TEXT_MAX_CHARS} characters each")); }
 
@@ -516,6 +520,9 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
         grounded_line = grounded_line_index(&old_clean, &target_text).ok_or_else(|| format!("the old sentence is not on {target_canon_rel}; nothing was superseded (pass the page that says it)"))?;
         target_path = Some(vault.join(&real_rel));
     }
+    if target_path.is_none() && !old_clean.is_empty() && compact_norm(&old_clean) == compact_norm(&new_clean) {
+        old_clean.clear();
+    }
 
     let eff_proj = input.project.filter(|s| !s.trim().is_empty()).or_else(|| target_meta.get("project").map(String::as_str));
     let eff_root = input.project_root.filter(|s| !s.trim().is_empty()).or_else(|| target_meta.get("project_root").map(String::as_str));
@@ -530,6 +537,15 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
             scope_conf = "downgraded".into();
             proj_name = pn;
             proj_root = pr;
+        }
+    }
+    if scope == "project" && !is_real_project_name(&proj_name) {
+        let comb_p = format!("{when_clean}\n{old_clean}\n{new_clean}");
+        if let Some((ip, ir)) = crate::config::infer_project_from_paths(eff_root.unwrap_or(""), &[(&comb_p, 1)]) {
+            proj_name = sanitize_project_slug(&ip, !zh);
+            if proj_root.is_empty() {
+                proj_root = ir;
+            }
         }
     }
     let category = classify_guardrail_category(&format!("{when_clean} {old_clean} {new_clean}"), input.category);
@@ -1102,6 +1118,27 @@ fn record_card_event(vault: &Path, card_id: &str, kind: &str, session: &str, why
     }
 }
 
+fn record_card_event_once(vault: &Path, card_id: &str, kind: &str, session: &str, why: &str) -> bool {
+    let sess = session.trim();
+    if !sess.is_empty() {
+        let p = zones::path(vault, EXP_USES_REL);
+        if let Ok(raw) = fs::read_to_string(p) {
+            let exists = raw.lines().any(|ln| {
+                serde_json::from_str::<Value>(ln).ok().is_some_and(|d| {
+                    d.get("card").and_then(|v| v.as_str()).is_some_and(|c| c.eq_ignore_ascii_case(card_id))
+                        && d.get("kind").and_then(|v| v.as_str()) == Some(kind)
+                        && d.get("session").and_then(|v| v.as_str()) == Some(sess)
+                })
+            });
+            if exists {
+                return false;
+            }
+        }
+    }
+    record_card_event(vault, card_id, kind, sess, why);
+    true
+}
+
 pub fn learn_experience(vault: &Path, args_json: &Value, who: Option<&str>, commit_git: bool) -> Result<String, String> {
     let _lock = acquire_vault_lock(vault).ok();
     let Some(obj) = args_json.as_object() else { return Err("experience card must be a JSON object".into()); };
@@ -1315,7 +1352,7 @@ pub(crate) fn skills_digest_text(vault: &Path, max_chars: usize) -> String {
 pub fn show_skill(vault: &Path, id: &str, record_fetch: bool) -> Result<String, String> {
     let clean = id.trim().trim_matches(&['〔', '〕', '[', ']', '（', '）', '(', ')'][..]).trim();
     let all = load_skills(vault, true);
-    let Some(sk) = all.iter().find(|s| s.id.eq_ignore_ascii_case(clean)) else {
+    let Some(sk) = all.iter().find(|s| s.id.eq_ignore_ascii_case(clean) || (!s.slug.is_empty() && s.slug.eq_ignore_ascii_case(clean))) else {
         let ks: Vec<_> = skills_listing(vault).into_iter().map(|x| x.0).collect();
         return Err(format!("no skill {clean:?}; the skills are: {}", if ks.is_empty() { "none".into() } else { ks.join(", ") }));
     };
@@ -1332,22 +1369,129 @@ pub fn show_skill(vault: &Path, id: &str, record_fetch: bool) -> Result<String, 
     Ok(redact(&format!("{note}{}\n\n(skill_id: {}, status: {})", body.trim(), sk.id, sk.status)))
 }
 
-fn skill_lifecycle_step(vault: &Path) -> (Vec<Value>, Vec<Value>) {
+pub(crate) fn record_skill_adoptions_from_turns(
+    vault: &Path,
+    session_id: &str,
+    turns: &[crate::extract::RawTurnRef<'_>],
+    exclude_rels: &[String],
+    exclude_source_ref: Option<&str>,
+) -> usize {
+    let sid = session_id.trim();
+    if sid.is_empty() || turns.is_empty() {
+        return 0;
+    }
+    let live = load_skills(vault, false);
+    if live.is_empty() {
+        return 0;
+    }
+    let is_slug_char = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let contains_slug_boundary = |hay: &str, slug: &str| -> bool {
+        if slug.is_empty() {
+            return false;
+        }
+        let hb = hay.as_bytes();
+        let step = slug.chars().next().map_or(1, char::len_utf8);
+        let mut from = 0usize;
+        while let Some(pos) = hay[from..].find(slug) {
+            let s = from + pos;
+            let e = s + slug.len();
+            let left_ok = s == 0 || !is_slug_char(hb[s - 1]);
+            let right_ok = e == hb.len() || !is_slug_char(hb[e]);
+            if left_ok && right_ok {
+                return true;
+            }
+            from = s + step;
+        }
+        false
+    };
+    let mut newly = 0usize;
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let excl_ref = exclude_source_ref.map(str::trim).filter(|s| !s.is_empty());
+    for t in turns {
+        let answer_lines: Vec<&str> = t
+            .answer
+            .lines()
+            .filter(|ln| {
+                let tr = ln.trim_start();
+                !tr.starts_with("Lmemory 技能") && !tr.starts_with("Lmemory skills")
+            })
+            .collect();
+        let ans_clean = answer_lines.join("\n");
+        let act_clean = t.actions.join("\n");
+        let combined = format!("{ans_clean}\n{act_clean}");
+        if combined.trim().is_empty() {
+            continue;
+        }
+        for s in &live {
+            if seen_ids.contains(&s.id) || exclude_rels.contains(&s.rel) {
+                continue;
+            }
+            if s.status == "draft"
+                && excl_ref.is_some_and(|sr| fs::read_to_string(&s.path).is_ok_and(|raw| raw.contains(sr)))
+            {
+                continue;
+            }
+            let id_hit = combined.contains(&format!("〔{}〕", s.id))
+                || combined.contains(&format!("[{}]", s.id));
+            let slug_hit = !s.slug.is_empty() && contains_slug_boundary(&combined, &s.slug);
+            if id_hit || slug_hit {
+                seen_ids.insert(s.id.clone());
+                if record_card_event_once(vault, &s.id, "adopted", sid, "session-cited") {
+                    newly += 1;
+                }
+            }
+        }
+    }
+    newly
+}
+
+fn auto_active_in_scope(skills: &[SkillDoc], scope: &str, project: &str, project_root: &str) -> usize {
+    skills
+        .iter()
+        .filter(|s| {
+            s.managed == "auto"
+                && s.status == "active"
+                && s.scope == scope
+                && (scope != "project"
+                    || (!project_root.is_empty() && s.project_root == project_root)
+                    || (project_root.is_empty()
+                        && s.project_root.is_empty()
+                        && !project.is_empty()
+                        && s.project.eq_ignore_ascii_case(project)))
+        })
+        .count()
+}
+
+fn skill_lifecycle_step_unlocked(vault: &Path) -> (Vec<Value>, Vec<Value>) {
     let (today, used) = (effective_today(), load_card_usage(vault));
     let today_s = today.format("%Y-%m-%d").to_string();
     let live_cards: HashSet<String> = load_experience_cards(vault).into_iter().map(|c| c.id).collect();
+    let mut all_skills = load_skills(vault, false);
     let (mut promoted, mut withdrawn) = (Vec::new(), Vec::new());
-    for s in load_skills(vault, false).into_iter().filter(|s| s.status == "draft") {
+    for idx in 0..all_skills.len() {
+        if all_skills[idx].status != "draft" {
+            continue;
+        }
+        let s = all_skills[idx].clone();
         let u = used.get(&s.id);
         let (ad, of) = (u.map_or(0, |x| x.adopted), u.map_or(0, |x| x.offered));
         let age = NaiveDate::parse_from_str(&s.drafted.chars().take(10).collect::<String>(), "%Y-%m-%d").map(|d| (today - d).num_days()).unwrap_or(0);
         let threshold = if s.managed == "auto" { PROMOTE_ADOPTED_AUTO } else { PROMOTE_ADOPTED };
         if ad >= threshold {
+            if s.managed == "auto" {
+                let cap = if s.scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
+                if auto_active_in_scope(&all_skills, &s.scope, &s.project, &s.project_root) >= cap {
+                    continue;
+                }
+            }
             if let Ok(raw) = fs::read_to_string(&s.path) {
-                let _ = atomic_write(&s.path, set_frontmatter_fields(&raw, &[("status", "active".into()), ("promoted", today_s.clone())]).as_bytes());
-                let rid = format!("{}-promote-{}", Local::now().format("%Y%m%dT%H%M%S"), s.id);
-                let _ = record_ledger_and_commit(vault, &format!("技能转正：「{}」", s.name), &[format!("- 技能转正〔{}〕{}：被采纳 {ad} 次（门槛 {threshold}），提出 {of} 次，起草 {age} 天。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
-                promoted.push(json!({"id": s.id, "name": s.name, "adopted": ad, "offered": of, "days": age}));
+                if atomic_write(&s.path, set_frontmatter_fields(&raw, &[("status", "active".into()), ("promoted", today_s.clone())]).as_bytes()).is_ok() {
+                    all_skills[idx].status = "active".into();
+                    all_skills[idx].promoted = today_s.clone();
+                    let rid = format!("{}-promote-{}", Local::now().format("%Y%m%dT%H%M%S"), s.id);
+                    let _ = record_ledger_and_commit(vault, &format!("技能转正：「{}」", s.name), &[format!("- 技能转正〔{}〕{}：被采纳 {ad} 次（门槛 {threshold}），提出 {of} 次，起草 {age} 天。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
+                    promoted.push(json!({"id": s.id, "name": s.name, "adopted": ad, "offered": of, "days": age}));
+                }
             }
             continue;
         }
@@ -1357,13 +1501,77 @@ fn skill_lifecycle_step(vault: &Path) -> (Vec<Value>, Vec<Value>) {
             else if ad == 0 && age >= WITHDRAW_DAYS { format!("起草 {age} 天，一次没被采纳（门槛 {WITHDRAW_DAYS} 天）") }
             else { String::new() };
         if !why.is_empty() { if let Ok(raw) = fs::read_to_string(&s.path) {
-            let _ = atomic_write(&s.path, set_frontmatter_fields(&raw, &[("status", "retired".into()), ("retired", today_s.clone())]).as_bytes());
-            let rid = format!("{}-withdraw-{}", Local::now().format("%Y%m%dT%H%M%S"), s.id);
-            let _ = record_ledger_and_commit(vault, &format!("技能草稿撤回：「{}」（{why}）", s.name), &[format!("- 技能草稿撤回〔{}〕{}：{why}。页面留着，`status: retired`。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
-            withdrawn.push(json!({"id": s.id, "name": s.name, "why": why, "adopted": ad, "offered": of, "days": age}));
+            if atomic_write(&s.path, set_frontmatter_fields(&raw, &[("status", "retired".into()), ("retired", today_s.clone())]).as_bytes()).is_ok() {
+                all_skills[idx].status = "retired".into();
+                let rid = format!("{}-withdraw-{}", Local::now().format("%Y%m%dT%H%M%S"), s.id);
+                let _ = record_ledger_and_commit(vault, &format!("技能草稿撤回：「{}」（{why}）", s.name), &[format!("- 技能草稿撤回〔{}〕{}：{why}。页面留着，`status: retired`。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
+                withdrawn.push(json!({"id": s.id, "name": s.name, "why": why, "adopted": ad, "offered": of, "days": age}));
+            }
         } }
     }
     (promoted, withdrawn)
+}
+
+pub(crate) fn skill_lifecycle_step(vault: &Path) -> (Vec<Value>, Vec<Value>) {
+    let _lock = acquire_vault_lock(vault).ok();
+    skill_lifecycle_step_unlocked(vault)
+}
+
+pub fn adopt_skill(vault: &Path, id_or_slug: &str, session: &str, why: &str) -> Result<Value, String> {
+    let clean = id_or_slug.trim().trim_matches(&['〔', '〕', '[', ']', '（', '）', '(', ')'][..]).trim();
+    if clean.is_empty() {
+        return Err("skill id or slug is required".into());
+    }
+    let _lock = acquire_vault_lock(vault).ok();
+    let all = load_skills(vault, true);
+    let Some(sk) = all.iter().find(|s| s.id.eq_ignore_ascii_case(clean) || (!s.slug.is_empty() && s.slug.eq_ignore_ascii_case(clean))) else {
+        return Err(format!("no skill {clean:?}"));
+    };
+    if DEAD_STATUSES.contains(&sk.status.as_str()) {
+        return Err(format!("skill {} is {}", sk.id, sk.status));
+    }
+    record_card_event(vault, &sk.id, "adopted", session, if why.trim().is_empty() { "explicit-adopt" } else { why.trim() });
+    let (promoted, _) = skill_lifecycle_step_unlocked(vault);
+    drop(_lock);
+    let promoted_self = promoted.iter().any(|p| p["id"].as_str() == Some(sk.id.as_str()));
+    if !promoted.is_empty() && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
+        let _ = sync_auto_skills_to_hosts(vault, None);
+    }
+    Ok(json!({"skill_id": sk.id, "slug": sk.slug, "status": if promoted_self { "active" } else { sk.status.as_str() }, "promoted": promoted_self}))
+}
+
+pub fn promote_skill(vault: &Path, id_or_slug: &str) -> Result<Value, String> {
+    let clean = id_or_slug.trim().trim_matches(&['〔', '〕', '[', ']', '（', '）', '(', ')'][..]).trim();
+    if clean.is_empty() {
+        return Err("skill id or slug is required".into());
+    }
+    let _lock = acquire_vault_lock(vault).ok();
+    let all = load_skills(vault, true);
+    let Some(sk) = all.iter().find(|s| s.id.eq_ignore_ascii_case(clean) || (!s.slug.is_empty() && s.slug.eq_ignore_ascii_case(clean))).cloned() else {
+        return Err(format!("no skill {clean:?}"));
+    };
+    if DEAD_STATUSES.contains(&sk.status.as_str()) {
+        return Err(format!("skill {} is {}", sk.id, sk.status));
+    }
+    if sk.status == "active" {
+        return Ok(json!({"skill_id": sk.id, "slug": sk.slug, "status": "active", "changed": false}));
+    }
+    if sk.managed == "auto" {
+        let cap = if sk.scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
+        if auto_active_in_scope(&all, &sk.scope, &sk.project, &sk.project_root) >= cap {
+            return Err(format!("active cap ({cap}) reached in scope {} for {}", sk.scope, sk.id));
+        }
+    }
+    let today_s = effective_today().format("%Y-%m-%d").to_string();
+    let raw = fs::read_to_string(&sk.path).map_err(|e| e.to_string())?;
+    atomic_write(&sk.path, set_frontmatter_fields(&raw, &[("status", "active".into()), ("promoted", today_s)]).as_bytes()).map_err(|e| e.to_string())?;
+    let rid = format!("{}-promote-{}", Local::now().format("%Y%m%dT%H%M%S"), sk.id);
+    let _ = record_ledger_and_commit(vault, &format!("技能转正：「{}」", sk.name), &[format!("- 手工转正〔{}〕{}", sk.id, canon_wikilink(vault, &sk.path))], std::slice::from_ref(&sk.rel), None, Some(&rid));
+    drop(_lock);
+    if sk.managed == "auto" && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
+        let _ = sync_auto_skills_to_hosts(vault, None);
+    }
+    Ok(json!({"skill_id": sk.id, "slug": sk.slug, "status": "active", "changed": true}))
 }
 
 pub(crate) fn run_skills_nightly(vault: &Path, dry_run: bool, force: bool, cli_opt: Option<&str>, model_opt: Option<&str>) -> Value {
@@ -1645,8 +1853,8 @@ pub fn apply_skill_actions(
     let mut ledger_lines = Vec::new();
     let mut all_skills = load_skills(vault, false);
     let mut all_ids: HashSet<String> = load_skills(vault, true).into_iter().map(|s| s.id).collect();
-    let active_in_scope = |skills: &[SkillDoc], sc: &str, pr: &str| -> usize {
-        skills.iter().filter(|s| s.managed == "auto" && s.status == "active" && s.scope == sc && (sc != "project" || s.project_root == pr)).count()
+    let active_in_scope = |skills: &[SkillDoc], sc: &str, pn: &str, pr: &str| -> usize {
+        auto_active_in_scope(skills, sc, pn, pr)
     };
     let find_auto = |skills: &[SkillDoc], id_or_slug: &str| -> Option<SkillDoc> {
         let needle = id_or_slug.trim().trim_matches(&['〔', '〕', '[', ']'][..]);
@@ -1673,8 +1881,14 @@ pub fn apply_skill_actions(
                 if crate::redact::contains_raw_secret(&comb) { continue; }
                 let mut eff_scope = if scope.trim().eq_ignore_ascii_case("global") { "global".to_string() } else { "project".to_string() };
                 if eff_scope == "global" && crate::extract::has_skill_project_leak(&comb, &eff_pname) { eff_scope = "project".into(); }
-                let p_name = if eff_scope == "project" { sanitize_project_slug(&eff_pname, zones::lang(vault) == "en") } else { String::new() };
-                let p_root = if eff_scope == "project" { eff_proot.clone() } else { String::new() };
+                let mut p_name = if eff_scope == "project" { sanitize_project_slug(&eff_pname, zones::lang(vault) == "en") } else { String::new() };
+                let mut p_root = if eff_scope == "project" { eff_proot.clone() } else { String::new() };
+                if eff_scope == "project" && !is_real_project_name(&p_name) {
+                    if let Some((ip, ir)) = crate::config::infer_project_from_paths(&eff_proot, &[(&comb, 1)]) {
+                        p_name = sanitize_project_slug(&ip, zones::lang(vault) == "en");
+                        if p_root.is_empty() { p_root = ir; }
+                    }
+                }
                 let tmp_sid = sha1_tag("S", &format!("{name_c}|{when_c}"), 4);
                 let norm_slug = normalize_auto_slug(slug, &name_c, &tmp_sid);
                 let dup = all_skills.iter().find(|s| {
@@ -1696,10 +1910,22 @@ pub fn apply_skill_actions(
                     let new_vcmd = if vcmd_c.is_empty() { sanitize_field(&old_vcmd) } else { vcmd_c };
                     let comb_d = format!("{name_c} {when_c} {} {} {new_vcmd}", new_steps.join(" "), merged_pits.join(" "));
                     if crate::redact::contains_raw_secret(&comb_d) { continue; }
+                    let cap = if ex.scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
+                    let cross_session_dup = ex.status == "draft"
+                        && !src_note.is_empty()
+                        && src_note != "post-session reflection"
+                        && !hist.iter().any(|h| h.contains(src_note));
+                    let prom_dup = ex.status == "draft"
+                        && confidence.trim().eq_ignore_ascii_case("high")
+                        && active_in_scope(&all_skills, &ex.scope, &ex.project, &ex.project_root) < cap;
+                    let (st_str, prom_str) = if prom_dup { ("active", today.clone()) } else { (ex.status.as_str(), ex.promoted.clone()) };
                     let next_v = ex.version + 1;
                     hist.push(format!("- {today} 合并去重更新 v{next_v}（{src_note}）"));
-                    let content = render_auto_skill_md(vault, &ex.id, &ex.slug, &name_c, &ex.scope, &ex.project, &ex.project_root, &ex.status, next_v, &ex.drafted, &ex.promoted, &today, &when_c, &new_steps, &merged_pits, &new_vcmd, &hist);
+                    let content = render_auto_skill_md(vault, &ex.id, &ex.slug, &name_c, &ex.scope, &ex.project, &ex.project_root, &st_str, next_v, &ex.drafted, &prom_str, &today, &when_c, &new_steps, &merged_pits, &new_vcmd, &hist);
                     if atomic_write(&ex.path, redact(&content).as_bytes()).is_ok() {
+                        if cross_session_dup && !prom_dup {
+                            let _ = record_card_event_once(vault, &ex.id, "adopted", src_note, "cross-session-dup");
+                        }
                         rep.updated += 1;
                         if !rep.touched.contains(&ex.rel) { rep.touched.push(ex.rel.clone()); }
                         ledger_lines.push(format!("- 自动技能更新〔{}〕{}（去重合并 v{next_v}）", ex.id, canon_wikilink(vault, &ex.path)));
@@ -1712,7 +1938,7 @@ pub fn apply_skill_actions(
                 all_ids.insert(sid.clone());
                 let final_slug = normalize_auto_slug(slug, &name_c, &sid);
                 let cap = if eff_scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
-                let promote_now = confidence.trim().eq_ignore_ascii_case("high") && active_in_scope(&all_skills, &eff_scope, &p_root) < cap;
+                let promote_now = confidence.trim().eq_ignore_ascii_case("high") && active_in_scope(&all_skills, &eff_scope, &p_name, &p_root) < cap;
                 let (st_str, prom_str) = if promote_now { ("active", today.as_str()) } else { ("draft", "") };
                 let zh = name_c.chars().any(is_cjk) || when_c.chars().any(is_cjk);
                 let safe_name: String = UNSAFE_SLUG_RE.replace_all(&name_c, "").trim().chars().take(44).collect();
@@ -1753,7 +1979,11 @@ pub fn apply_skill_actions(
                 let comb_u = format!("{new_name} {new_when} {} {} {new_vcmd}", new_steps.join(" "), merged_pits.join(" "));
                 if crate::redact::contains_raw_secret(&comb_u) { continue; }
                 let cap = if sk.scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
-                let prom_now = *promote && sk.status == "draft" && active_in_scope(&all_skills, &sk.scope, &sk.project_root) < cap;
+                let cross_session_upd = sk.status == "draft"
+                    && !src_note.is_empty()
+                    && src_note != "post-session reflection"
+                    && !hist.iter().any(|h| h.contains(src_note));
+                let prom_now = *promote && sk.status == "draft" && active_in_scope(&all_skills, &sk.scope, &sk.project, &sk.project_root) < cap;
                 let (st_str, prom_str) = if prom_now { ("active", today.clone()) } else { (sk.status.as_str(), sk.promoted.clone()) };
                 let next_v = sk.version + 1;
                 let slug = if sk.slug.is_empty() { normalize_auto_slug("", &new_name, &sk.id) } else { sk.slug.clone() };
@@ -1761,6 +1991,9 @@ pub fn apply_skill_actions(
                 hist.push(format!("- {today} 更新 v{next_v}：{rnote}（{src_note}）"));
                 let content = render_auto_skill_md(vault, &sk.id, &slug, &new_name, &sk.scope, &sk.project, &sk.project_root, st_str, next_v, &sk.drafted, &prom_str, &today, &new_when, &new_steps, &merged_pits, &new_vcmd, &hist);
                 if atomic_write(&sk.path, redact(&content).as_bytes()).is_ok() {
+                    if cross_session_upd && !prom_now {
+                        let _ = record_card_event_once(vault, &sk.id, "adopted", src_note, "cross-session-update");
+                    }
                     rep.updated += 1;
                     if !rep.touched.contains(&sk.rel) { rep.touched.push(sk.rel.clone()); }
                     ledger_lines.push(format!("- 自动技能更新〔{}〕{}（v{next_v}，{st_str}）：{rnote}", sk.id, canon_wikilink(vault, &sk.path)));
@@ -1965,19 +2198,141 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
         let body = split_frontmatter(&raw).1.trim();
         desired.insert(slug.clone(), format!("---\nname: {slug}\ndescription: \"{desc} (Lmemory auto skill {})\"\n---\n\n{body}\n", s.id));
     }
-    let globals: Vec<GuardrailRecord> = list_guardrails(vault, "global", "").into_iter().take(20).collect();
+    let globals: Vec<GuardrailRecord> = list_guardrails(vault, "global", "");
     if !globals.is_empty() {
-        let bullets: Vec<String> = globals.iter().map(|g| format!("- {}（{}）", g.rule.trim(), g.category)).collect();
+        let mut seen_rules: HashSet<String> = HashSet::new();
+        let mut bullets: Vec<String> = Vec::new();
+        for g in &globals {
+            let norm_r = compact_norm(&g.rule);
+            if norm_r.is_empty() || !seen_rules.insert(norm_r) {
+                continue;
+            }
+            bullets.push(format!("- {}（{}）", g.rule.trim(), g.category));
+        }
+        if !bullets.is_empty() {
+            let body = format!(
+                "---\nname: {AUTO_GLOBAL_GUARDRAILS_SLUG}\ndescription: \"Cross-project global guardrails and anti-mistake rules auto-maintained by Lmemory.\"\n---\n\n# Lmemory 通用防错规则汇总\n\n以下为 Lmemory 跨项目通用防错规则（高复现优先），执行任意任务前遵守：\n\n{}\n",
+                bullets.join("\n")
+            );
+            desired.insert(AUTO_GLOBAL_GUARDRAILS_SLUG.into(), body);
+        }
+    }
+
+    // Aggregate qualifying project-specific guardrails per real project into managed auto-skills.
+    let proj_guards: Vec<GuardrailRecord> = list_guardrails(vault, "project", "")
+        .into_iter()
+        .filter(|g| {
+            is_real_project_name(&g.project)
+                && (g.project_root.is_empty() || !crate::config::is_container_parent_dir(Path::new(&g.project_root)))
+                && (g.occurrences >= 2 || matches!(g.scope_confidence.as_str(), "explicit" | "downgraded"))
+        })
+        .collect();
+    let mut roots_by_name: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    for g in &proj_guards {
+        if !g.project_root.trim().is_empty() {
+            roots_by_name
+                .entry(g.project.trim().to_lowercase())
+                .or_default()
+                .insert(g.project_root.trim().to_lowercase());
+        }
+    }
+    struct ProjGroup {
+        name: String,
+        root: String,
+        rules: Vec<GuardrailRecord>,
+    }
+    let mut proj_groups: BTreeMap<String, ProjGroup> = BTreeMap::new();
+    for g in proj_guards {
+        let pn_low = g.project.trim().to_lowercase();
+        let pr_low = g.project_root.trim().to_lowercase();
+        let sole_root = roots_by_name
+            .get(&pn_low)
+            .filter(|rs| rs.len() == 1)
+            .and_then(|rs| rs.iter().next().cloned())
+            .unwrap_or_default();
+        let gkey = if !pr_low.is_empty() {
+            format!("{pn_low}|{pr_low}")
+        } else if !sole_root.is_empty() {
+            format!("{pn_low}|{sole_root}")
+        } else {
+            pn_low
+        };
+        let entry = proj_groups.entry(gkey).or_insert_with(|| ProjGroup {
+            name: g.project.trim().to_string(),
+            root: g.project_root.trim().to_string(),
+            rules: Vec::new(),
+        });
+        if entry.root.is_empty() && !g.project_root.trim().is_empty() {
+            entry.root = g.project_root.trim().to_string();
+        }
+        entry.rules.push(g);
+    }
+    let mut groups_sorted: Vec<ProjGroup> = proj_groups.into_values().collect();
+    groups_sorted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.root.cmp(&b.root)));
+    for grp in groups_sorted {
+        let mut seen_r: HashSet<String> = HashSet::new();
+        let mut bullets: Vec<String> = Vec::new();
+        for g in &grp.rules {
+            let nr = compact_norm(&g.rule);
+            if nr.is_empty() || !seen_r.insert(nr) {
+                continue;
+            }
+            bullets.push(format!("- {}（{}）", g.rule.trim(), g.category));
+        }
+        if bullets.is_empty() {
+            continue;
+        }
+        let base_pfx = "lmemory-auto-guardrails-";
+        let trimmed = grp.name.trim();
+        let ascii_tail: String = trimmed
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .split('-')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let seed = if grp.root.is_empty() { trimmed.to_lowercase() } else { format!("{}|{}", trimmed.to_lowercase(), grp.root.to_lowercase()) };
+        let hash6 = sha1_tag("", &seed, 6);
+        let pure_ascii = trimmed.chars().all(|c| c.is_ascii() && (c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ')));
+        let mut slug = if pure_ascii && !ascii_tail.is_empty() && base_pfx.len() + ascii_tail.len() <= 48 {
+            format!("{base_pfx}{ascii_tail}")
+        } else if !ascii_tail.is_empty() {
+            let short_a: String = ascii_tail.chars().take(16).collect();
+            format!("{base_pfx}{short_a}-{hash6}")
+        } else {
+            format!("{base_pfx}p-{hash6}")
+        };
+        if desired.contains_key(&slug) || !is_safe_auto_slug(&slug) {
+            let short_a: String = ascii_tail.chars().take(15).collect();
+            slug = if short_a.is_empty() {
+                format!("{base_pfx}p-{hash6}")
+            } else {
+                format!("{base_pfx}{short_a}-{hash6}")
+            };
+            if desired.contains_key(&slug) || !is_safe_auto_slug(&slug) {
+                slug = format!("{base_pfx}{}", sha1_tag("", &format!("{seed}|dup"), 10));
+            }
+        }
+        let pname_q = grp.name.replace('"', "'");
+        let root_note = if grp.root.is_empty() {
+            String::new()
+        } else {
+            format!("\n工作目录：`{}`\n", grp.root)
+        };
         let body = format!(
-            "---\nname: {AUTO_GLOBAL_GUARDRAILS_SLUG}\ndescription: \"Cross-project global guardrails and anti-mistake rules auto-maintained by Lmemory.\"\n---\n\n# Lmemory 通用防错规则汇总\n\n以下为 Lmemory 跨项目通用防错规则（高复现优先），执行任意任务前遵守：\n\n{}\n",
+            "---\nname: {slug}\ndescription: \"Project-specific guardrails and anti-mistake rules for {pname_q} auto-maintained by Lmemory.\"\n---\n\n# Lmemory 项目防错规则汇总（{pname_q}）\n{root_note}\n以下为项目「{pname_q}」的生效防错规则，在该项目下执行任务前遵守：\n\n{}\n",
             bullets.join("\n")
         );
-        desired.insert(AUTO_GLOBAL_GUARDRAILS_SLUG.into(), body);
+        desired.insert(slug, body);
     }
 
     let (mut all_written, mut all_removed, mut used_dests) = (Vec::new(), Vec::new(), Vec::new());
 
     if let Some(dests) = explicit_dests.map(|d| d.to_vec()).or(env_dests) {
+        let joined_key = dests.iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>().join("|");
+        let _sync_lock = crate::config::acquire_named_lock(&format!("auto-skill-sync-{}", &sha256_hex(joined_key.as_bytes())[..12])).ok();
         for dest in dests {
             fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
             let before = read_auto_sync_manifest(&dest).unwrap_or_default();
@@ -1988,6 +2343,8 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
         }
         return Ok(json!({"sync": "done", "dests": used_dests, "written": all_written, "removed": all_removed}));
     }
+
+    let _sync_lock = crate::config::acquire_named_lock("auto-skill-sync").ok();
 
     // Default single-source mode: canonical files live in ~/.agents/skills; host mirrors link to it.
     let h = home_dir();
@@ -2086,7 +2443,7 @@ pub fn cli_skills(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             "--dry-run" => { dry = true; i += 1; }
             "--force" => { force = true; i += 1; }
             "--drafts" => { drafts = true; i += 1; }
-            "nightly" | "list" | "show" | "export" | "sync" | "undo" if targ.is_empty() => { sub = args[i].clone(); i += 1; }
+            "nightly" | "list" | "show" | "export" | "sync" | "undo" | "adopt" | "promote" if targ.is_empty() => { sub = args[i].clone(); i += 1; }
             o => { if targ.is_empty() { targ = o.into(); } i += 1; }
         }
     }
@@ -2096,6 +2453,14 @@ pub fn cli_skills(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         "show" => {
             if targ.is_empty() { eprintln!("usage: lmemory skills show <id>"); return 2; }
             match show_skill(&v, &targ, false) { Ok(t) => { println!("{t}"); 0 } Err(_) => { println!("no skill {targ}"); 1 } }
+        }
+        "adopt" => {
+            if targ.is_empty() { eprintln!("usage: lmemory skills adopt <id_or_slug>"); return 2; }
+            match adopt_skill(&v, &targ, "", "cli-adopt") { Ok(js) => { println!("{js}"); 0 } Err(e) => { eprintln!("{e}"); 2 } }
+        }
+        "promote" => {
+            if targ.is_empty() { eprintln!("usage: lmemory skills promote <id_or_slug>"); return 2; }
+            match promote_skill(&v, &targ) { Ok(js) => { println!("{js}"); 0 } Err(e) => { eprintln!("{e}"); 2 } }
         }
         "export" => {
             if dest.is_empty() && app.is_empty() { eprintln!("export: pass --app <claude|codex|cursor> or --dest <DIR>"); return 2; }
@@ -3187,6 +3552,211 @@ mod tests {
         assert_eq!(rep_ok.merged, 1);
         let drop_after = fs::read_to_string(vault.join("02 经验与方法/技能/技能｜待合并技能.md")).unwrap();
         assert!(drop_after.contains("status: superseded"), "clean merge must supersede drop_id: {drop_after}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_uncapped_global_and_project_guardrail_skills_sync_and_old_eq_new_clean() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-guard-skills-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(19)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, fake_home) = (base.join("vault"), base.join("home"));
+        let canonical = fake_home.join(".agents").join("skills");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&canonical).unwrap();
+
+        _env.set("HOME", fake_home.to_string_lossy().into_owned());
+        _env.set("USERPROFILE", fake_home.to_string_lossy().into_owned());
+        _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache").to_string_lossy().into_owned());
+        _env.remove("LMEMORY_SKILL_SYNC_DIRS");
+        _env.remove("LMEMORY_AUTO_SKILL_SYNC");
+
+        // 1) 25 distinct global guardrails must ALL appear in lmemory-auto-global-guardrails (no 20-item cap)
+        let topics = [
+            "数据库禁外键约束", "只跑定向回归测试", "先查真实日志再定位", "浏览器优先条件等待",
+            "长页截图先滚到底部", "禁止伪造复核标识", "合并主干须基于新基线重验", "外部接口返回为准禁止猜测",
+            "共享集群优先复用既有库表前缀", "Shell脚本使用纯POSIX语法", "跨平台路径用原生Join拼接", "脱敏正则表达式守卫左边界",
+            "禁用未授权提交与强推远端", "修复故障必须排查同类兄弟分支", "登录改动须实测第三方登录路径", "高密度后台先无头渲染验证",
+            "长文首图禁止擅自替换指定头像", "只针对受影响模块做最小完整改动", "避免在全局规则重复维护局部细节", "解压外部流须保留容量限制校验",
+            "切换运行时后须核对实际生效版本", "读取缓存报告须先校验字段完整性", "异步保存须刷新后读回持久化结果", "公开页面验收不得用内存替身代替",
+            "并发写入路径必须持锁并防重入死锁",
+        ];
+        for (idx, topic) in topics.iter().enumerate() {
+            let i = idx + 1;
+            let txt = format!("规则{i:02}：{topic}");
+            upsert_guardrail(
+                &vault,
+                &GuardrailInput {
+                    new_text: &txt,
+                    old_text: Some(&txt),
+                    scope: Some("global"),
+                    category: Some("process_rule"),
+                    source: Some("lmemory-session-reflect"),
+                    commit_git: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        // old == new must be cleared in non-page mode so 曾犯错误 is not duplicated
+        let g1_file = fs::read_dir(vault.join("02 经验与方法/防错规则/通用")).unwrap().flatten().next().unwrap().path();
+        assert!(!fs::read_to_string(&g1_file).unwrap().contains("- 曾犯错误："));
+
+        // 2) Real project guardrails (non-ASCII with spaces, mixed ASCII+CJK, pure ASCII) + container/unscoped exclusions
+        upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "严禁回写 Phoenix 源库，仅落独立 MySQL",
+                scope: Some("project"),
+                project: Some("案例库 - 网站行业"),
+                project_root: Some("/Users/dev/projects/案例库 - 网站行业"),
+                category: Some("process_rule"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "分类描述批量执行不强制先筛选",
+                scope: Some("project"),
+                project: Some("GEO动态问答库自动扩展"),
+                category: Some("wrong_edit"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Container-named project must NOT produce a guardrail skill
+        upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "不要生成容器级规则技能",
+                scope: Some("project"),
+                project: Some("projects"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Uncertain single-occurrence project rule (without explicit/downgraded) should NOT sync, until occurrences >= 2
+        upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "不确定单次规则暂不导出",
+                project: Some("UncertainRepo"),
+                commit_git: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let _ = sync_auto_skills_to_hosts(&vault, None).unwrap();
+        let global_sk = fs::read_to_string(canonical.join("lmemory-auto-global-guardrails/SKILL.md")).unwrap();
+        for (idx, topic) in topics.iter().enumerate() {
+            let i = idx + 1;
+            assert!(global_sk.contains(&format!("规则{i:02}：{topic}")), "missing global rule {i} in skill");
+        }
+
+        let entries: Vec<String> = fs::read_dir(&canonical)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("lmemory-auto-guardrails-"))
+            .collect();
+        assert_eq!(entries.len(), 2, "expected 2 real-project guardrail skills, got {entries:?}");
+        let combined_proj_sk: String = entries
+            .iter()
+            .map(|e| fs::read_to_string(canonical.join(e).join("SKILL.md")).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(combined_proj_sk.contains("严禁回写 Phoenix 源库"));
+        assert!(combined_proj_sk.contains("分类描述批量执行不强制先筛选"));
+        assert!(!combined_proj_sk.contains("不要生成容器级规则技能"));
+        assert!(!combined_proj_sk.contains("不确定单次规则暂不导出"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_draft_auto_skill_adoption_and_promotion_lifecycle() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-adopt-life-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(23)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, fake_home) = (base.join("vault"), base.join("home"));
+        fs::create_dir_all(vault.join("02 经验与方法/技能")).unwrap();
+        fs::create_dir_all(fake_home.join(".agents/skills")).unwrap();
+
+        _env.set("HOME", fake_home.to_string_lossy().into_owned());
+        _env.set("USERPROFILE", fake_home.to_string_lossy().into_owned());
+        _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache").to_string_lossy().into_owned());
+        _env.remove("LMEMORY_SKILL_SYNC_DIRS");
+        _env.remove("LMEMORY_AUTO_SKILL_SYNC");
+
+        let act = crate::extract::SkillAction::Create {
+            slug: "lmemory-auto-draft-adopt-flow".into(),
+            name: "草稿技能采纳转正流程".into(),
+            scope: "global".into(),
+            use_when: "验证草稿采纳与自动转正".into(),
+            steps: vec!["第一步检查隔离路径".into(), "第二步记录采纳事件".into()],
+            pitfalls: vec![],
+            verify_cmd: "echo ok".into(),
+            confidence: "medium".into(),
+        };
+        let rep = apply_skill_actions(&vault, &[act], "", "", Some("[[sess-1]]"), false);
+        assert_eq!(rep.created, 1);
+        let sk_doc = load_skills(&vault, false).into_iter().next().unwrap();
+        assert_eq!(sk_doc.status, "draft");
+
+        // Header-only mention & user ask & self-excluded rel/source must NOT trigger adoption; answer citation triggers once per session
+        let header_only = [crate::extract::RawTurnRef {
+            hm: "10:00",
+            ask: &format!("请用 〔{}〕", sk_doc.id),
+            answer: &format!("Lmemory 技能：- 草稿技能采纳转正流程：验证〔{}〕", sk_doc.id),
+            actions: &[],
+        }];
+        assert_eq!(record_skill_adoptions_from_turns(&vault, "sess-2", &header_only, &[], None), 0);
+
+        let real_cite = [crate::extract::RawTurnRef {
+            hm: "10:01",
+            ask: "按流程检查一下",
+            answer: &format!("按技能〈草稿技能采纳转正流程〉来〔{}〕：已完成隔离检查。", sk_doc.id),
+            actions: &[],
+        }];
+        // Excluded by same-session created rel or source_ref
+        assert_eq!(record_skill_adoptions_from_turns(&vault, "sess-1", &real_cite, std::slice::from_ref(&sk_doc.rel), None), 0);
+        assert_eq!(record_skill_adoptions_from_turns(&vault, "sess-1", &real_cite, &[], Some("[[sess-1]]")), 0);
+        // Cross-session citation succeeds once
+        assert_eq!(record_skill_adoptions_from_turns(&vault, "sess-2", &real_cite, &[], Some("[[sess-2]]")), 1);
+        assert_eq!(record_skill_adoptions_from_turns(&vault, "sess-2", &real_cite, &[], Some("[[sess-2]]")), 0, "repeat scan must be idempotent");
+
+        let (promoted, _) = skill_lifecycle_step(&vault);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0]["id"].as_str(), Some(sk_doc.id.as_str()));
+        let after = load_skills(&vault, false).into_iter().next().unwrap();
+        assert_eq!(after.status, "active");
+
+        // Explicit CLI/API adopt_skill & promote_skill on another draft work by slug
+        let act2 = crate::extract::SkillAction::Create {
+            slug: "lmemory-auto-explicit-adopt".into(),
+            name: "显式采纳技能".into(),
+            scope: "global".into(),
+            use_when: "测试显式采纳".into(),
+            steps: vec!["步骤一".into(), "步骤二".into()],
+            pitfalls: vec![],
+            verify_cmd: String::new(),
+            confidence: "medium".into(),
+        };
+        assert_eq!(apply_skill_actions(&vault, &[act2], "", "", Some("[[sess-3]]"), false).created, 1);
+        let ad_res = adopt_skill(&vault, "lmemory-auto-explicit-adopt", "cli", "manual-adopt").unwrap();
+        assert_eq!(ad_res["promoted"].as_bool(), Some(true));
+        assert!(fake_home.join(".agents/skills/lmemory-auto-explicit-adopt/SKILL.md").is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

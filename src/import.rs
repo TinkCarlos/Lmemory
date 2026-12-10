@@ -559,10 +559,12 @@ fn read_cursor_transcript(path: &Path) -> Option<RawSession> {
     if let Some(p) = cur { turns.push(p); }
     if turns.is_empty() && !nocap { return None; }
     let slug = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "agent-transcripts")).and_then(|p| p.parent()?.file_name()?.to_str()).unwrap_or("");
+    let resolved_cwd = cwd.or_else(|| cursor_project_root(slug)).map_or_else(String::new, |p| p.to_string_lossy().into());
+    let cwd_is_container = !resolved_cwd.is_empty() && crate::config::is_container_parent_dir(Path::new(&resolved_cwd));
     Some(RawSession {
         agent: "cursor".into(), session_id: sid, nocapture: nocap, turns, custom_title: String::new(),
-        cwd: cwd.or_else(|| cursor_project_root(slug)).map_or_else(String::new, |p| p.to_string_lossy().into()),
-        project_hint: if slug == "empty-window" { String::new() } else { slug.rsplit_once("-projects-").map_or(slug, |p| p.1).into() },
+        cwd: resolved_cwd,
+        project_hint: if slug == "empty-window" || cwd_is_container { String::new() } else { slug.rsplit_once("-projects-").map_or(slug, |p| p.1).into() },
     })
 }
 
@@ -764,8 +766,23 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     let prior = existing.get(&(sess.session_id.clone(), day_s.clone())).cloned().unwrap_or_default();
     let (mut db, mut dc, mut supps, mut sup_by, mut prot) = (String::new(), 0, Vec::new(), String::new(), false);
     let mut by_t: HashMap<&str, Vec<&RawTurn>> = HashMap::new();
-    let (mut proj, proot) = if sess.cwd.is_empty() { (String::new(), String::new()) } else { crate::ops::resolve_proj_pair(Some(&sess.cwd), None) };
-    if proj.is_empty() { proj = sess.project_hint.clone(); }
+    let (mut proj, mut proot) = if sess.cwd.is_empty() { (String::new(), String::new()) } else { crate::ops::resolve_proj_pair(Some(&sess.cwd), None) };
+    let had_container_cwd = !sess.cwd.is_empty() && proj.is_empty();
+    if !had_container_cwd && proj.is_empty() && !sess.project_hint.trim().is_empty() && !crate::config::is_container_dir_name(&sess.project_hint) {
+        proj = sess.project_hint.clone();
+    }
+    if proj.is_empty() {
+        let mut slices: Vec<(&str, usize)> = Vec::new();
+        for t in dturns {
+            for a in &t.actions { slices.push((a.as_str(), 3)); }
+            if !t.ask.is_empty() { slices.push((t.ask.as_str(), 2)); }
+            if !t.answer.is_empty() { slices.push((t.answer.as_str(), 1)); }
+        }
+        if let Some((ip, ir)) = crate::config::infer_project_from_paths(&sess.cwd, &slices) {
+            proj = ip;
+            proot = ir;
+        }
+    }
     if !prior.is_empty() { for t in dturns { by_t.entry(&t.hm).or_default().push(t); } }
     for p in &prior {
         let raw = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -908,11 +925,20 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
         }
     }
     let mut sk_mut = 0usize;
+    let mut touched_skill_rels: Vec<String> = Vec::new();
     if !ext_skills.is_empty() {
         let srep = crate::ops::apply_skill_actions(vault, &ext_skills, &proj, &proot, slink.as_deref(), true);
         sk_mut = srep.created + srep.updated + srep.merged + srep.retired;
+        touched_skill_rels = srep.touched;
     }
-    if gw > 0 || sk_mut > 0 {
+    let all_turn_refs: Vec<_> = dturns.iter().map(|t| crate::extract::RawTurnRef { hm: &t.hm, ask: &t.ask, answer: &t.answer, actions: &t.actions }).collect();
+    let adopted_n = crate::ops::record_skill_adoptions_from_turns(vault, &sess.session_id, &all_turn_refs, &touched_skill_rels, slink.as_deref());
+    let mut promoted_n = 0usize;
+    if adopted_n > 0 || sk_mut > 0 {
+        let (promoted, _) = crate::ops::skill_lifecycle_step(vault);
+        promoted_n = promoted.len();
+    }
+    if gw > 0 || sk_mut > 0 || promoted_n > 0 {
         let _ = crate::ops::sync_auto_skills_to_hosts(vault, None);
     }
     Ok((wpaths.len(), dist_now, dist_fail, gw, sk_mut))
@@ -1875,6 +1901,93 @@ mod tests {
         let excerpt_txt = fs::read_dir(vault.join("05 时间日志/会话摘录")).unwrap().flatten()
             .map(|e| fs::read_to_string(e.path()).unwrap()).collect::<Vec<_>>().join("\n");
         assert!(!excerpt_txt.contains("browser[ego-browser]"), "excerpt body should stay clean: {excerpt_txt}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn container_cwd_infers_child_project_and_session_citation_promotes_draft_skill() {
+        use std::sync::atomic::Ordering;
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-container-infer-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(31)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, state, cache, sess_dir, host_dir) = (
+            base.join("vault"),
+            base.join("state"),
+            base.join("cache"),
+            base.join("sessions"),
+            base.join("host_skills"),
+        );
+        let container_str = "/Users/dev/projects";
+        let child_case_str = "/Users/dev/projects/CaseLib";
+        for d in [
+            &vault.join("05 时间日志/会话摘录"),
+            &vault.join("02 经验与方法/技能"),
+            &state,
+            &cache,
+            &sess_dir,
+            &host_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let ts1 = format!("{today}T07:00:00Z");
+        let ts2 = format!("{today}T07:10:00Z");
+        let f1 = sess_dir.join("rollout-c1.jsonl");
+        let rows1 = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"aaaa1111-2222-3333-4444-555555555555","cwd": container_str}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text": format!("检查 {child_case_str}/scripts/init-run.ts，以后不要回写 Phoenix")}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"custom_tool_call","name":"exec","input": serde_json::json!({"cmd": format!("npx tsx {child_case_str}/scripts/init-run.ts --dry-run")}).to_string()}}),
+            serde_json::json!({"type":"response_item","timestamp":ts1,"payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"已完成干跑检查。"}]}}),
+        ];
+        fs::write(&f1, rows1.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let reply1 = serde_json::json!({
+            "items": [
+                {"kind": "guardrail", "scope": "project", "entity": "phoenix", "slot": "ro", "value": "严禁回写 Phoenix 源库", "old_value": "", "when": "初始化或扫描", "category": "process_rule", "ts": "07:00"}
+            ],
+            "skill_actions": [
+                {"action": "create", "slug": "lmemory-auto-case-init-dry-run", "name": "案例库初始化干跑检查", "scope": "project", "use_when": "执行案例库初始化前预检", "steps": ["检查 scripts/init-run.ts 参数", "执行 --dry-run 核对基线"], "pitfalls": [], "verify_cmd": "", "confidence": "medium"}
+            ]
+        }).to_string();
+        let reply2 = serde_json::json!({"items": [], "skill_actions": []}).to_string();
+
+        let (api_url, hits, _srv) = spawn_stub_openai(vec![(200, reply1), (200, reply2)]);
+        setup_stub_env(&mut _env, &base, &state, &cache, api_url);
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "1");
+        _env.set("LMEMORY_SKILL_SYNC_DIRS", host_dir.to_string_lossy().into_owned());
+
+        let (_, dist1, gw1, _) = import_single_file_reflect(&vault, &f1, Some("codex"), None, None).unwrap();
+        assert!(dist1 && gw1 == 1 && hits.load(Ordering::SeqCst) == 1);
+
+        // Must land in real child project "CaseLib", NOT "projects" or "未归类"
+        assert!(!vault.join("02 经验与方法/防错规则/项目/projects").exists());
+        assert!(!vault.join("02 经验与方法/防错规则/项目/未归类").exists());
+        assert!(vault.join("02 经验与方法/防错规则/项目/CaseLib").is_dir());
+
+        let sk_file = vault.join("02 经验与方法/技能/技能｜案例库初始化干跑检查.md");
+        let sk_txt = fs::read_to_string(&sk_file).unwrap();
+        assert!(sk_txt.contains("project: \"CaseLib\"") && sk_txt.contains("status: draft"), "sk_txt={sk_txt}");
+        assert!(!host_dir.join("lmemory-auto-case-init-dry-run").exists(), "draft must not sync before adoption");
+
+        // Second session cites the skill slug in assistant reply -> auto-adopts, promotes to active, and syncs!
+        let f2 = sess_dir.join("rollout-c2.jsonl");
+        let rows2 = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"bbbb1111-2222-3333-4444-555555555555","cwd": child_case_str}}),
+            serde_json::json!({"type":"response_item","timestamp":ts2,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"按之前的流程跑一下预检"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts2,"payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"按技能 lmemory-auto-case-init-dry-run 完成预检。"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts2,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"确认输出一致"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":ts2,"payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"已确认。"}]}}),
+        ];
+        fs::write(&f2, rows2.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        let (_, _, _, _) = import_single_file_reflect(&vault, &f2, Some("codex"), None, None).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let sk_after = fs::read_to_string(&sk_file).unwrap();
+        assert!(sk_after.contains("status: active"), "cited draft skill must promote to active: {sk_after}");
+        assert!(host_dir.join("lmemory-auto-case-init-dry-run/SKILL.md").is_file(), "promoted skill must sync to host_dir");
 
         let _ = fs::remove_dir_all(&base);
     }

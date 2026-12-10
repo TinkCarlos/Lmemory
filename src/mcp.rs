@@ -1,7 +1,7 @@
 use crate::config::{env_flag_on, expand_tilde, sha256_hex, VERSION};
 use crate::index;
 use crate::ops::{
-    experience_digest_on, learn_experience, load_users_file, match_user_token, note_now,
+    adopt_skill, experience_digest_on, learn_experience, load_users_file, match_user_token, note_now,
     show_skill, skills_listing, team_changes_text, team_record, upsert_guardrail,
     user_opens_bank, GuardrailInput, UserEntry,
 };
@@ -125,7 +125,7 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
         tools.push(json!({"name": "lmemory_topics", "description": if full { "List standing index topics." } else { "Topics" }, "inputSchema": {"type": "object", "properties": {"group": sprop()}}}));
     }
     if has_skills {
-        tools.push(json!({"name": "lmemory_skill", "description": if full { "Read a vault skill by ID." } else { "Skill" }, "inputSchema": {"type": "object", "properties": {"id": sprop()}, "required": ["id"]}}));
+        tools.push(json!({"name": "lmemory_skill", "description": if full { "Read or adopt a vault skill by ID." } else { "Skill" }, "inputSchema": {"type": "object", "properties": {"id": sprop(), "adopt": {"type": "boolean"}}, "required": ["id"]}}));
     }
     tools
 }
@@ -198,7 +198,31 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
         }
         "lmemory_skill" => match need_v() {
             Err(e) => (e, true, false),
-            Ok(v) => { let id = sarg("id").trim(); if id.is_empty() { ("id is required".into(), true, false) } else { match show_skill(v, id, may_write) { Ok(t) => (format!("{pfx}{t}"), false, false), Err(e) => (e, true, false) } } }
+            Ok(v) => {
+                let id = sarg("id").trim();
+                let do_adopt = args.get("adopt").and_then(|x| x.as_bool()) == Some(true);
+                if id.is_empty() { ("id is required".into(), true, false) }
+                else if do_adopt && !may_write { ("lmemory_skill: this token is read-only".into(), true, false) }
+                else {
+                    match show_skill(v, id, may_write) {
+                        Ok(mut t) => {
+                            if do_adopt {
+                                match adopt_skill(v, id, "MCP", "lmemory_skill_adopt") {
+                                    Ok(js) => {
+                                        if js.get("promoted").and_then(|x| x.as_bool()) == Some(true) {
+                                            cfg.invalidate_vault(v);
+                                        }
+                                        t.push_str(&format!("\nadopt_receipt: {js}"));
+                                    }
+                                    Err(e) => return (e, true, false),
+                                }
+                            }
+                            (format!("{pfx}{t}"), false, false)
+                        }
+                        Err(e) => (e, true, false),
+                    }
+                }
+            }
         },
         "lmemory_changes" if cfg.is_http => match need_v() {
             Err(e) => (e, true, false),
@@ -492,5 +516,61 @@ mod tests {
         let mut a = serde_json::Map::new(); a.insert("question".into(), Value::String("测试别名查询".into()));
         let (ma, ea, _) = call_tool(&cfg, None, "", None, "none", "lmemory_ask", &a);
         assert!(ea && ma.contains("No vault configured"));
+    }
+
+    #[test]
+    fn lmemory_skill_adopt_respects_read_only_and_promotes_draft() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-mcp-adopt-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(29)));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let skills_dir = vault.join("02 经验与方法/技能");
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::write(
+            skills_dir.join("技能｜MCP草稿转正测试.md"),
+            "---\ntitle: \"技能｜MCP草稿转正测试\"\ntype: lmemory-skill\nmanaged: auto\nslug: lmemory-auto-mcp-adopt-test\nscope: global\nstatus: draft\nskill_id: Smcp1\nuse_when: \"验证 MCP adopt 参数\"\nversion: 1\ndrafted: 2026-12-10\nupdated_at: 2026-12-10\nsource: lmemory-auto-skill\n---\n\n# 技能｜MCP草稿转正测试\n\n## 做法\n\n1. 先校验隔离环境\n2. 再验证转正\n",
+        )
+        .unwrap();
+
+        _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache").to_string_lossy().into_owned());
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "0");
+
+        let mk_cfg = |allow_write| ServerConfig {
+            default_vault: None,
+            banks: BTreeMap::new(),
+            bank_tokens: BTreeMap::new(),
+            shared_token: None,
+            users_file: None,
+            allow_origins: Vec::new(),
+            label: String::new(),
+            is_http: allow_write,
+            allow_write,
+            compact_receipts: true,
+            full_schema: false,
+            refresh_every_secs: 2,
+            metrics: Metrics::new(),
+            ctx: Mutex::new(SessionCtx::default()),
+            conns: Mutex::new(HashMap::new()),
+        };
+
+        // Read-only call with adopt: true must fail and NOT write usage log
+        let ro_cfg = mk_cfg(false);
+        let mut args = serde_json::Map::new();
+        args.insert("id".into(), Value::String("Smcp1".into()));
+        args.insert("adopt".into(), Value::Bool(true));
+        let (msg_ro, err_ro, _) = call_tool(&ro_cfg, Some(&vault), "", None, "none", "lmemory_skill", &args);
+        assert!(err_ro && msg_ro.contains("read-only"), "msg_ro={msg_ro}");
+        assert!(!vault.join("90 系统文件/自动化/经验卡使用记录.jsonl").exists());
+
+        // Writable call with adopt: true records adopted and promotes Smcp1 to active
+        let rw_cfg = mk_cfg(true);
+        let (msg_rw, err_rw, _) = call_tool(&rw_cfg, Some(&vault), "", None, "none", "lmemory_skill", &args);
+        assert!(!err_rw && msg_rw.contains("adopt_receipt:"), "msg_rw={msg_rw}");
+        let sk_after = fs::read_to_string(skills_dir.join("技能｜MCP草稿转正测试.md")).unwrap();
+        assert!(sk_after.contains("status: active"), "sk_after={sk_after}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

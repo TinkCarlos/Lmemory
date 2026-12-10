@@ -23,7 +23,7 @@ static SECRET_NAME_RE: Lazy<Regex> = Lazy::new(|| {
 
 static KNOWN_KEYS_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?:sk-(?:ant-|proj-|or-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,}|csk-[A-Za-z0-9]{20,}|fw_[A-Za-z0-9]{16,})",
+        r"(^|[^A-Za-z0-9_-])(sk-(?:ant-|proj-|or-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,}|csk-[A-Za-z0-9]{20,}|fw_[A-Za-z0-9]{16,})",
     )
     .unwrap()
 });
@@ -79,7 +79,7 @@ pub fn redact_secrets_always(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let mut out = KNOWN_KEYS_RE.replace_all(text, "<redacted>").into_owned();
+    let mut out = KNOWN_KEYS_RE.replace_all(text, "${1}<redacted>").into_owned();
     out = BEARER_RE
         .replace_all(&out, "${1}<redacted>")
         .into_owned();
@@ -288,5 +288,24 @@ mod tests {
         assert_eq!(redact_secrets_always(safe), safe);
         assert!(!contains_raw_secret(safe));
         assert!(contains_raw_secret("password=RealPass999"));
+    }
+
+    #[test]
+    fn boundary_safe_redaction_preserves_kebab_identifiers() {
+        let benign = "检查 /Users/libo/projects/项目管理/task-frontend-worktree 与容器 phoenix-task-frontend-18089、my-sk-project-helper-tool、flask-admin-dashboard-view";
+        assert_eq!(redact_secrets_always(benign), benign);
+        assert!(!contains_raw_secret(benign));
+
+        let real = "OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop \"sk-ant-1234567890abcdef\" 密钥sk-1234567890abcdef https://hooks.example.com/sk-abcdefghijklmnop1234";
+        let masked = redact_secrets_always(real);
+        assert_eq!(
+            masked,
+            "OPENAI_API_KEY=<redacted> \"<redacted>\" 密钥<redacted> https://hooks.example.com/<redacted>",
+            "masked={masked}"
+        );
+        assert!(!contains_raw_secret(&masked));
+
+        let adj = "sk-1111111111111111 sk-2222222222222222";
+        assert_eq!(redact_secrets_always(adj), "<redacted> <redacted>");
     }
 }

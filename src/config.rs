@@ -143,6 +143,56 @@ pub fn load_keys_env() -> BTreeMap<String, String> {
     map
 }
 
+pub fn is_container_dir_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_lowercase().as_str(),
+        "projects" | "repos" | "workspace" | "workspaces" | "code" | "dev"
+    )
+}
+
+pub fn is_container_parent_dir(path: &Path) -> bool {
+    let leaf = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if !is_container_dir_name(leaf) {
+        return false;
+    }
+    if !path.join(".git").exists() {
+        return true;
+    }
+    const MANIFESTS: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "Makefile",
+        "CMakeLists.txt",
+    ];
+    if MANIFESTS.iter().any(|m| path.join(m).exists()) {
+        return false;
+    }
+    fs::read_dir(path)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().is_dir())
+        .take(2)
+        .count()
+        >= 2
+}
+
+fn norm_root_string(p: &Path) -> String {
+    let mut s = p.to_string_lossy().replace('\\', "/");
+    if s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s = s.to_lowercase();
+    }
+    s
+}
+
 pub fn project_root(cwd: &str) -> String {
     let trimmed = cwd.trim();
     if trimmed.is_empty() {
@@ -156,26 +206,226 @@ pub fn project_root(cwd: &str) -> String {
         resolved.clone()
     };
     let mut cur: &Path = &start_dir;
+    let mut prev_child: Option<&Path> = None;
     let mut found_git: Option<PathBuf> = None;
     loop {
         if cur.join(".git").exists() {
-            found_git = Some(cur.to_path_buf());
+            // Do not climb into an outer multi-project container meta-.git (e.g. ~/projects/.git).
+            if let Some(child) = prev_child.filter(|_| is_container_parent_dir(cur)) {
+                found_git = Some(child.to_path_buf());
+            } else {
+                found_git = Some(cur.to_path_buf());
+            }
             break;
         }
+        prev_child = Some(cur);
         match cur.parent() {
             Some(p) if p != cur => cur = p,
             _ => break,
         }
     }
-    let root = found_git.unwrap_or(start_dir);
-    let mut s = root.to_string_lossy().replace('\\', "/");
-    if s.len() > 1 && s.ends_with('/') {
-        s.pop();
+    norm_root_string(&found_git.unwrap_or(start_dir))
+}
+
+/// Infer a single dominant child project `(name, project_root)` from weighted path mentions inside container dirs.
+pub fn infer_project_from_paths(
+    container_hint: &str,
+    texts: &[(&str, usize)],
+) -> Option<(String, String)> {
+    let mut hint_pairs: Vec<(String, PathBuf)> = Vec::new();
+    let mut hint_canon_keys: Vec<String> = Vec::new();
+    if !container_hint.trim().is_empty() {
+        let exp = expand_tilde(container_hint);
+        let can = fs::canonicalize(&exp).unwrap_or_else(|_| exp.clone());
+        if is_container_parent_dir(&can) || is_container_parent_dir(&exp) {
+            let p_can = norm_root_string(&can);
+            let p_exp = norm_root_string(&exp);
+            hint_canon_keys.push(p_can.to_lowercase());
+            hint_pairs.push((p_can.clone(), can.clone()));
+            if p_exp != p_can {
+                hint_pairs.push((p_exp, can));
+            }
+        }
     }
-    if cfg!(windows) {
-        s = s.to_lowercase();
+
+    let mut children_cache: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let child_dirs_for = |cdir: &Path, cache: &mut BTreeMap<String, Vec<String>>| -> Vec<String> {
+        let key = norm_root_string(cdir);
+        if let Some(cached) = cache.get(&key) {
+            return cached.clone();
+        }
+        let mut names: Vec<String> = if cdir.is_dir() {
+            fs::read_dir(cdir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().is_dir())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        cache.insert(key, names.clone());
+        names
+    };
+
+    let is_seg_end = |ch: char| {
+        matches!(
+            ch,
+            '/' | '\\'
+                | '"'
+                | '\''
+                | '`'
+                | ','
+                | ';'
+                | ':'
+                | ')'
+                | ']'
+                | '}'
+                | '，'
+                | '；'
+                | '：'
+                | '）'
+                | '」'
+                | '》'
+                | '。'
+                | '?'
+                | '#'
+        ) || ch.is_whitespace()
+    };
+
+    let mut scores: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
+    let mut add_hit = |name: &str, root: PathBuf, w: usize| {
+        let clean_n = name.trim();
+        if clean_n.is_empty()
+            || clean_n.starts_with('.')
+            || is_container_dir_name(clean_n)
+            || matches!(clean_n, "unknown" | "未知" | "general" | "未归类" | "unscoped")
+        {
+            return;
+        }
+        let r_can = fs::canonicalize(&root).unwrap_or(root);
+        let r_str = norm_root_string(&r_can);
+        let key = r_str.to_lowercase();
+        let entry = scores
+            .entry(key)
+            .or_insert_with(|| (clean_n.to_string(), r_str, 0));
+        entry.2 += w;
+    };
+
+    let match_container_rest = |cdir: &Path, rest: &str, cache: &mut BTreeMap<String, Vec<String>>| -> Option<(String, PathBuf)> {
+        let kids = child_dirs_for(cdir, cache);
+        for kid in &kids {
+            if let Some(after) = rest.strip_prefix(kid.as_str()) {
+                if after.is_empty() || after.chars().next().is_some_and(is_seg_end) {
+                    return Some((kid.clone(), cdir.join(kid)));
+                }
+            }
+        }
+        let seg: String = rest.chars().take_while(|c| !is_seg_end(*c)).collect();
+        if !seg.is_empty() && !seg.starts_with('.') && !is_container_dir_name(&seg) {
+            return Some((seg.clone(), cdir.join(&seg)));
+        }
+        None
+    };
+
+    let is_single_user_home_prefix = |pfx: &str| -> bool {
+        let mut rest = "";
+        if let Some(r) = pfx.strip_prefix("/Users/") {
+            rest = r;
+        } else if let Some(r) = pfx.strip_prefix("/home/") {
+            rest = r;
+        }
+        !rest.is_empty() && !rest.contains('/')
+    };
+
+    const CONTAINERS: &[&str] = &["projects", "repos", "workspace", "workspaces", "code", "dev"];
+    for &(raw_text, weight) in texts {
+        if raw_text.is_empty() || weight == 0 {
+            continue;
+        }
+        let norm_txt = raw_text.replace('\\', "/");
+        let norm_low = if cfg!(windows) { norm_txt.to_lowercase() } else { String::new() };
+        let mut matched_spans: Vec<(usize, usize)> = Vec::new();
+        for (hint_prefix, hint_dir) in &hint_pairs {
+            let pfx_slash = format!("{hint_prefix}/");
+            let hay: &str = if cfg!(windows) { &norm_low } else { &norm_txt };
+            let mut from = 0usize;
+            while let Some(pos) = hay[from..].find(&pfx_slash) {
+                let s = from + pos;
+                let left_ok = s == 0 || is_seg_end(norm_txt[..s].chars().next_back().unwrap_or(' '));
+                if left_ok && !matched_spans.iter().any(|&(a, b)| s >= a && s < b) {
+                    if let Some((n, p)) = match_container_rest(hint_dir, &norm_txt[s + pfx_slash.len()..], &mut children_cache) {
+                        add_hit(&n, p, weight);
+                        let mut end_pos = (s + pfx_slash.len() + n.len()).min(norm_txt.len());
+                        while let Some(ch) = norm_txt[end_pos..].chars().next() {
+                            if is_seg_end(ch) && ch != '/' { break; }
+                            end_pos += ch.len_utf8();
+                        }
+                        matched_spans.push((s, end_pos));
+                    }
+                }
+                from = s + pfx_slash.len();
+            }
+        }
+        for cname in CONTAINERS {
+            let needle = format!("/{cname}/");
+            let mut from = 0usize;
+            while let Some(pos) = norm_txt[from..].find(&needle) {
+                let abs_slash = from + pos;
+                if matched_spans.iter().any(|&(a, b)| abs_slash >= a && abs_slash < b) {
+                    from = abs_slash + needle.len();
+                    continue;
+                }
+                let before = &norm_txt[..abs_slash];
+                let container_start = before
+                    .rmatch_indices(|c: char| is_seg_end(c) && c != '/' && c != ':')
+                    .next()
+                    .map(|(i, m)| i + m.len())
+                    .unwrap_or(0);
+                let prefix = &norm_txt[container_start..abs_slash];
+                let raw_cdir = format!("{prefix}/{cname}");
+                let exp_cdir = expand_tilde(&raw_cdir);
+                let cdir = fs::canonicalize(&exp_cdir).unwrap_or(exp_cdir);
+                let cdir_key = norm_root_string(&cdir).to_lowercase();
+                if hint_canon_keys.contains(&cdir_key) {
+                    from = abs_slash + needle.len();
+                    continue;
+                }
+                let is_win_drive = prefix.len() >= 2 && prefix.as_bytes()[0].is_ascii_alphabetic() && prefix.as_bytes()[1] == b':';
+                let is_trusted_virtual = prefix == "~" || is_single_user_home_prefix(prefix) || is_win_drive;
+                let is_valid_container = if cdir.is_dir() {
+                    is_container_parent_dir(&cdir) && (prefix.starts_with('/') || prefix == "~" || is_win_drive)
+                } else {
+                    is_trusted_virtual
+                };
+                if is_valid_container {
+                    if let Some((n, p)) = match_container_rest(&cdir, &norm_txt[abs_slash + needle.len()..], &mut children_cache) {
+                        add_hit(&n, p, weight);
+                        let mut end_pos = (abs_slash + needle.len() + n.len()).min(norm_txt.len());
+                        while let Some(ch) = norm_txt[end_pos..].chars().next() {
+                            if is_seg_end(ch) && ch != '/' { break; }
+                            end_pos += ch.len_utf8();
+                        }
+                        matched_spans.push((container_start, end_pos));
+                    }
+                }
+                from = abs_slash + needle.len();
+            }
+        }
     }
-    s
+
+    let mut ranked: Vec<(String, String, usize)> = scores.into_values().collect();
+    ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    match ranked.as_slice() {
+        [(n, r, _)] => Some((n.clone(), r.clone())),
+        [(n, r, top), (_, _, second), ..] if *top >= second.saturating_mul(2) => {
+            Some((n.clone(), r.clone()))
+        }
+        _ => None,
+    }
 }
 
 pub fn env_lang() -> &'static str {
@@ -340,5 +590,52 @@ mod tests {
         drop(g3);
 
         let _ = fs::remove_dir_all(&tmp_state);
+    }
+
+    #[test]
+    fn container_meta_git_does_not_swallow_child_projects_and_path_inference_handles_spaces() {
+        let base = env::temp_dir().join(format!(
+            "lmemory-proj-infer-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(9)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let container = base.join("projects");
+        let sub_a = container.join("案例库 - 网站行业");
+        let sub_b = container.join("项目管理");
+        fs::create_dir_all(container.join(".git")).unwrap();
+        fs::create_dir_all(sub_a.join("scripts")).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+
+        assert!(is_container_parent_dir(&container));
+        let sub_a_scripts = sub_a.join("scripts");
+        let resolved = project_root(sub_a_scripts.to_str().unwrap());
+        let expected_a = norm_root_string(&fs::canonicalize(&sub_a).unwrap_or(sub_a.clone()));
+        assert_eq!(resolved, expected_a, "resolved={resolved}");
+
+        let txt = format!("请核对 {}/scripts/init-run.ts 的逻辑", sub_a.display());
+        let inferred = infer_project_from_paths(container.to_str().unwrap(), &[(&txt, 3)]).unwrap();
+        assert_eq!(inferred.0, "案例库 - 网站行业");
+        assert_eq!(inferred.1, expected_a);
+
+        // Non-dominant tie across two projects returns None
+        let tie_a = format!("{}/a.rs", sub_a.display());
+        let tie_b = format!("{}/b.rs", sub_b.display());
+        assert!(infer_project_from_paths(container.to_str().unwrap(), &[(&tie_a, 2), (&tie_b, 2)]).is_none());
+
+        // Multibyte CJK punctuation adjacent to container path must not panic, inner /src/code/ must not self-tie,
+        // and non-home virtual URLs like /api/projects/create must be ignored.
+        let cjk_punct = format!(
+            "报错：{}/src/code/parser.rs 与测试 /api/projects/create",
+            sub_a.display()
+        );
+        let inferred_cjk = infer_project_from_paths(container.to_str().unwrap(), &[(&cjk_punct, 2)]).unwrap();
+        assert_eq!(inferred_cjk.0, "案例库 - 网站行业");
+
+        // Windows drive-root container path support
+        let win_inf = infer_project_from_paths("", &[("D:\\projects\\WinSvc\\main.rs", 2)]).unwrap();
+        assert_eq!(win_inf.0, "WinSvc");
+        assert_eq!(win_inf.1.to_lowercase(), "d:/projects/winsvc");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

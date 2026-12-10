@@ -247,6 +247,53 @@ pub fn is_scheduled_sop_template_session(turns: &[RawTurnRef<'_>]) -> bool {
     !turns.iter().skip(1).any(|t| detect_correction_cue(t.ask).is_some())
 }
 
+static SQL_OR_FENCE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)```|(?:^\s*(?:--\s*[^\n]*\n\s*)*(?:SELECT\s+.+?\bFROM\b|INSERT\s+INTO\b|UPDATE\s+\S+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|UNIQUE\s+INDEX|INDEX|VIEW)\b|ALTER\s+TABLE\b|DROP\s+(?:TABLE|INDEX|VIEW)\b))|\bSELECT\b[\s\S]{1,400}\bFROM\b[\s\S]{1,300}\b(?:WHERE|ORDER\s+BY|GROUP\s+BY|JOIN|LIMIT)\b").unwrap()
+});
+
+static ONE_OFF_COMMIT_AUTH_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)(?:授权仅暂存|仅暂存并提交|将本轮.*?提交并?推送|提交并?推送(?:本轮|本次|到\s*origin)|把本轮.*?(?:提交|推送)).*(?:本轮|本次|\d+\s*个(?:目标)?文件|origin/|Jenkins|Phase\s*\d)").unwrap()
+});
+
+static ONE_OFF_TASK_PROMPT_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)^\s*(?:依据|基于|参照|对照|只读核对|只读审计|只读检查|按上述|按本轮)\s+[^。\n]{0,160}(?:第\s*[一二三四五六七八九十\d]+\s*[章节行段页]|\.(?:md|rs|py|ts|js|json|sql)\b|/\.gemini/|1[）)])").unwrap()
+});
+
+static SLASH_CMD_START_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)^\s*(?:(?:请|先|继续|使用|用|按|执行|运行)\s*)*(?:/(?:develop-closed-loop|bug-fixing|talking-us|write-design-doc|code-review|code-review-multiagent|test-case|poteto-mode|pstack|plan|goal|swarm)\b)").unwrap()
+});
+
+static TASK_LOCATOR_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)(?:第\s*\d+(?:\s*[-–—]\s*\d+)?\s*行|1[）)].*2[）)]|轻量修复|只读核对|只读审计|隔离对比|评估暴露出|origin/|Jenkins|Phase\s*\d)").unwrap()
+});
+
+static DURABLE_RULE_HEAD_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)^\s*(?:以后都|以后一律|下次不要|下次一定|不要再|别再|禁止|严禁|必须先|记住|一律|不对[，,。！!]|改错了?|写错了?|建议以后|最好以后|from\s+now\s+on|never\s+(?:again|use|edit)|don'?t\s+ever|that'?s\s+wrong)").unwrap()
+});
+
+/// Filter raw SQL, one-off commit/push authorizations, and one-off task delegation prompts from local guardrail fallback.
+pub fn is_non_guardrail_one_off_prompt(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if SQL_OR_FENCE_RE.is_match(trimmed) || ONE_OFF_COMMIT_AUTH_RE.is_match(trimmed) || ONE_OFF_TASK_PROMPT_RE.is_match(trimmed) {
+        return true;
+    }
+    if SLASH_CMD_START_RE.is_match(trimmed)
+        && (TASK_LOCATOR_RE.is_match(trimmed) || (!trimmed.contains("每次对话") && !trimmed.contains("以后") && !trimmed.contains("通用规则")))
+    {
+        return true;
+    }
+    if trimmed.chars().count() > 160
+        && !DURABLE_RULE_HEAD_RE.is_match(trimmed)
+        && TASK_LOCATOR_RE.is_match(trimmed)
+    {
+        return true;
+    }
+    false
+}
+
 /// Check whether text leaks local user/repo paths or the project name, preventing unsafe global promotion.
 pub fn has_project_specific_leak(text: &str, project_name: &str) -> bool {
     if GLOBAL_LEAK_PATH_RE.is_match(text) {
@@ -321,7 +368,7 @@ pub fn extract_from_turns_local(project: &str, turns: &[RawTurnRef<'_>], start_i
     let mut items = Vec::new();
     for (idx, t) in turns.iter().enumerate().skip(start_idx) {
         let ask = t.ask.trim();
-        if ask.is_empty() || ask.chars().count() > 1000 {
+        if ask.is_empty() || ask.chars().count() > 1000 || is_non_guardrail_one_off_prompt(ask) {
             continue;
         }
         if let Some(caps) = ARROW_INLINE_RE.captures(ask) {
@@ -679,6 +726,7 @@ pub fn extract_guardrails_from_vault(
                     .or_else(|| PENDING_CAND_EN_RE.captures(line).map(|c| (c[2].to_string(), c[3].to_string(), c[6].to_string())));
                 let Some((said, c_proj, tail)) = caps else { continue; };
                 if !matches!(tail.as_str(), "待下次蒸馏判定" | "待蒸馏确认" | "pending the next distill") { continue; }
+                if SQL_OR_FENCE_RE.is_match(&said) || (!use_llm && is_non_guardrail_one_off_prompt(&said)) { continue; }
                 if let Some((cat, _)) = detect_correction_cue(&said) {
                     cands.push(CandTurn {
                         id: format!("c{}", cands.len()), source_rel: rel.clone(),
@@ -694,7 +742,8 @@ pub fn extract_guardrails_from_vault(
         let turns: Vec<_> = parse_page_turns(&meta, &raw).into_iter().filter(|t| !t.is_digest_bullet).collect();
         for (idx, t) in turns.iter().enumerate() {
             let ask = t.ask_raw.trim();
-            if ask.is_empty() || ask.chars().count() > 1000 { continue; }
+            if ask.is_empty() || ask.chars().count() > 1000 || SQL_OR_FENCE_RE.is_match(ask) { continue; }
+            if !use_llm && is_non_guardrail_one_off_prompt(ask) { continue; }
             if let Some((cat, _)) = detect_correction_cue(ask) {
                 let prev = idx.checked_sub(1).and_then(|pi| turns.get(pi));
                 cands.push(CandTurn {
@@ -831,4 +880,74 @@ pub fn extract_guardrails_from_vault(
         "scanned_files": scanned_files, "candidates": cands.len(), "created": created, "merged": merged,
         "superseded": superseded, "llm_used": llm_used, "llm_failed_batches": llm_failed_batches, "items": items_out,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_fallback_filters_sql_commit_auth_and_slash_task_prompts_but_keeps_real_corrections() {
+        let turns = [
+            RawTurnRef {
+                hm: "10:00",
+                ask: "-- 导出领动后台全量行业字典\nSELECT ID AS industry_id, INDUSTRY_NAME FROM phoenix_industry ORDER BY ID;",
+                answer: "已执行。",
+                actions: &[],
+            },
+            RawTurnRef {
+                hm: "10:01",
+                ask: "SELECT payload->'$.id' FROM inq_projects WHERE status='active';",
+                answer: "ok",
+                actions: &[],
+            },
+            RawTurnRef {
+                hm: "10:02",
+                ask: "授权仅暂存并提交推送本次前后端拆分 Phase 4 后端瘦身的 10 个目标文件（scripts/build/stage-runtime.mjs）",
+                answer: "收到",
+                actions: &[],
+            },
+            RawTurnRef {
+                hm: "10:03",
+                ask: "用 /bug-fixing 修复 /Users/libo/.gemini/config/hooks/closed-loop-agy.py 第 68-79 行只读误判",
+                answer: "收到",
+                actions: &[],
+            },
+            RawTurnRef {
+                hm: "10:04",
+                ask: "使用 /develop-closed-loop 轻量修复并核对：1）在 lint_post.py 第 352 行修复分句；2）只读对比",
+                answer: "收到",
+                actions: &[],
+            },
+            RawTurnRef {
+                hm: "10:05",
+                ask: "依据 talking-us-eval-100.md 第六节暴露的 F1–F4 失误模式，修改 SKILL.md",
+                answer: "收到",
+                actions: &[],
+            },
+            RawTurnRef {
+                hm: "10:06",
+                ask: "改错了！不要修改 /Users/libo/projects/Lmemory/src/ops.rs 的锁顺序",
+                answer: "已恢复锁顺序",
+                actions: &[],
+            },
+            RawTurnRef {
+                hm: "10:07",
+                ask: "以后提交前必须先执行 cargo test 定向测试再汇报",
+                answer: "明白",
+                actions: &[],
+            },
+            RawTurnRef {
+                hm: "10:08",
+                ask: "/code-review 以后每次对话都必须先核对完整 diff 再下结论",
+                answer: "明白",
+                actions: &[],
+            },
+        ];
+        let items = extract_from_turns_local("Lmemory", &turns, 0);
+        assert_eq!(items.len(), 3, "items={items:?}");
+        assert!(items[0].value.contains("src/ops.rs"));
+        assert!(items[1].value.contains("cargo test"));
+        assert!(items[2].value.contains("核对完整 diff"));
+    }
 }

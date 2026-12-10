@@ -135,9 +135,15 @@ impl RecallProjectCtx {
         if t.is_empty() { return None; }
         if t.contains('/') || t.contains('\\') || t.starts_with('~') {
             let root = crate::config::project_root(t);
+            if crate::config::is_container_parent_dir(Path::new(&root)) {
+                return None;
+            }
             let name = Path::new(&root).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
             Some(Self { project_root: root, project_name: name })
         } else {
+            if crate::config::is_container_dir_name(t) {
+                return None;
+            }
             Some(Self { project_root: String::new(), project_name: t.to_string() })
         }
     }
