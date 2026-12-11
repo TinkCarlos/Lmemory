@@ -10,8 +10,18 @@ answer from your own memory.
 
 ## Ask
 
-Call the `lmemory_ask` MCP tool with the question in the user's words (`route: "correction"` when the question is
-about what was corrected). Then:
+Call `lmemory_ask` with one question per lookup (`route: "correction"` for past corrections). Query current-project
+requirements and cross-project precedents separately, and tailor the query shape to the route:
+
+- **Cross-project precedent / complex workflow** (`route: "search"`): write one short sentence naming the subject,
+  action, and evidence to verify.
+- **Past corrections (`route: "correction"`) & current-project rules**: keep only concrete subject + rule/change
+  keywords (project/module/component/config names). Do NOT pad with generic filler like "之前纠正过哪些要求",
+  "有哪些规范", or "当前项目" (which dilutes lexical matching or matches template stubs). Example:
+  `案例库 原生下拉列表 AppSelect Logo` rather than `案例库前端页面下拉列表之前纠正过哪些要求？`.
+- **Exact identifiers**: preserve verbatim; use the identifier alone for a simple lookup.
+
+Then:
 
 - Answer from the `how` line and the matching lines, and say which page it came from (the path in the receipt).
 - A page with `status=superseded` is out of force; prefer the page that replaced it.

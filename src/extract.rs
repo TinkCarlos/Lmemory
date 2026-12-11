@@ -111,6 +111,8 @@ pub enum SkillAction {
 pub struct ReflectionResult {
     pub items: Vec<MemoryItem>,
     pub skill_actions: Vec<SkillAction>,
+    pub covered_turns: usize,
+    pub failed_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -481,6 +483,8 @@ pub fn reflect_from_turns_llm(
     }
     let mut all_items: Vec<MemoryItem> = Vec::new();
     let mut all_actions: Vec<SkillAction> = Vec::new();
+    let mut covered_turns = 0usize;
+    let mut failed_error: Option<String> = None;
     let mut chunk = String::new();
     let mut start_idx: usize;
     let mut idx = 0usize;
@@ -569,7 +573,16 @@ pub fn reflect_from_turns_llm(
             idx,
             chunk
         );
-        let raw = crate::llm::complete_for_agent(Some(vault), &prompt, "distill", Some(agent), cli_opt, model_opt)?;
+        let raw = match crate::llm::complete_for_agent(Some(vault), &prompt, "distill", Some(agent), cli_opt, model_opt) {
+            Ok(r) => r,
+            Err(e) => {
+                if covered_turns > 0 {
+                    failed_error = Some(e);
+                    break;
+                }
+                return Err(e);
+            }
+        };
         let mut parsed_ok = false;
         if let (Some(s), Some(e)) = (raw.find('{'), raw.rfind('}')) {
             if s <= e {
@@ -604,12 +617,20 @@ pub fn reflect_from_turns_llm(
             }
         }
         if !parsed_ok {
-            return Err(format!("invalid LLM JSON response: {}", raw.chars().take(160).collect::<String>()));
+            let err = format!("invalid LLM JSON response: {}", raw.chars().take(160).collect::<String>());
+            if covered_turns > 0 {
+                failed_error = Some(err);
+                break;
+            }
+            return Err(err);
         }
+        covered_turns = idx;
     }
     Ok(ReflectionResult {
         items: dedupe_intra_session_items(all_items),
         skill_actions: all_actions,
+        covered_turns,
+        failed_error,
     })
 }
 

@@ -820,8 +820,8 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
         let all_refs: Vec<_> = dturns.iter().map(|t| crate::extract::RawTurnRef { hm: &t.hm, ask: &t.ask, answer: &t.answer, actions: &t.actions }).collect();
         let skip_sop = matches!(mode, DistillMode::LlmOnly | DistillMode::LlmOrLocal)
             && crate::extract::is_scheduled_sop_template_session(&all_refs);
-        let collect_local = |guards: &mut Vec<DistillGuardrail>| {
-            for it in crate::extract::extract_from_turns_local(&proj, &all_refs, dc) {
+        let collect_local = |guards: &mut Vec<DistillGuardrail>, start_dc: usize| {
+            for it in crate::extract::extract_from_turns_local(&proj, &all_refs, start_dc) {
                 if it.kind == "guardrail" {
                     guards.push(DistillGuardrail { when: it.when, wrong: it.old_value, rule: it.value, scope: it.scope, category: it.category });
                 }
@@ -850,16 +850,24 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
                         arr.extend(pl.into_iter().skip(skip));
                         bullets = arr;
                     }
-                    db = bullets.join("\n"); dc = dturns.len();
+                    db = bullets.join("\n");
+                    dc = (dc + res.covered_turns).min(dturns.len());
                     if !db.is_empty() || !ext_guards.is_empty() || !ext_skills.is_empty() { dist_now = true; }
+                    if let Some(err) = res.failed_error {
+                        dist_fail = true;
+                        eprintln!("distill {} {sid_tag} (partial {dc}/{}): {}", sess.agent, dturns.len(), err.chars().take(180).collect::<String>());
+                        if mode == DistillMode::LlmOrLocal && dc < dturns.len() {
+                            collect_local(&mut ext_guards, dc);
+                        }
+                    }
                 }
                 Err(e) => {
                     dist_fail = true; eprintln!("distill {} {sid_tag}: {}", sess.agent, e.chars().take(180).collect::<String>());
-                    if mode == DistillMode::LlmOrLocal { collect_local(&mut ext_guards); }
+                    if mode == DistillMode::LlmOrLocal { collect_local(&mut ext_guards, dc); }
                 }
             }
         } else if !skip_sop {
-            collect_local(&mut ext_guards);
+            collect_local(&mut ext_guards, dc);
         }
     }
     let title_slug = safe_title_slug(if sess.custom_title.is_empty() { &dturns[0].ask } else { &sess.custom_title }, 40);
@@ -1988,6 +1996,79 @@ mod tests {
         let sk_after = fs::read_to_string(&sk_file).unwrap();
         assert!(sk_after.contains("status: active"), "cited draft skill must promote to active: {sk_after}");
         assert!(host_dir.join("lmemory-auto-case-init-dry-run/SKILL.md").is_file(), "promoted skill must sync to host_dir");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_multisegment_distill_preserves_partial_progress_and_resumes_tail() {
+        use std::sync::atomic::Ordering;
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-partial-distill-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(9)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, state, cache, sess_dir) = (base.join("vault"), base.join("state"), base.join("cache"), base.join("sessions"));
+        for d in [&vault.join("05 时间日志/会话摘录"), &vault.join("02 经验与方法/技能"), &vault.join("90 系统文件/Agent记忆"), &state, &cache, &sess_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(vault.join("90 系统文件/Agent记忆/纠错与取代记录.md"), "---\ntitle: 纠错与取代记录\nstatus: active\n---\n\n# 纠错与取代记录\n").unwrap();
+
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let fpath = sess_dir.join("rollout-multiseg.jsonl");
+        let pad = "detail_step_check ".repeat(200); // ~3600 chars per turn -> 2 turns (~7200) per 8500-char segment
+        let mut rows = vec![serde_json::json!({"type":"session_meta","payload":{"id":"cccc1111-2222-3333-4444-555555555555","cwd":"/Users/dev/repos/GeoApp"}})];
+        for idx in 0..6usize {
+            let ts = format!("{today}T0{}:00:00Z", idx + 1);
+            rows.push(serde_json::json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text": format!("步骤 {} 请执行网关核查并记录配置 {}", idx + 1, pad)}]}}));
+            rows.push(serde_json::json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text": format!("已完成步骤 {} 的核查确认。", idx + 1)}]}}));
+        }
+        fs::write(&fpath, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        let seg1_reply = serde_json::json!({
+            "items": [
+                {"kind": "decision", "scope": "project", "entity": "gateway", "slot": "body_limit", "value": "Nginx client_max_body_size 设为 25m", "old_value": "", "ts": "09:00"},
+                {"kind": "guardrail", "scope": "project", "entity": "gateway", "slot": "check_cm", "value": "修改网关限制前必须先只读核对 nginx-release-runtime ConfigMap", "old_value": "未核对直接修改", "when": "变更上传限制", "category": "process_rule", "ts": "09:00"}
+            ],
+            "skill_actions": [
+                {"action": "create", "slug": "lmemory-auto-geo-gateway-check", "name": "GEO 网关限制核查", "scope": "project", "use_when": "核查生产网关上传限制时", "steps": ["读取 nginx-release-runtime ConfigMap", "比对 client_max_body_size 与应用上限"], "pitfalls": [], "verify_cmd": "kubectl get cm nginx-release-runtime-config -o yaml", "confidence": "high"}
+            ]
+        }).to_string();
+        let seg2_reply = serde_json::json!({
+            "items": [
+                {"kind": "decision", "scope": "project", "entity": "db", "slot": "migration", "value": "保留 083_multi_format_intake 迁移版本", "old_value": "", "ts": "09:02"}
+            ],
+            "skill_actions": []
+        }).to_string();
+        let seg3_reply = serde_json::json!({
+            "items": [
+                {"kind": "guardrail", "scope": "project", "entity": "deploy", "slot": "rollback", "value": "发布前必须验证回滚脚本可用", "old_value": "未验证回滚", "when": "上线前检查", "category": "missing_test", "ts": "09:05"}
+            ],
+            "skill_actions": []
+        }).to_string();
+
+        let (api_url, hits, _srv) = spawn_stub_openai(vec![
+            (200, seg1_reply),
+            (200, seg2_reply),
+            (500, "upstream stream error".into()),
+            (200, seg3_reply),
+        ]);
+        setup_stub_env(&mut _env, &base, &state, &cache, api_url);
+
+        // First run: segments 1 & 2 succeed, segment 3 fails -> partial results MUST persist and dist_fail MUST stay true
+        let (_, dist1, gw1, dist_fail1) = import_single_file_reflect(&vault, &fpath, Some("codex"), None, None).unwrap();
+        assert!(dist1 && dist_fail1 && gw1 >= 1, "partial distill must persist segment 1-2 while keeping dist_fail=true: dist={dist1} gw={gw1} fail={dist_fail1}");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let exc_path = fs::read_dir(vault.join("05 时间日志/会话摘录")).unwrap().flatten().next().unwrap().path();
+        let exc_raw = fs::read_to_string(&exc_path).unwrap();
+        assert!(exc_raw.contains("digest_turns: 4"), "expected digest_turns: 4 after 2 of 3 segments succeeded, got:\n{exc_raw}");
+        assert!(vault.join("02 经验与方法/技能/技能｜GEO 网关限制核查.md").is_file());
+
+        // Second run: resumes strictly from turn index 4 (only 1 additional LLM request), finishes remaining turns
+        let (_, dist2, gw2, dist_fail2) = import_single_file_reflect(&vault, &fpath, Some("codex"), None, None).unwrap();
+        assert!(dist2 && !dist_fail2 && gw2 >= 1, "resumed run must finish remaining segment cleanly: dist={dist2} gw={gw2} fail={dist_fail2}");
+        assert_eq!(hits.load(Ordering::SeqCst), 4, "resumed run must only call LLM for the remaining segment");
+        let exc_after = fs::read_to_string(&exc_path).unwrap();
+        assert!(exc_after.contains("digest_turns: 6"), "expected digest_turns: 6 after full completion, got:\n{exc_after}");
 
         let _ = fs::remove_dir_all(&base);
     }

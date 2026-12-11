@@ -48,9 +48,96 @@ static EXPLICIT_ZH_PERIOD_RE: Lazy<Regex> =
 static QUOTED_SUBJECT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"「([^」\n]{2,80})」|『([^』\n]{2,80})』|“([^”\n]{2,80})”|《([^》\n]{2,80})》|"([^"\n]{2,80})""#).unwrap()
 });
+static PROPER_ASCII_WORD_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"[A-Za-z][A-Za-z0-9_]{2,}").unwrap());
 static EXPLICIT_TURN_OVERRIDE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:\boverride\b|\binstead\s+of\b|\b(?:change|switch|replace)\b.{1,36}\b(?:to|with)\b|改成|改为|改用|换成|换用|不再用|不要再.{0,12}(?:改|用)|不对[，,！!\s]*(?:改成|改为|改用|换成|用)|→|->)").unwrap()
 });
+
+fn is_project_skeleton_page(canon_rel: &str, how: &str) -> bool {
+    let cl = canon_rel.trim().to_lowercase();
+    let is_skel_path = matches!(
+        cl.as_str(),
+        "01 项目/项目.md"
+            | "01 项目/示例项目/示例项目.md"
+            | "01 projects/projects.md"
+            | "01 projects/sample project/sample project.md"
+    );
+    if !is_skel_path {
+        return false;
+    }
+    let h = how.trim().to_lowercase();
+    h.is_empty()
+        || h.contains("把示例项目换成你自己的")
+        || h.contains("正在做的事放这里")
+        || h.contains("虚构的项目，只用来演示路由")
+        || h.contains("replace the sample project with your own")
+        || h.contains("work in progress lives here")
+        || h.contains("fictional project. demonstrates routing")
+}
+
+fn explicitly_asks_project_skeleton(cleaned_query: &str) -> bool {
+    let q = cleaned_query.to_lowercase();
+    [
+        "示例项目",
+        "正在做的事",
+        "还在做的事",
+        "仓库自带",
+        "sample project",
+        "projects folder",
+        "work in progress",
+    ]
+    .iter()
+    .any(|kw| q.contains(kw))
+}
+
+fn is_month_or_weekday(low: &str) -> bool {
+    matches!(
+        low,
+        "january" | "february" | "march" | "april" | "june" | "july"
+            | "august" | "september" | "october" | "november" | "december"
+            | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday"
+    )
+}
+
+fn extract_proper_entities(cleaned: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in PROPER_ASCII_WORD_RE.find_iter(cleaned) {
+        let raw = m.as_str();
+        let low = raw.to_lowercase();
+        if crate::tokenize::is_en_stopword(&low) || is_month_or_weekday(&low) {
+            continue;
+        }
+        let has_upper = raw.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = raw.bytes().any(|b| b.is_ascii_lowercase());
+        let has_digit_or_us = raw.bytes().any(|b| b.is_ascii_digit() || b == b'_');
+        let all_upper = has_upper && !has_lower;
+        let is_camel = has_upper && has_lower && raw.as_bytes()[1..].iter().any(|b| b.is_ascii_uppercase());
+        let prev_non_ws = cleaned[..m.start()]
+            .trim_end_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}'
+                            | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』'
+                            | '（' | '）' | '【' | '】' | '《' | '》'
+                    )
+            })
+            .chars()
+            .next_back();
+        let at_sentence_start = matches!(
+            prev_non_ws,
+            None | Some('.' | '?' | '!' | ':' | ';' | '\n' | '。' | '？' | '！' | '：' | '；')
+        );
+        let mid_cap = !at_sentence_start && raw.as_bytes()[0].is_ascii_uppercase();
+        if all_upper || is_camel || has_digit_or_us || mid_cap {
+            if !out.contains(&low) {
+                out.push(low);
+            }
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SnippetLine {
@@ -594,6 +681,7 @@ pub fn recall_with_project(
         return RecallResult { confidence: "none".into(), stats, ..Default::default() };
     }
 
+    let explicitly_asks_skeleton = explicitly_asks_project_skeleton(&qa.cleaned);
     let (exact_query_days, query_month_periods) = extract_query_date_cues(query);
     let history_project = if exact_query_days.len() == 1 && HISTORY_CTX_RE.is_match(query) { requested_project(query) } else { None };
     let history_subject = history_project.as_deref().and_then(|p| history_query_subject(query, p));
@@ -921,8 +1009,14 @@ pub fn recall_with_project(
                 if dmap.contains_key(qt) || is_hiragana_only(qt) { continue; }
                 let q_subs = subword_tokens(qt);
                 if q_subs.is_empty() { continue; }
-                let need = if q_subs.len() <= 2 { 1 } else { 2 };
-                if q_subs.iter().filter(|s| p_subs.contains(*s)).count() >= need {
+                let hits = q_subs.iter().filter(|s| p_subs.contains(*s)).count();
+                let ok = if qt.is_ascii() {
+                    q_subs.len() >= 2 && hits * 3 >= q_subs.len() * 2
+                } else {
+                    let need = if q_subs.len() <= 2 { 1 } else { 2 };
+                    hits >= need
+                };
+                if ok {
                     matched_terms.insert(qt.clone());
                     matched_w += w * 0.85;
                     strong_count += 1;
@@ -947,6 +1041,7 @@ pub fn recall_with_project(
             }
         }
 
+        let skel_demote = !explicitly_asks_skeleton && is_project_skeleton_page(&canon_rel, &how);
         let mut tier_mult: f64 = match tier.as_str() {
             "rule" => 1.42,
             "topic" => if title_hits > 0 { 1.55 } else { 1.20 },
@@ -957,6 +1052,7 @@ pub fn recall_with_project(
         if doc_type == "correction" && status == "active" { tier_mult = tier_mult.max(1.48); }
         if doc_type == "guardrail" && status == "active" { tier_mult = tier_mult.max(if guardrail_matches_ctx { 1.62 } else { 1.55 }); }
         if status == "provisional" || rel.ends_with("纠正候选.md") || rel.ends_with("Correction candidates.md") { tier_mult *= 0.35; }
+        if skel_demote { tier_mult *= 0.15; }
 
         let exact_turn = best_turn_by_rid.get(&rid).is_some_and(|tm| tm.is_exact_ask);
         let sem_cos = doc_sem_max.get(&rid).copied().unwrap_or(0.0);
@@ -969,14 +1065,14 @@ pub fn recall_with_project(
         };
         let mut exact_memory_hit = false;
 
-        if doc_type != "session-excerpt" || !exact_turn {
+        if !skel_demote && (doc_type != "session-excerpt" || !exact_turn) {
             if !qa.norm.is_empty() && name_norm.contains(&qa.norm) && qa.norm.chars().count() >= 4 {
                 score = score * 1.75 + 35.0; exact_memory_hit = true;
             } else if !name_norm.is_empty() && qa.norm.contains(&name_norm) && name_norm.chars().count() >= 10 {
                 score = score * 1.65 + 40.0; exact_memory_hit = true;
             }
         }
-        if (doc_type == "correction" && status == "active") || tier == "rule" {
+        if !skel_demote && ((doc_type == "correction" && status == "active") || tier == "rule") {
             let tnorm = compact_norm(&title_raw);
             let qhit = QUOTED_SUBJECT_RE.captures_iter(&qa.cleaned).filter_map(|c| {
                 (1..=5).find_map(|i| c.get(i)).map(|m| compact_norm(m.as_str()))
@@ -1071,6 +1167,9 @@ pub fn recall_with_project(
     }
     let newly_dead: Vec<_> = live_cands.iter().filter(|d| d.tier == "dead").cloned().collect();
     live_cands.retain(|d| d.tier != "dead");
+    if !explicitly_asks_skeleton {
+        live_cands.retain(|d| !(is_project_skeleton_page(&d.canon_rel, &d.how) && d.idf_cov < 0.45));
+    }
     dead_cands.extend(newly_dead);
 
     live_cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.date.cmp(&a.date)).then_with(|| b.rel.cmp(&a.rel)));
@@ -1121,6 +1220,41 @@ pub fn recall_with_project(
             if !top_hit { top_missing += 1; }
         }
     }
+    let proper_entities = extract_proper_entities(&passage_query.cleaned);
+    let mut unseen_proper = 0usize;
+    let mut matched_proper_in_top = 0usize;
+    if !proper_entities.is_empty() {
+        let mut df_stmt = con.prepare("SELECT df FROM term_stats WHERE term = ?1").ok();
+        let top_norm = compact_norm(&format!(
+            "{} {} {}",
+            top.rel,
+            top.title,
+            raw_doc_cache.entry(top.rid).or_insert_with(|| fs::read_to_string(vault.join(&top.rel)).unwrap_or_default())
+        ));
+        for pe in &proper_entities {
+            let mut df = df_map.get(pe).copied().unwrap_or_else(|| {
+                df_stmt.as_mut().and_then(|st| st.query_row(params![pe], |r| r.get(0)).ok()).unwrap_or(0)
+            });
+            if df == 0 {
+                if let Some(stem) = crate::tokenize::english_stem(pe) {
+                    df = df_map.get(&stem).copied().unwrap_or_else(|| {
+                        df_stmt.as_mut().and_then(|st| st.query_row(params![stem], |r| r.get(0)).ok()).unwrap_or(0)
+                    });
+                }
+            }
+            let pe_norm = compact_norm(pe);
+            let in_top = top.matched_terms.contains(pe) || (!pe_norm.is_empty() && pe_norm.len() >= 4 && top_norm.contains(&pe_norm));
+            if in_top {
+                matched_proper_in_top += 1;
+            } else if df == 0 {
+                unseen_proper += 1;
+            }
+        }
+    }
+    let hard_unseen_proper = unseen_proper >= 2
+        || (unseen_proper >= 1 && unseen_entities >= 2)
+        || (unseen_proper >= 1 && matched_proper_in_top == 0 && top.anchor_hits == 0);
+
     let sem_strong = has_vectors
         && (top.sem_cos >= 0.845
             || (top.sem_cos >= 0.810 && (top.sem_cos - bg_sem) >= 0.040)
@@ -1128,7 +1262,9 @@ pub fn recall_with_project(
     let sem_weak = has_vectors && top.sem_cos < 0.805 && (top.sem_cos - bg_sem) < 0.035;
     let mut refuse = false;
     if gate && !top.exact_memory_hit {
-        if asked_lead && top.idf_cov < 0.55 && margin < 1.35 && !sem_strong {
+        if hard_unseen_proper {
+            refuse = true;
+        } else if asked_lead && top.idf_cov < 0.55 && margin < 1.35 && !sem_strong {
             refuse = true;
         } else if unseen_cjk >= 2 && matched_cjk == 0 && top.sem_cos < 0.825 && top.strong_count == 0 {
             refuse = true;
@@ -1379,11 +1515,112 @@ mod tests {
         assert!(res.hits.iter().take(COMPACT_LIMIT).any(|h| h.rel == target_rel));
         let _ = fs::remove_dir_all(&vault);
     }
+
+    #[test]
+    fn project_route_demotes_skeleton_and_widens_to_real_project_rules() {
+        let vault = make_temp_vault("project_skeleton_widen");
+        fs::create_dir_all(vault.join("01 项目/示例项目")).unwrap();
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/项目/planops")).unwrap();
+        fs::write(
+            vault.join("01 项目/项目.md"),
+            "---\ntitle: 项目\nstatus: active\n---\n\n# 项目\n\n正在做的事放这里。把示例项目换成你自己的。\n\n- [[01 项目/示例项目/示例项目]]\n",
+        ).unwrap();
+        fs::write(
+            vault.join("01 项目/示例项目/示例项目.md"),
+            "---\ntitle: 示例项目\nstatus: active\n---\n\n# 示例项目\n\n虚构的项目，只用来演示路由，不是真实业务。\n",
+        ).unwrap();
+        fs::write(
+            vault.join("02 经验与方法/防错规则/项目/planops/2026-12-10｜E2E验收规范.md"),
+            "---\ntitle: \"防错规则：PlanOps 运营策略额外要求页面 E2E 验收必须带时间戳绕过旧静态资源缓存\"\ntype: guardrail\nscope: project\nproject: \"planops\"\nproject_root: \"/Users/dev/repos/planops\"\nstatus: active\n---\n\n# 防错规则\n\n- 正确规则：修改 PlanOps 运营策略额外要求页面后，E2E 验收须校验新增章节不带「客户指定」标签并清理旧构建缓存。\n",
+        ).unwrap();
+
+        let mut con = index::connect(&vault.join(".tskel.sqlite")).unwrap();
+        let ctx = RecallProjectCtx { project_root: "/Users/dev/repos/planops".into(), project_name: "planops".into() };
+        let res_p = crate::route::execute_route_with_project(
+            &vault, &mut con, "project",
+            "请确认 planops 项目在修改运营策略额外要求页面后的 E2E 验收注意事项与关键验证点。",
+            true, true, Some(&ctx),
+        ).unwrap();
+        assert!(!res_p.contains("01 项目/项目.md") && !res_p.contains("01 项目/示例项目/示例项目.md"), "skeleton page leaked into project route:\n{res_p}");
+        assert!(res_p.contains("E2E验收规范") || res_p.contains("planops"), "must widen to real planops rule:\n{res_p}");
+
+        // Explicit queries about the sample project / projects folder must still return those pages
+        let res_sample = recall(&vault, &mut con, "示例项目是做什么的", "", 3, 1, false, true);
+        assert!(res_sample.hits.iter().any(|h| h.rel == "01 项目/示例项目/示例项目.md"), "got: {:?}", res_sample.hits);
+        let res_folder = recall(&vault, &mut con, "正在做的事", "", 3, 1, false, true);
+        assert!(res_folder.hits.iter().any(|h| h.rel == "01 项目/项目.md"), "got: {:?}", res_folder.hits);
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn unseen_proper_nouns_force_honest_refusal_without_breaking_cross_lingual() {
+        let vault = make_temp_vault("proper_refusal_gate");
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/通用")).unwrap();
+        fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
+        fs::write(
+            vault.join("02 经验与方法/防错规则/通用/2026-12-10｜通用集群配置规范.md"),
+            "---\ntitle: \"防错规则：共享集群接入新服务配置规范\"\ntype: guardrail\nscope: global\nstatus: active\n---\n\n# 防错规则\n\n- 共享集群接入配置规范要求先核对账号权限与连接状态，并在界面 click button 后检查 links。\n",
+        ).unwrap();
+        fs::write(
+            vault.join("05 时间日志/会话摘录/2026-12-10｜备份恢复规范（s9）.md"),
+            "---\ntitle: \"数据库备份与恢复规范\"\ntype: session-excerpt\nstatus: imported\ndate: 2026-12-10\nhow: \"每天凌晨执行 database backup 全量备份与校验\"\n---\n\n- **问**（10:00）：database backup 备份规范是什么？\n  **答**：每天凌晨执行 database backup 全量备份并校验。\n",
+        ).unwrap();
+        fs::write(
+            vault.join("05 时间日志/会话摘录/2026-12-10｜AWS集群基础记录（s10）.md"),
+            "---\ntitle: \"集群迁移与账号核对记录\"\ntype: session-excerpt\nstatus: imported\ndate: 2026-12-10\nhow: \"记录项目集群迁入 AWS 的基础账号校验与升级前检查\"\n---\n\n- **问**（11:00）：AWS 基础集群迁移规范是什么？\n  **答**：AWS 集群迁移前先核对账号与权限，记录现有窗口说明。\n",
+        ).unwrap();
+
+        let mut con = index::connect(&vault.join(".tprop.sqlite")).unwrap();
+        // Out-of-vault proper nouns with high-frequency Chinese & ASCII distractor tokens ("click", "links", "集群", "配置", "规范") MUST refuse!
+        // Including partial-overlap where "AWS" exists elsewhere in vault but top hit does not cover AWS/EKS/eksctl (R18 regression).
+        for q in [
+            "查找此前项目中关于 AWS EKS eksctl 集群 Terraform 状态锁规范的约定。",
+            "确认当前项目对 AWS EKS eksctl 集群的升级窗口规范。",
+            "核实跨项目用 Pulumi 管理 ClickHouse 集群副本和 ZooKeeper 节点配置定过什么规范。",
+            "请找此前使用 Apache Flink + Debezium CDC 同步的配置记录，确认 Checkpoint 间隔和反压参数的具体设置。",
+        ] {
+            let r = recall(&vault, &mut con, q, "", 3, 1, true, true);
+            assert_eq!(r.confidence, "none", "expected honest refusal for out-of-vault query {q:?}, got hits={:?}", r.hits);
+        }
+
+        // Positive query matching a seen proper noun in top hit ("AWS") + one single unseen proper noun ("K8s") must NOT falsely refuse
+        let r_aws_pos = recall(&vault, &mut con, "AWS 集群迁移 K8s 规范", "", 3, 1, true, true);
+        assert_ne!(r_aws_pos.confidence, "none", "query grounded by seen proper noun in top hit should not refuse");
+
+        // Cross-lingual generic English lowercase query & sentence-initial capitals (including quotes/brackets) & months MUST NOT extract proper entities or be falsely refused
+        for non_proper in [
+            "database backup",
+            "数据库 备份 backup 恢复 规范",
+            "How do we run backups? Please confirm in December.",
+            "\"Please confirm backups.\"",
+            "He said: \"Verify the backup.\"",
+            "How do we run backups? \"Please confirm.\"",
+            "(Check the backup policy.)",
+            "「Database backup」",
+            "He said \"Done.\" Please check.",
+            "(\"Aside.\") Confirm later.",
+        ] {
+            assert!(extract_proper_entities(non_proper).is_empty(), "unexpected proper entities for {non_proper:?}: {:?}", extract_proper_entities(non_proper));
+        }
+        assert_eq!(extract_proper_entities("使用「Terraform」管理集群"), vec!["terraform"]);
+        assert_eq!(extract_proper_entities("I use \"Pulumi\" for infra."), vec!["pulumi"]);
+        let r_en = recall(&vault, &mut con, "database backup", "", 3, 1, false, true);
+        assert_ne!(r_en.confidence, "none", "generic lowercase cross-lingual query must not be refused");
+        let r_mix = recall(&vault, &mut con, "数据库 备份 backup 恢复 规范", "", 3, 1, false, true);
+        assert_ne!(r_mix.confidence, "none", "Chinese query with generic lowercase English word must not be falsely refused");
+        let r_quote_pos = recall(&vault, &mut con, "\"Please confirm database backup.\"", "", 3, 1, false, true);
+        assert_ne!(r_quote_pos.confidence, "none", "quoted sentence-start query must not refuse");
+        let r_cjk_quote_pos = recall(&vault, &mut con, "「Database backup」规范", "", 3, 1, false, true);
+        assert_ne!(r_cjk_quote_pos.confidence, "none", "CJK-quoted sentence-start query must not refuse");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn force_init_regexes() {
-    for re in [&*HISTORY_QUOTE_RE, &*HISTORY_CTX_RE, &*HISTORY_PROJECT_RE, &*EXPLICIT_ISO_DATE_RE, &*EXPLICIT_ZH_MD_RE, &*EXPLICIT_ZH_PERIOD_RE, &*QUOTED_SUBJECT_RE, &*EXPLICIT_TURN_OVERRIDE_RE] {
+    for re in [&*HISTORY_QUOTE_RE, &*HISTORY_CTX_RE, &*HISTORY_PROJECT_RE, &*EXPLICIT_ISO_DATE_RE, &*EXPLICIT_ZH_MD_RE, &*EXPLICIT_ZH_PERIOD_RE, &*QUOTED_SUBJECT_RE, &*PROPER_ASCII_WORD_RE, &*EXPLICIT_TURN_OVERRIDE_RE] {
         let _ = re.as_str();
     }
 }

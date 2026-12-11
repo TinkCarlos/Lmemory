@@ -538,12 +538,41 @@ pub(crate) fn parse_pi_models_output(raw: &str) -> Vec<String> {
     ranked
 }
 
+pub(crate) fn select_pi_fallback_models(primary: &str, available: &[String], max_extra: usize) -> Vec<String> {
+    if max_extra == 0 { return Vec::new(); }
+    let prim = primary.trim();
+    let prim_prov = prim.split('/').next().unwrap_or("");
+    let mut seen_provs = Vec::new();
+    if !prim_prov.is_empty() { seen_provs.push(prim_prov.to_string()); }
+    let mut out = Vec::new();
+    for m in available {
+        if m == prim || out.contains(m) { continue; }
+        let prov = m.split('/').next().unwrap_or("");
+        if !prov.is_empty() && !seen_provs.iter().any(|p| p == prov) {
+            seen_provs.push(prov.to_string());
+            out.push(m.clone());
+            if out.len() >= max_extra { return out; }
+        }
+    }
+    for m in available {
+        if m == prim || out.contains(m) { continue; }
+        out.push(m.clone());
+        if out.len() >= max_extra { break; }
+    }
+    out
+}
+
 pub(crate) fn pi_output_looks_like_error(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() { return true; }
-    if t.contains('{') && t.contains("\"decisions\"") { return false; }
+    if t.contains('{') && (t.contains("\"decisions\"") || t.contains("\"items\"") || t.contains("\"skill_actions\"")) { return false; }
     let low = t.to_lowercase();
-    t.chars().count() <= 400 && (low.starts_with("error:") || ["api error (", "api error:", "unable to connect to api", "connectionrefused", "hit your usage limit", "run out of credits", "insufficient_quota", "billing", "authentication failed", "unauthorized", "rate limit"].iter().any(|n| low.contains(n)))
+    t.chars().count() <= 800 && (low.starts_with("error:") || [
+        "api error (", "api error:", "unable to connect to api", "connectionrefused",
+        "hit your usage limit", "run out of credits", "insufficient_quota", "billing",
+        "authentication failed", "unauthorized", "rate limit",
+        "failed verification", "non_monotonic",
+    ].iter().any(|n| low.contains(n)))
 }
 
 enum CliCallOutcome { Ok(String), Deferred(String), Failed(String) }
@@ -562,18 +591,29 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
             .or_else(|| keys.get("LMEMORY_PI_MODEL").filter(|v| is_usable_value(v)).map(|v| v.trim().into()))
             .or_else(|| PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default()
     } else { model_ov.into() };
-    let mut attempts = vec![init_m];
-    if kind == "pi" && model_ov.trim().is_empty() {
-        let mut cmd = Command::new(cli_path); cmd.arg("--list-models").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut attempts = vec![init_m.clone()];
+    let mut fallbacks_loaded = false;
+    let load_pi_fallbacks = |attempts: &mut Vec<String>, loaded: &mut bool, primary: &str| {
+        if *loaded || kind != "pi" || crate::config::env_flag_on("LMEMORY_NO_MODEL_FALLBACK", false) {
+            return;
+        }
+        *loaded = true;
+        let mut cmd = Command::new(cli_path);
+        cmd.arg("--list-models").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (k, v) in build_cli_env(keys) { cmd.env(k, v); }
         if let Some(o) = cmd.output().ok().filter(|o| o.status.success()) {
-            for c in parse_pi_models_output(&String::from_utf8_lossy(&o.stdout)) { if !attempts.contains(&c) && attempts.len() < 3 { attempts.push(c); } }
+            let avail = parse_pi_models_output(&String::from_utf8_lossy(&o.stdout));
+            for fb in select_pi_fallback_models(primary, &avail, 2) {
+                if !attempts.contains(&fb) { attempts.push(fb); }
+            }
         }
-    }
+    };
     let (env_p, ci, mut last_err) = (build_cli_env(keys), prompt.chars().count(), String::new());
     let tout: u64 = env::var("LMEMORY_CLI_TIMEOUT_SEC").ok().and_then(|s| s.trim().parse().ok()).filter(|&n| n >= 5).unwrap_or(90);
 
-    for (idx, em) in attempts.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < attempts.len() {
+        let em = &attempts[idx];
         let tmp = env::temp_dir().join(format!("lmemory-llm-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
         if let Err(e) = fs::create_dir_all(&tmp) { return CliCallOutcome::Failed(format!("tempdir failed: {e}")); }
         let pf = tmp.join("prompt.md");
@@ -603,7 +643,8 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
         match res {
             Ok((true, so, _)) if pi_output_looks_like_error(&so) => {
                 last_err = so.trim().chars().take(200).collect();
-                if idx + 1 < attempts.len() { continue; }
+                load_pi_fallbacks(&mut attempts, &mut fallbacks_loaded, &init_m);
+                if idx + 1 < attempts.len() { idx += 1; continue; }
             }
             Ok((true, so, _)) => {
                 if kind == "pi" && !em.is_empty() { *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(em.clone()); }
@@ -616,9 +657,14 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
                 let raw = if !se.trim().is_empty() { se.trim() } else { so.trim() };
                 let tail: String = raw.chars().rev().take(200).collect::<String>().chars().rev().collect();
                 last_err = if tail.is_empty() { "CLI exited non-zero".into() } else { tail };
-                if kind == "pi" && idx + 1 < attempts.len() { continue; }
+                load_pi_fallbacks(&mut attempts, &mut fallbacks_loaded, &init_m);
+                if kind == "pi" && idx + 1 < attempts.len() { idx += 1; continue; }
             }
-            Err(e) => last_err = e,
+            Err(e) => {
+                last_err = e;
+                load_pi_fallbacks(&mut attempts, &mut fallbacks_loaded, &init_m);
+                if kind == "pi" && idx + 1 < attempts.len() { idx += 1; continue; }
+            }
         }
         record_host_cli_call(vault, cli_path, step, &started, ci, 0, false); record_circuit(cli_path, Some(&last_err));
         return CliCallOutcome::Failed(last_err);
@@ -696,6 +742,80 @@ mod tests {
         assert_eq!(parse_pi_models_output(sample), vec!["gemini-app/gemini-hydrogen", "cursor/default", "xai/grok-4.6"]);
         assert!(pi_output_looks_like_error("xai API error (402): 402 \"You have run out of credits\""));
         assert!(pi_output_looks_like_error("API Error: Unable to connect to API (ConnectionRefused)"));
+        assert!(pi_output_looks_like_error("cli: Native response failed verification: [NON_MONOTONIC_NATIVE_RESPONSE]"));
         assert!(!pi_output_looks_like_error("{\"decisions\": [{\"entity\": \"db\", \"val\": \"no fk\", \"old\": \"\", \"ts\": \"10:00\"}]}"));
+        assert!(!pi_output_looks_like_error("{\"items\": [{\"kind\": \"decision\", \"value\": \"ok\"}], \"skill_actions\": []}"));
+        let all_models = vec![
+            "gemini-app/gemini-hydrogen".into(),
+            "gemini-app/gemini-auto".into(),
+            "gemini-app/gemini-carbon".into(),
+            "cursor/default".into(),
+        ];
+        assert_eq!(
+            select_pi_fallback_models("gemini-app/gemini-hydrogen", &all_models, 2),
+            vec!["cursor/default".to_string(), "gemini-app/gemini-auto".to_string()]
+        );
+        assert_eq!(
+            select_pi_fallback_models("", &all_models, 2),
+            vec!["gemini-app/gemini-hydrogen".to_string(), "cursor/default".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_call_host_cli_pi_lazy_cross_provider_fallback_and_disable_flag() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let base = env::temp_dir().join(format!("lmemory-pi-fb-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(7)));
+        let _ = fs::remove_dir_all(&base);
+        let state = base.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let mock_pi = base.join("pi");
+        let log_file = base.join("calls.log");
+        fs::write(
+            &mock_pi,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  *--list-models*)\n    printf 'provider    model              context  max-out  thinking  images\\ngemini-app  gemini-hydrogen    512K     16.4K    yes       yes\\ncursor      default            200K     64K      yes       yes\\n'\n    exit 0\n    ;;\n  *gemini-app/gemini-hydrogen*)\n    echo 'Native response failed verification: [NON_MONOTONIC_NATIVE_RESPONSE]'\n    exit 0\n    ;;\n  *cursor/default*)\n    echo '{{\"items\":[{{\"kind\":\"decision\",\"value\":\"fallback ok\"}}],\"skill_actions\":[]}}'\n    exit 0\n    ;;\nesac\nexit 1\n",
+                log_file.display()
+            ),
+        ).unwrap();
+        fs::set_permissions(&mock_pi, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let empty_env = base.join("empty.env");
+        fs::write(&empty_env, "").unwrap();
+        _env.set("LMEMORY_KEYS_ENV", &empty_env);
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_HOST_CLI", "1");
+        _env.set("LMEMORY_HOST_CLI_MAX", "20");
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+        _env.remove("LMEMORY_NO_MODEL_FALLBACK");
+
+        let pi_str = mock_pi.to_string_lossy().into_owned();
+        let keys = BTreeMap::new();
+        // 1) Explicit primary model fails with NON_MONOTONIC_NATIVE_RESPONSE -> lazy-loads --list-models and succeeds via cursor/default
+        match call_host_cli(None, &pi_str, "reflect prompt", "distill", "gemini-app/gemini-hydrogen", &keys) {
+            CliCallOutcome::Ok(txt) => assert!(txt.contains("fallback ok"), "txt={txt}"),
+            CliCallOutcome::Deferred(m) => panic!("unexpected deferred: {m}"),
+            CliCallOutcome::Failed(e) => panic!("expected fallback success, got failed: {e}"),
+        }
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("--list-models") && logged.contains("cursor/default"), "logged={logged}");
+
+        // 2) With LMEMORY_NO_MODEL_FALLBACK=1, primary failure must NOT load or try fallback models
+        let _ = fs::remove_file(&log_file);
+        *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        _env.set("LMEMORY_NO_MODEL_FALLBACK", "1");
+        match call_host_cli(None, &pi_str, "reflect prompt", "distill", "gemini-app/gemini-hydrogen", &keys) {
+            CliCallOutcome::Failed(e) => assert!(e.contains("NON_MONOTONIC_NATIVE_RESPONSE"), "e={e}"),
+            other => panic!("expected failure when fallback disabled, got {}", match other { CliCallOutcome::Ok(s) => s, CliCallOutcome::Deferred(s) => s, CliCallOutcome::Failed(s) => s }),
+        }
+        let logged_no_fb = fs::read_to_string(&log_file).unwrap();
+        assert!(!logged_no_fb.contains("--list-models") && !logged_no_fb.contains("cursor/default"), "logged_no_fb={logged_no_fb}");
+
+        *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = fs::remove_dir_all(&base);
     }
 }

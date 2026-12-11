@@ -13,7 +13,12 @@ Router script (after install): `$HOME/.agents/skills/lmemory/scripts/route_knowl
 
 1. Run `route_knowledge.sh status`. If the receipt has `host_action:`, tell the host that line (paste `*_API_KEY` on `90 系统文件/自动化/自进化钥匙.md`, or log in `grok` / official Codex / `claude` once; or the nightly upkeep is skipped / failing — `nightly:` says which, `90 系统文件/自动化/夜间维护.md` says why). Do not print secrets. Then continue the user's question.
 2. Choose one route: `status` for current system state; otherwise `preference`, `correction`, `memory`, `project`, or `search`.
-3. Send one distinguishing noun, or a short question (a few words). Do not paste the whole conversation. Do not string unrelated keywords together as if they were AND.
+3. Send one question per lookup and match the query shape to the route. Query current-project requirements and cross-project precedents separately:
+   - **Cross-project precedent / complex workflow (`search`)**: write one short sentence naming the subject, the action, and the evidence you want to verify.
+     - Example: “请找一个此前通过堡垒机和 Jenkins 首次上线的项目，确认如何创建发布任务、给用户授权，以及上线后如何验证发布成功。”
+   - **Past corrections (`correction`) & current-project rules**: keep only the concrete subject (project/module/component/config) plus change or constraint keywords. Do NOT add generic filler such as “之前纠正过哪些要求”, “有哪些规范”, or “当前项目” (it dilutes distinctive nouns or hits project template stubs).
+     - Example: use `案例库 原生下拉列表 AppSelect Logo` instead of `案例库前端页面下拉列表之前纠正过哪些要求？`.
+   - **Exact identifiers**: preserve exact identifiers (project names, build numbers, error codes) verbatim; use the identifier alone for a simple lookup.
 4. Run the router script: `route_knowledge.sh <route> [query]` (Windows: `python3 route_knowledge.py`).
 5. If the receipt has `canonical_match: true`, cite `canonical_source` as the source. Do not substitute the preferences note unless that is the mapped source.
 6. If the receipt has `host_prompt:`, ask the host that sentence and stop. Do not pick a winner among suggestions.
