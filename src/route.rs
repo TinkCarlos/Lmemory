@@ -2,7 +2,7 @@ use crate::canonical;
 use crate::config::{env_flag_on, expand_tilde, no_query_log, sha256_hex, state_dir, strict_mode, ROUTES};
 use crate::index;
 use crate::markdown::split_frontmatter;
-use crate::recall::{self, KbHit, RecallProjectCtx, COMPACT_LIMIT, DEFAULT_LIMIT};
+use crate::recall::{self, KbHit, RecallProjectCtx, DEFAULT_LIMIT, DIRECT_FIRST};
 use crate::redact::{is_secret_page, redact};
 use crate::tokenize::{compact_norm, fold_latin};
 use crate::zones;
@@ -234,18 +234,18 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
         Ok(None) => {}
     }
 
-    let limit = if compact { COMPACT_LIMIT } else { DEFAULT_LIMIT };
+    let slots = (DEFAULT_LIMIT, if compact { DEFAULT_LIMIT } else { DIRECT_FIRST });
     let scope_rel = scope_for_route(vault, route);
     let lines_budget = if !scope_rel.is_empty() && scope_rel.ends_with(".md") { 4 } else { 1 };
     let mut widened = false;
-    let mut res = recall::recall_with_project(vault, con, query, &scope_rel, limit, lines_budget, refresh_first, true, project_ctx);
+    let mut res = recall::recall_with_project(vault, con, query, &scope_rel, slots, lines_budget, refresh_first, true, project_ctx);
     if route == "correction" && (res.hits.is_empty() || res.confidence == "none") {
         let legacy_corr = zones::real(vault, "90 系统文件/Agent记忆/纠错与取代记录.md");
-        let legacy_res = recall::recall_with_project(vault, con, query, &legacy_corr, limit, 4, false, true, project_ctx);
+        let legacy_res = recall::recall_with_project(vault, con, query, &legacy_corr, slots, 4, false, true, project_ctx);
         if !legacy_res.hits.is_empty() && legacy_res.confidence != "none" { res = legacy_res; }
     }
     if (res.hits.is_empty() || res.confidence == "none") && !scope_rel.is_empty() {
-        let mut wide = recall::recall_with_project(vault, con, query, "", limit, 1, false, true, project_ctx);
+        let mut wide = recall::recall_with_project(vault, con, query, "", slots, 1, false, true, project_ctx);
         if route == "correction" && project_ctx.is_some() {
             wide.hits.retain(|h| !hit_belongs_to_other_project(vault, &h.rel, query, project_ctx, false));
             if wide.hits.is_empty() { wide.confidence = "none".into(); }

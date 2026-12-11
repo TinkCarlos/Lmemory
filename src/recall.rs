@@ -18,7 +18,6 @@ use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_LIMIT: usize = 5;
-pub const COMPACT_LIMIT: usize = 3;
 pub const DIRECT_FIRST: usize = 3;
 pub const RANK1_ANS_MAX_CHARS: usize = 3600;
 pub const RANK1_PASSAGE_MAX_CHARS: usize = 2400;
@@ -638,13 +637,14 @@ pub fn recall(
     vault: &Path, con: &mut Connection, query: &str, scope_rel: &str, limit: usize,
     lines_budget: usize, refresh_first: bool, gate: bool,
 ) -> RecallResult {
-    recall_with_project(vault, con, query, scope_rel, limit, lines_budget, refresh_first, gate, None)
+    recall_with_project(vault, con, query, scope_rel, (limit, DIRECT_FIRST), lines_budget, refresh_first, gate, None)
 }
 
 pub fn recall_with_project(
-    vault: &Path, con: &mut Connection, query: &str, scope_rel: &str, limit: usize,
+    vault: &Path, con: &mut Connection, query: &str, scope_rel: &str, slots: (usize, usize),
     lines_budget: usize, refresh_first: bool, gate: bool, project_ctx: Option<&RecallProjectCtx>,
 ) -> RecallResult {
+    let (limit, direct_limit) = slots;
     let stats = if refresh_first { index::refresh(vault, con, false).unwrap_or_default() } else { RefreshStats::default() };
     let scope_clean = scope_rel.replace('\\', "/").trim_matches('/').to_string();
     if gate {
@@ -656,7 +656,7 @@ pub fn recall_with_project(
     if gate && limit > 0 && !parts.is_empty() {
         let mut combined = RecallResult { stats, confidence: "none".into(), query_tokens: qa.raw_tokens, ..Default::default() };
         for (id, part_q) in parts {
-            let part = recall_with_project(vault, con, &part_q, &scope_clean, limit, lines_budget, false, true, project_ctx);
+            let part = recall_with_project(vault, con, &part_q, &scope_clean, slots, lines_budget, false, true, project_ctx);
             let mut matched = false;
             for mut k in part.kb {
                 if let Some(ln) = identifier_line(vault, &k.rel, &id, 0) {
@@ -1330,7 +1330,7 @@ pub fn recall_with_project(
     });
 
     // Stage 4: Associative Spread & Complete Evidence Receipt
-    let keep_direct = limit.min(DIRECT_FIRST).min(live_cands.len());
+    let keep_direct = limit.min(direct_limit).min(live_cands.len());
     let mut exclude_rels: HashSet<String> = live_cands.iter().take(keep_direct).map(|d| d.rel.clone()).collect();
     exclude_rels.extend(asked_list.iter().cloned());
     let seeds: Vec<_> = live_cands.iter().take(keep_direct).map(|d| (d.rel.clone(), d.score)).collect();
@@ -1420,7 +1420,7 @@ pub fn cli_recall(args: &[String]) -> i32 {
     }
     if rebuild { let _ = index::refresh(&v, &mut con, true); }
     let proj_ctx = RecallProjectCtx::from_arg(&proj_arg);
-    let res = recall_with_project(&v, &mut con, &query, &scope, limit, lines, true, true, proj_ctx.as_ref());
+    let res = recall_with_project(&v, &mut con, &query, &scope, (limit, DIRECT_FIRST), lines, true, true, proj_ctx.as_ref());
     if as_json {
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
     } else {
@@ -1509,10 +1509,10 @@ mod tests {
         fs::write(vault.join("05 时间日志/会话摘录/2026-11-29｜纠正｜ZeroGrok当前运行面板.md"),
                   format!("---\ntitle: \"纠正：ZeroGrok当前运行面板\"\ntype: correction\nstatus: active\ndate: 2026-11-29\nsupersedes: \"[[{target_stem}]]\"\n---\n\n- 现在：ZeroGrok 面板改为按项目切换统计卡片。\n")).unwrap();
         let mut con = index::connect(&vault.join(".ts.sqlite")).unwrap();
-        let res = recall(&vault, &mut con, "2026-11-28 重装 ZeroGrok 插件并重启 MCP 服务，styles.css validate", "", COMPACT_LIMIT, 1, true, true);
+        let res = recall(&vault, &mut con, "2026-11-28 重装 ZeroGrok 插件并重启 MCP 服务，styles.css validate", "", DIRECT_FIRST, 1, true, true);
         assert!(res.hits.len() >= 2);
         assert!(res.hits[0].rel.contains("2026-11-29｜纠正"));
-        assert!(res.hits.iter().take(COMPACT_LIMIT).any(|h| h.rel == target_rel));
+        assert!(res.hits.iter().take(DIRECT_FIRST).any(|h| h.rel == target_rel));
         let _ = fs::remove_dir_all(&vault);
     }
 

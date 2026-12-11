@@ -491,7 +491,7 @@ pub fn recollect_hits_with_project(vault: &Path, text: &str, routes_filter: Opti
     chosen.sort_by(|a, b| (a.entry.route != "alias").cmp(&(b.entry.route != "alias")).then_with(|| (b.span.1 - b.span.0).cmp(&(a.span.1 - a.span.0))).then_with(|| a.span.0.cmp(&b.span.0)));
 
     let (db_p, gate_on) = (index::cache_path(vault), env_flag_on("LMEMORY_RECALL_GATE", true));
-    let r_opt = ((!chosen.is_empty() && gate_on) || use_routes.contains(&"recall")).then(|| db_p.is_file().then(|| index::connect(&db_p).ok().map(|mut con| recall::recall_with_project(vault, &mut con, &said, "", 5, 0, false, true, project_ctx))).flatten()).flatten();
+    let r_opt = ((!chosen.is_empty() && gate_on) || use_routes.contains(&"recall")).then(|| db_p.is_file().then(|| index::connect(&db_p).ok().map(|mut con| recall::recall_with_project(vault, &mut con, &said, "", (recall::DEFAULT_LIMIT, recall::DIRECT_FIRST), 0, false, true, project_ctx))).flatten()).flatten();
     if !chosen.is_empty() && gate_on && r_opt.as_ref().is_none_or(|r| r.confidence != "none" || r.strong >= GATE_STRONG).then_some(()).is_none() {
         chosen.clear(); seen_p.clear();
     }
