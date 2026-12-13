@@ -1,6 +1,16 @@
 # Lmemory 接口文档（CLI / MCP / HTTP / Hooks）
 
 ## 版本记录
+- `20261213-recall-phase5-f` → `2026-12-13 19:31 +08:00` → 用户续办第五阶段并暂停跨语言专项。补充中文续问、实体隔离及相对日期。 工作区 `f90cfab14d0b`，见 REG-35，仅本地。
+- `20261213-recall-phase5-e` → `2026-12-13 18:58 +08:00` → 用户要求续办第五阶段，会话续问、项目与日期和短问校正。工作区 `f90cfab14d0b`，见 REG-34，未发布。
+- `20261213-recall-phase5-d` → `2026-12-13 18:01 +08:00` → 用户要求续办第五阶段，多窗问句、上文约束和模型侧事实视图。工作区 `f90cfab14d0b`，见 REG-33，未发布。
+- `20261213-recall-phase5-c` → `2026-12-13 17:04 +08:00` → 用户要求续测协议与另一批问题，本机 LD1 短引用、增量传输及 Python 客户端。工作区 `f90cfab14d0b`，见 REG-32，仅本地。
+- `20261213-recall-phase5-b` → `2026-12-13 16:38 +08:00` → 用户续办，长译文、并列问句判定及 JS/TS evidence 扩展。基于 `f90cfab14d0b` 本地工作区，见 REG-31，未部署。
+- `20261213-recall-phase5` → `2026-12-13 14:50 +08:00` → 按用户第五阶段要求，预算与 evidence 查询、展开契约。基于 `f90cfab14d0b` 本地工作区，验收见 REG-30；未部署。
+- `20261213-recall-phase4` → `2026-12-13 14:06 +08:00` → 用户要求独立跨语盲测，基于 `f90cfab14d0b` 本地工作区。新增可选离线问句对齐，保留已有 CLI、MCP 字段和 direct/related/none。 见 REG-29，未部署。
+- `20261213-recall-phase3` → `2026-12-13 13:12 +08:00` → 本轮用户要求四项 ≥95%，基于 `f90cfab14d0b` 工作区。不改 CLI 与 MCP 请求结构；新增可选本地量化检索组合和自动复排，精简重复回执。 本地验收见 REG-28，未部署。
+- `20261213-recall-phase2` → `2026-12-13 12:19 +08:00` → 用户要求继续第二阶段，本地 `f90cfab14d0b` 工作区。CLI、MCP 的参数和返回字段不变，复合问句可附同库第二来源。 见 REG-27，未部署。
+- `20261213-recall-phase1` → `2026-12-13 11:40 +08:00` → 用户确认的检索审查第一阶段，基于 `f90cfab14d0b` 本地工作区；CLI/MCP 检索及导入参数、工具名、direct/related/none 和引用格式无变化，候选与片段可能变化。 定向验证见 REG-26，未发布。
 - `v2.3.2-dev / 20261207-auto-skill-lifecycle` → `2026-12-07 14:15 +08:00` → 对话后反思升级为分层自动 Skill 生命周期（[SKILL_REFLECTION.md](file:///Users/libo/projects/Lmemory/docs/SKILL_REFLECTION.md)）：`reflect_from_turns_llm` 输出 `MemoryItem` + 强类型 `SkillAction`（`noop|create|update|merge|retire`）；`lmemory skills sync [--dest DIR]` 与 `LMEMORY_AUTO_SKILL_SYNC` / `LMEMORY_SKILL_SYNC_DIRS` 双锁同步 `lmemory-auto-*`（含聚合 `lmemory-auto-global-guardrails`）；`import --file` 输出新增 `"skills"` 字段；`agy-hook stop` 默认本地同步并按纠错线索或 `LMEMORY_AGY_STOP_MIN_TURNS`/`LMEMORY_AGY_STOP_COOLDOWN_SECS` 节流触发反思 → 基于本仓库
 - `v2.2.7-dev / 20261206-guardrails` → `2026-12-06 14:35 +08:00` → 新增独立防错规则子系统与三层作用域隔离召回：`02 经验与方法/防错规则/{通用,项目/<proj>}/`（英文 `02 Methods/Guardrails/{Global,Projects/<proj>}/`）、`lmemory guardrails <list|add|extract|promote>`、增强 `correct apply` / `ask` / `recall` 作用域参数、`MCP lmemory_correct`（`scope`/`project`/`when`/`category`）与 `lmemory_ask`（`project`）且紧凑 Schema 保持 `<=1500` 字节、`nightly` 扩至 12 步（新增 `extract_guardrails`） → 基于本仓库
 - `2.2.5 工作区 / 20261202-retrieval` → 2026-12-02 19:10 +08:00 → 补充历史直答的项目、日期校验和多标识逐项证据。 本地工作区验证记录见 `.closed-loop/tasks/20261202-retrieval/`。
@@ -19,7 +29,7 @@
 全局参数：`lmemory [--version] [--vault <PATH>] <subcommand> ...`（未传 `--vault` 时按 `LMEMORY_VAULT` > `OBSIDIAN_VAULT` > `${LMEMORY_VAULT_FILE:-~/.config/lmemory/vault}` 解析）。
 
 ### 1.1 用户与宿主高频子命令
-- `lmemory ask <question> [--route {search,preference,correction,memory,project,suggest}] [--project P|--cwd DIR] [--compact]`：执行检索路由并输出标准回执（CLI 默认完整回执，`--compact` 或 `LMEMORY_COMPACT=1` 输出紧凑回执；传 `--project`/`--cwd` 时严格隔离其他项目的防错规则）。
+- `lmemory ask <question> [--route {search,evidence,preference,correction,memory,project,suggest}] [--project P|--cwd DIR] [--compact]`：执行检索路由并输出标准回执（CLI 默认完整回执，`--compact` 或 `LMEMORY_COMPACT=1` 输出紧凑回执；传 `--project`/`--cwd` 时严格隔离其他项目的防错规则）。
 - `lmemory status`：输出记忆库与夜间任务健康状态回执。
 - `lmemory doctor`：执行只读自检（记忆库目录、首页、实时查询、别名表、模型通道、知识库、定时任务、已连接宿主），输出 `ok / note / FAIL` 与 `结论：OK` / `verdict: OK`（退出码 `0` 或 `1`）。
 - `lmemory why <question> [--lang {en,zh}] [--json]`：只读输出 8 段检索解释或结构化 JSON（不写查询日志）。
@@ -61,6 +71,57 @@
   - `GET /healthz`（`200`/`503`）、`GET /metrics`（`200`/`401` Prometheus 文本）、`POST /mcp` 或 `POST /mcp/<bank>`（校验 Origin `403`、Bearer `401/403`、`MCP-Protocol-Version` `400`、Body `<= 1MB` `413`、`Content-Type: application/json` `415`、JSON 解析 `400`、通知 `202`、正常响应 `200`）；`GET /mcp` 与 `DELETE` 返回 `405 Allow: POST`。
 
 ---
+
+普通检索支持有限的两段式追问。仅对允许至少两个结果、无显式范围、无冲突及历史锁的本地普通查询尝试；不把检索正文作为追加问题发往远端。补证沿用原始路径和行号，保留整问的首项和结论级别。未证明关联时不拼接第二份答案。原话与新结论冲突时核对 `recall_conflict` 和各项 `conflict`，不能把第一条原话当最新规则。
+
+三期可选配置：独立设置 `LMEMORY_MODEL_DIR` 指向可信模型根目录、`LMEMORY_EMBED_MODEL=multilingual-e5-small-int8`、`LMEMORY_RERANK=auto`，并使用独立 `LMEMORY_CACHE_DIR`。这是离线验证的配置，不是自动安装。默认嵌入配置及 `LMEMORY_RERANK=1` 的原路径保留。自动模式针对有歧义的普通检索按需比较原问和答复开头；复排不可用时保留初排，不承诺与完整配置等质。模型配置变化后重启常驻进程。紧凑回执可略去与输入相同的原问和次位会话的样板标题，不改变 direct/related/none、来源、冲突或答案段契约。
+
+四期在三期本地配置上设置 `LMEMORY_QUESTION_MODEL=labse-int8`，模型根目录另置同名子目录。问句对齐只为普通语义查询增加相关候选，不把相似问句认作直接证据。精确原问、限制范围、显式日期、独立标识符等仍走既有处理。对齐结果被过滤、被取代或未能通过门控时重新走原混合检索；模型缺失不影响既有入口。重启进程切换配置。
+
+五期实验配置：在四期基础上将 `LMEMORY_RERANK` 改为 `budget`。保留 `auto` 可单独使用 `evidence`，两次隔离验证分别见 REG-30、REG-31。用原问、答复开头、分段命中及词面覆盖的一致性作轻量精排，对仍有分歧的跨文字查询才追加成对比较；不改变 `auto`、`1` 的配置含义。`lmemory ask <问题> --route evidence`、MCP `lmemory_ask` 的 `route: "evidence"`、Python `ask(..., route="evidence")`、JS/TS `client.ask(query, {route: "evidence"})` 均可单独选用紧凑证据视图。与紧凑 search 同范围、同权限、同初排，省略分数和重复会话标题。整问原文命中或跨文字对齐且没有部分匹配、冲突或时序提示时，`linked questions:` 表示独立子句补证待展开。展开时保持首位，可插入另一子句的证据或重排次位；若涉及多个判断，应在引用前逐项核对。首选答案、纠正、冲突和来源行保留；有把握的整问匹配可将低分次选会话标为 `L行号 (context)`，标记本身不是答案。需核对时按行读取，或以相同问题和项目参数改用 `route: "search"` 展开。这是重新检索，不是固定快照；库有变化时重新核对出处。
+
+预算模式下，321–512 字符的跨文字长问句可在候选明显领先时采用问句对齐。模型仍只编码有限前缀，日期、名称、项目、冲突与拒答校验处理完整问题。同一会话内两到三个近似并列轮次可用原问两两精排；超出预算或无法区分则回退，不能凭相似问句判 direct。对首位会话中的中等长度答复可一次返回完整原文摘录（最多 2000 字符），减少截短后重复回读。首段和独立命中窗口共用预算，不能只留下窗口丢失原答复。未改默认配置。
+
+### 2.1 LD1：本机同库的有序 stdio 传输（可选）
+
+正常 CLI、HTTP、JS SDK、Python `ask` 与普通 MCP 请求沿用明文。使用 `sdk/lmemory/delta.py` 的 Python 客户端时，必须把一个 `DeltaSession` 绑定到一条**独占、有序**的本地 stdio 连接及同一个有只读权限的可信库根目录。只给 `tools/call` 的 `lmemory_ask`、`route=evidence|search` 在 `params._meta` 添加 `{"lmemory/delta": 0}`（清空并开始）或 `1`（续传）；不是 tool arguments，不改变 tools/list 的 schema。initialize 也清空该连接的服务端历史。无元数据、旧程序、HTTP、错误回执等不使用 LD1。
+
+服务端先完成检索、权限过滤、脱敏和正常回执渲染。只压缩 256 字节至不足 1 MiB 且以 `memory: ` 开头的成功回执。首行 `@LD1:` 加原回执 UTF-8 SHA-256 的前 32 位十六进制数。分隔符为 LF，`@@` 转义字面 `@`；`@p` 和 `@i` 后为相对路径摘要前 12 位（后者省略常见导入状态）；`@a/@q/@A/@Q` 后为原始行号、行起始至最多 128 行逐行去首尾空白后以空格拼接的 UTF-8 字节偏移和长度，省略号单列。只有原文精确匹配才使用跨度。重复行用 `@r` 加距最近记录的零基序号。短键只做定位，不是授权。禁止把未解码的帧当作证据。客户端核对整份回执摘要，文件缺失、内容变化、标识冲突或字典失步时丢弃半成品，以相同查询、路由、项目重新请求一次明文，下次请求重置历史。明文重查读当前快照，不保证是旧时点的结果。RPC 错误交回调用方，不兜底写入。
+
+```python
+from lmemory.delta import CitationView, DeltaSession
+
+# send(params) 在同一 stdio 连接执行 tools/call，RPC 或工具报错时抛异常，
+# 成功返回 result.content[0].text；vault 是服务端正在使用的本机库目录。
+session = DeltaSession(vault)
+receipt = session.ask(send, query, route="evidence", project=project)
+view = CitationView(receipt)
+assert view.restore() == receipt
+```
+
+`view.text` 保留引文、行号和状态；仅以本条回执内的编号代替普通导入会话的路径，`view.sources` 由本机保存用来引用原页。不能跨回执解读同号引用。需要继续核实时，`view.verification(path, line, content)` 仅将同页同一引文中已逐字出现的长片段换作字符偏移和长度；`view.restore_verification(record)` 还原三字段。没有匹配则返回原文。展开重新使用相同项目和 `route="search"`。查看 `session.stats` 可知本次读取、复用和回退情况。
+
+`LMEMORY_PARALLEL_RERANK=1` 是独立实验开关；仅在 `LMEMORY_RERANK=budget` 且成对重排超过 8 条时按原批次并发，额外加载一个本地推理会话，原始顺序稳定合并。第二会话不可用时重跑串行。与是否启用 LD1 无关，默认关闭。
+
+### 2.2 意图检索与事实视图（可选，兼容既有调用）
+
+在 REG-32 的本地配置上增加 `LMEMORY_INTENT=1`。只有 `budget`、本地 LaBSE 和嵌入均启用才生效。符合条件的问句最长 4096 个 Unicode 字符；长于 94 字符时核对模型分词溢出，必要时按真实偏移重新编码各窗口，与原前缀向量等权融合。更长输入、不适用的明确日期/标识符或范围查询继续原混合检索。高分同问只在原文完全相同时合组，不合并答复或直接判定事实；对多记录返回项目和日期核对提示。原问匹配后的具名修正必须与原问或原答的主体有对应关系，不能把流程箭头或粘贴日志直接当成纠正。
+
+本机 stdio 客户端可显式调用 `session.ask(send, question, project=project, previous_query=previous_question)`。前问必须是调用方已有的真实人类提问；只发送其去首尾空白后的 UTF-8 SHA-256 十六进制摘要 `params._meta["lmemory/after"]`，不传前次回答。需要显式项目，调用者指定具体根目录时要求该根一致。仅在当前短问存在近邻歧义时从既有候选中核对紧邻的上个有效轮次；不存在、非唯一、跨项目或无法验证均不凭前问补答案。不自动携带会话历史，不对 HTTP 启用，不把摘要当身份凭证。LD1 解码失败后重查明文仍保留此前问条件。
+
+Python `from lmemory.facts import fact_context`；将 `fact_context(CitationView(receipt), verification)` 提供给模型。verification 是本机实际回读的 path、line、content 字典，未回读时为 None。归并可验证的同源同行前缀，只对完整重复的长句回指可见出处；不确定时保留完整回读。展开第二份回执时仅在第一份仍在同一个模型上下文中时传 `previous=first_view`。保留两份原始视图和引用表用于查证，不能单独转发缺少前文的增量。
+
+### 2.3 会话续问与短问匹配（REG-34，本机实验）
+
+在本地意图配置之上设 `LMEMORY_DIALOGUE=1` 并重启候选进程。短问使用非破坏性的大小写、标点归一化补充视图，替代候选必须也在原问短名单中。仅一个有效词的自然短句也可以进入对齐；裸标识符不走该路径。对于共享前缀的同页轮次，先比较完整问题中的数量及命令差异。明确日期和项目中的引号短语若只是原问里的字段，允许在已有项目与日期内继续找关联证据，不把短语当成历史原话直答。
+
+在同一条有序、独占的本机 stdio 连接内，调用方可给 `DeltaSession.ask` 传非空 `conversation_id`，第一问用 `project` 或项目根路径绑定范围。后续保持相同会话标识即可继承项目。符合指代或承接规则的短问会自动带上前问摘要；相同问题展开不会把自己当作前一问。未给会话标识则默认独立。切换会话、显式切换项目或调用 `reset_dialogue()` 会清除绑定；未命中后清空前问链。不要跨用户或并发复用会话实例。显式 `previous_query` 仍可单独使用。
+
+会话标识本身不发送。沿用 `params._meta["lmemory/after"]`，可附 `lmemory/earlier`（由近到远至多两个前序用户问句摘要）和 `lmemory/day`（由用户时间表达解析得到的单一 YYYY-MM-DD 日期）。只是当前候选间的辅助判别，不是授权、答案或强制定位。含明确新日期或时间切换词的问句不自动继承旧时间。只有在项目、根目录（若有）、继承日期（若有）、相邻有效用户轮次连续匹配且最长匹配唯一时才能关联。正文排序结束后才可提示 `prior replies` 及历史行号，不将旧答复认作当前结论。
+
+REG-35 沿用同一实验开关与私有 stdio 参数。客户端在用户输入里识别指代、主语省略、引号名称和技术标识符，不用召回结果填补主体。明确换题或可辨认的实体集合互斥时断开旧链。未显式提名的连续追问可以保留当前主题；本地主题指纹不上传，最多发三个问句摘要。无有效前问、换会话、换项目、重置或未命中后不沿用旧链。
+
+“昨天、今天、明天”按客户端本地日历为后续轮次确定锚点，不携带旧轮日期；“次日、前一天、当天”依赖已有日期，缺锚点、多日期、无效日期或溢出不猜。传入的日期只为项目内有内容支持的候选加分，不过滤其他证据；仍须核对日期才能标注历史关联。精简视图可将引用与行号并排显示（如 `[1]L22`），核实内容若有同页引用可使用此引用代替路径，原文与本地引用表保留。
 
 ## 3. 只读 Viewer HTTP 接口（`lmemory view`）
 

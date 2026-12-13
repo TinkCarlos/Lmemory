@@ -75,6 +75,29 @@ fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     }
 }
 
+pub(crate) const VECTOR_ROWS: &str = "SELECT e.unit_id,e.rid,e.vec,p.unit_kind,p.turn_idx,e.model,e.dim
+    FROM embeddings e JOIN passages p ON p.passage_id=e.unit_id AND p.rid=e.rid
+    WHERE e.unit_kind='passage'
+    UNION ALL SELECT e.unit_id,e.rid,e.vec,e.unit_kind,t.turn_idx,e.model,e.dim
+    FROM embeddings e JOIN turns t ON t.turn_id=e.unit_id AND t.rid=e.rid
+    WHERE e.unit_kind IN ('lead','question')";
+
+// TEMP is private to one MCP connection. data_version covers other writers;
+// total_changes covers commits made by this connection during refresh.
+pub(crate) fn warm_vectors(con: &Connection, stamp: &mut Option<(i64, u64)>) -> rusqlite::Result<()> {
+    let version = con.query_row("PRAGMA main.data_version", [], |r| r.get::<_, i64>(0))?;
+    if *stamp == Some((version, con.total_changes())) { return Ok(()); }
+    *stamp = None;
+    con.execute_batch("DROP TABLE IF EXISTS temp.hot_vectors")?;
+    if !embed::embed_enabled() { return Ok(()); }
+    let bytes: i64 = con.query_row("SELECT coalesce(sum(length(vec)+64),0) FROM embeddings", [], |r| r.get(0))?;
+    if bytes > 0 && bytes <= 64 * 1024 * 1024 {
+        con.execute_batch(&format!("CREATE TEMP TABLE hot_vectors AS {VECTOR_ROWS}"))?;
+    }
+    *stamp = Some((version, con.total_changes()));
+    Ok(())
+}
+
 fn connect_once(db_path: &Path) -> rusqlite::Result<Connection> {
     let con = Connection::open(db_path)?;
     con.busy_timeout(std::time::Duration::from_millis(15_000))?;
@@ -506,6 +529,52 @@ fn recompute_causal_fact_supersedes(con: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+// Keep the parent turn for exact recall. Only cache extra windows for answers clipped by E5.
+fn index_answer_windows(tx: &rusqlite::Transaction<'_>, first_turn: i64) -> rusqlite::Result<()> {
+    let mut written = false;
+    {
+        let mut src = tx.prepare(
+            "SELECT t.rid,t.turn_idx,t.ans_line,t.ask_raw,t.ans_raw,t.project,t.day
+             FROM turns t JOIN docs_meta d ON d.rid=t.rid
+             WHERE t.turn_id>=?1 AND d.doc_type='session-excerpt' AND d.tier<>'dead' AND t.is_digest=0 AND t.is_refusal=0
+               AND length(t.ans_raw)>0 AND length(d.title_raw)+length(t.ask_raw)+length(t.ans_raw)+3>480
+               AND NOT EXISTS(SELECT 1 FROM passages p WHERE p.rid=t.rid AND p.turn_idx=t.turn_idx AND p.unit_kind='answer')")?;
+        let mut insert = tx.prepare(
+            "INSERT INTO passages(rid,unit_kind,turn_idx,line_start,line_end,heading,text_raw,text_norm,is_refusal,day,project)
+             VALUES (?1,'answer',?2,?3,?4,?5,?6,?7,0,?8,?9)")?;
+        let mut fts = tx.prepare("INSERT INTO passages_fts(rowid,heading,body,subwords) VALUES (?1,?2,?3,?4)")?;
+        let mut rows = src.query([first_turn])?;
+        while let Some(row) = rows.next()? {
+            let (rid, turn, mut line) = (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?);
+            let ask: String = row.get(3)?;
+            let answer: String = row.get(4)?;
+            let project: String = row.get(5)?;
+            let day: String = row.get(6)?;
+            let human = crate::redact::strip_transport(&ask);
+            if crate::redact::is_automated_prompt(human.trim()) { continue; }
+            let heading: String = human.trim().chars().take(64).collect();
+            let fh = fts_token_stream(&format!("{project} {heading}"));
+            let mut rest = answer.as_str();
+            while !rest.is_empty() {
+                let end = rest.char_indices().nth(408).map_or(rest.len(), |(i, _)| i);
+                let window = &rest[..end];
+                let last = line + window.trim_end_matches('\n').matches('\n').count() as i64;
+                insert.execute(params![rid,turn,line,last,heading,window,compact_norm(window),day,project])?;
+                fts.execute(params![tx.last_insert_rowid(),fh,fts_token_stream(window),subword_tokens(window).join(" ")])?;
+                written = true;
+                if end == rest.len() { break; }
+                // Keep 48 characters of overlap, including on a single unbroken line.
+                let step = window.char_indices().rev().nth(47).unwrap().0;
+                line += rest[..step].matches('\n').count() as i64;
+                rest = &rest[step..];
+            }
+        }
+    }
+    tx.execute("INSERT OR REPLACE INTO meta(k,v) VALUES ('answer_windows_v1','1')", [])?;
+    if written { tx.execute("INSERT OR REPLACE INTO meta(k,v) VALUES ('embed_dirty','1')", [])?; }
+    Ok(())
+}
+
 fn clear_embed_dirty_if_complete(con: &Connection, model: &str) {
     let _ = con.execute(
         "DELETE FROM meta
@@ -515,10 +584,11 @@ fn clear_embed_dirty_if_complete(con: &Connection, model: &str) {
                FROM passages p
                JOIN docs_meta dm ON dm.rid = p.rid
                LEFT JOIN embeddings e ON e.unit_kind = 'passage' AND e.unit_id = p.passage_id
-               WHERE p.is_refusal = 0 AND dm.tier <> 'dead' AND (e.unit_id IS NULL OR e.model <> ?1)
+               WHERE p.is_refusal = 0 AND dm.tier <> 'dead' AND (p.unit_kind <> 'answer' OR ?2)
+                 AND (e.unit_id IS NULL OR e.model <> ?1)
                LIMIT 1
            )",
-        params![model],
+        params![model, !embed::remote_embedding_configured()],
     );
 }
 
@@ -532,22 +602,64 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
         .as_deref()
         == Some("1");
     let explicit_budget = env::var("LMEMORY_EMBED_BUDGET").ok().and_then(|s| s.trim().parse::<usize>().ok());
+    let align = embed::align_questions();
+    let profile = if align { format!("{model}+{}", embed::QUESTION_MODEL) } else { model.clone() };
     if !rebuild && !files_mutated && !embed_dirty && explicit_budget.is_none() {
-        let has_any: bool = con.query_row("SELECT EXISTS(SELECT 1 FROM embeddings WHERE model = ?1 LIMIT 1)", params![model], |r| r.get(0)).unwrap_or(false);
-        if has_any { return; }
+        let complete = con.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k='vector_profile' AND v=?1)",
+            [&profile], |r| r.get::<_,bool>(0)).unwrap_or(false);
+        if complete { return; }
     }
     let Ok(mut stmt) = con.prepare(
         "SELECT p.passage_id, p.rid, p.heading, p.text_raw, e.content_hash, e.model
          FROM passages p
          JOIN docs_meta dm ON dm.rid = p.rid
          LEFT JOIN embeddings e ON e.unit_kind = 'passage' AND e.unit_id = p.passage_id
-         WHERE p.is_refusal = 0 AND dm.tier <> 'dead'
-         ORDER BY CASE dm.tier WHEN 'rule' THEN 0 WHEN 'topic' THEN 1 WHEN 'project' THEN 2 WHEN 'inbox' THEN 3 WHEN 'log' THEN 4 ELSE 5 END ASC,
+         WHERE p.is_refusal = 0 AND dm.tier <> 'dead' AND (p.unit_kind <> 'answer' OR ?1)
+         ORDER BY (p.unit_kind='answer'), CASE dm.tier WHEN 'rule' THEN 0 WHEN 'topic' THEN 1 WHEN 'project' THEN 2 WHEN 'inbox' THEN 3 WHEN 'log' THEN 4 ELSE 5 END ASC,
                   dm.date DESC, p.passage_id DESC",
     ) else { return; };
 
-    let mut pending: Vec<(i64, i64, String, String)> = Vec::new();
-    if let Ok(rows) = stmt.query_map([], |r| {
+    let mut pending = Vec::new();
+    let mut heads = Vec::new();
+    // A short answer-only channel keeps long prompts and logs out of the semantic representation.
+    if model == "multilingual-e5-small-int8" && !embed::remote_embedding_configured() {
+        let leads = (|| -> rusqlite::Result<()> {
+            let mut q = con.prepare("SELECT t.turn_id,t.rid,substr(t.ans_raw,1,144),t.ask_raw
+                FROM turns t JOIN docs_meta dm ON dm.rid=t.rid
+                LEFT JOIN embeddings e ON e.unit_kind='lead' AND e.unit_id=t.turn_id AND e.rid=t.rid AND e.model=?1
+                WHERE dm.doc_type='session-excerpt' AND dm.tier<>'dead' AND t.is_refusal=0
+                  AND t.is_digest=0 AND length(t.ans_raw)>=12 AND e.unit_id IS NULL ORDER BY t.turn_id")?;
+            let mut rows = q.query([&model])?;
+            while let Some(r) = rows.next()? {
+                let ask: String = r.get(3)?;
+                if crate::redact::is_automated_prompt(crate::redact::strip_transport(&ask).trim()) { continue; }
+                let lead: String = r.get(2)?;
+                heads.push(("lead",r.get::<_,i64>(0)?, r.get::<_,i64>(1)?, sha1_hex16(&lead), lead));
+            }
+            Ok(())
+        })();
+        if let Err(e) = leads { eprintln!("lmemory: answer leads: {e}"); return; }
+    }
+    let mut questions = Vec::new();
+    if align {
+        let missing = (|| -> rusqlite::Result<()> {
+            let mut q = con.prepare("SELECT t.turn_id,t.rid,t.ask_raw
+                FROM turns t JOIN docs_meta dm ON dm.rid=t.rid
+                LEFT JOIN embeddings e ON e.unit_kind='question' AND e.unit_id=t.turn_id AND e.rid=t.rid AND e.model=?1
+                WHERE dm.doc_type='session-excerpt' AND dm.tier<>'dead' AND dm.kb_kind=''
+                  AND t.is_digest=0 AND t.is_refusal=0 AND length(t.ask_raw)>=4 AND e.unit_id IS NULL ORDER BY t.turn_id")?;
+            let mut rows = q.query([embed::QUESTION_MODEL])?;
+            while let Some(r) = rows.next()? {
+                let ask: String = r.get(2)?;
+                let human = crate::redact::strip_transport(&ask);
+                if human.trim().chars().count() < 4 || crate::redact::is_automated_prompt(human.trim()) { continue; }
+                questions.push(("question",r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,sha1_hex16(&ask),ask));
+            }
+            Ok(())
+        })();
+        if let Err(e) = missing { eprintln!("lmemory: question indexing: {e}"); return; }
+    }
+    if let Ok(rows) = stmt.query_map([!embed::remote_embedding_configured()], |r| {
         Ok((
             r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
             r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?,
@@ -557,32 +669,70 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
             let full = if heading.is_empty() { text_raw } else { format!("{heading}: {text_raw}") };
             let chash = sha1_hex16(&full);
             if prev_h.as_deref() != Some(chash.as_str()) || prev_m.as_deref() != Some(model.as_str()) {
-                pending.push((pid, rid, chash, full));
+                pending.push(("passage",pid, rid, chash, full));
             }
         }
     }
     drop(stmt);
-    if pending.is_empty() {
+    // Original passages, particularly rules and recent decisions, own the incremental budget first.
+    let passage_count = pending.len();
+    pending.extend(heads);
+    let question_start = pending.len();
+    pending.extend(questions);
+    let mark_complete = |con: &Connection| {
         clear_embed_dirty_if_complete(con, &model);
+        if let Err(e) = con.execute(
+            "INSERT OR REPLACE INTO meta(k,v) SELECT 'vector_profile',?1
+             WHERE NOT EXISTS(SELECT 1 FROM meta WHERE k='embed_dirty')
+               AND NOT EXISTS(SELECT 1 FROM passages p JOIN docs_meta dm USING(rid)
+                 LEFT JOIN embeddings e ON e.unit_id=p.passage_id AND e.unit_kind='passage'
+                 WHERE dm.tier<>'dead' AND p.is_refusal=0 AND (p.unit_kind<>'answer' OR ?2)
+                 AND (e.unit_id IS NULL OR e.model<>?3 OR e.rid<>p.rid))",
+            params![profile,!embed::remote_embedding_configured(),model]) {
+            eprintln!("lmemory: cannot record vector profile: {e}");
+        }
+    };
+    if pending.is_empty() {
+        mark_complete(con);
         return;
     }
 
     let budget = explicit_budget.unwrap_or_else(|| {
-        if rebuild || pending.len() <= 256 { 0 } else { 128 }
+        if rebuild || pending.len() <= 256 { 0 }
+        else if question_start <= 256 { question_start.max(128) } else { 128 }
     });
     let truncated = budget > 0 && pending.len() > budget;
     if truncated {
         pending.truncate(budget);
     }
 
-    let show_prog = env::var("LMEMORY_PROGRESS").ok().as_deref() == Some("1") && pending.len() > 64;
-    if show_prog {
-        eprintln!("[progress] embedding {} passages ({model})...", pending.len());
+    // Dynamic quantization depends on batch composition. A supplementary channel must
+    // never change the vectors generated for the original passages (or vice versa).
+    let split = question_start.min(pending.len());
+    let (original, queries) = pending.split_at_mut(split);
+    let (passages, leads) = original.split_at_mut(passage_count.min(split));
+    queries.sort_by_cached_key(|x| x.4.chars().take(192).count());
+    if !embed::remote_embedding_configured() {
+        for group in [&mut *passages, &mut *leads] {
+            group.sort_by_cached_key(|(_, _, _, _, s)| s.chars().take(480).map(char::len_utf8).sum::<usize>());
+        }
+    }
+    if let Err(e) = con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES ('embed_dirty','1')", []) {
+        eprintln!("lmemory: cannot record pending embeddings: {e}");
+        return;
+    }
+    let count = passages.len() + leads.len() + queries.len();
+    if env::var("LMEMORY_PROGRESS").ok().as_deref() == Some("1") && count > 64 {
+        eprintln!("[progress] embedding {count} passages ({model})...");
     }
     let mut completed_all = true;
-    for chunk in pending.chunks(64) {
-        let texts: Vec<String> = chunk.iter().map(|x| x.3.clone()).collect();
-        let Some(vecs) = embed::embed_passages(&texts) else {
+    for chunk in passages.chunks(64).chain(leads.chunks(64)).chain(queries.chunks(64)) {
+        let texts: Vec<String> = chunk.iter().map(|x| x.4.clone()).collect();
+        let (tag, vectors) = if chunk[0].0 == "question" {
+            (embed::QUESTION_MODEL, embed::question_vectors(&texts)
+                .map(|batch| batch.iter().map(|v| embed::quantize_i8(v)).collect()))
+        } else { (model.as_str(), embed::embed_passages(&texts)) };
+        let Some(vecs) = vectors else {
             completed_all = false;
             break;
         };
@@ -592,15 +742,27 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
         }
         match con.transaction() {
             Ok(tx) => {
+                // Another process may have completed a different model during inference.
+                if let Err(e) = tx.execute_batch("DELETE FROM meta WHERE k='vector_profile';
+                    INSERT OR REPLACE INTO meta(k,v) VALUES ('embed_dirty','1');") {
+                    eprintln!("embedding invalidation failed: {e}");
+                    return;
+                }
                 let mut ok = true;
                 match tx.prepare_cached(
                     "INSERT OR REPLACE INTO embeddings(unit_kind, unit_id, rid, model, content_hash, dim, vec)
-                     VALUES ('passage', ?1, ?2, ?3, ?4, ?5, ?6)",
+                     SELECT ?8, ?1, ?2, ?3, ?4, ?5, ?6 WHERE
+                     (?8='passage' AND EXISTS(SELECT 1 FROM passages WHERE passage_id=?1 AND rid=?2 AND is_refusal=0 AND
+                        CASE WHEN heading='' THEN text_raw ELSE heading || ': ' || text_raw END=?7))
+                     OR (?8='lead' AND EXISTS(SELECT 1 FROM turns WHERE turn_id=?1 AND rid=?2 AND is_refusal=0
+                         AND is_digest=0 AND substr(ans_raw,1,144)=?7))
+                     OR (?8='question' AND EXISTS(SELECT 1 FROM turns WHERE turn_id=?1 AND rid=?2 AND is_refusal=0
+                         AND is_digest=0 AND ask_raw=?7))",
                 ) {
                     Ok(mut ins) => {
-                        for ((pid, rid, chash, _), vec_bytes) in chunk.iter().zip(vecs) {
+                        for ((kind, pid, rid, chash, text), vec_bytes) in chunk.iter().zip(vecs) {
                             let dim = vec_bytes.len() as i64;
-                            if let Err(e) = ins.execute(params![pid, rid, model, chash, dim, vec_bytes]) {
+                            if let Err(e) = ins.execute(params![pid, rid, tag, chash, dim, vec_bytes, text, kind]) {
                                 eprintln!("embedding insert failed: {e}");
                                 ok = false;
                                 break;
@@ -626,9 +788,7 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
             }
         }
     }
-    if completed_all && !truncated {
-        clear_embed_dirty_if_complete(con, &model);
-    }
+    if completed_all && !truncated { mark_complete(con); }
 }
 
 pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusqlite::Result<RefreshStats> {
@@ -655,16 +815,13 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
         .filter(|(rel, _)| !seen_rels.contains(rel.as_str()))
         .map(|(rel, &(_, _, rid))| (rel.clone(), rid)).collect();
 
-    let (mut to_parse, mut added, mut changed) = (Vec::new(), 0usize, 0usize);
-    for sf in &scanned {
-        match existing.get(&sf.rel) {
-            None => { added += 1; to_parse.push(sf); }
-            Some(&(mt, sz, _)) if mt != sf.mtime_ns || sz != sf.size => { changed += 1; to_parse.push(sf); }
-            _ => {}
-        }
-    }
+    let (mut added, mut changed, mut removed) = (0usize, 0usize, 0usize);
+    let to_parse: Vec<_> = scanned.iter().filter(|sf| {
+        existing.get(&sf.rel).is_none_or(|&(mt, sz, _)| mt != sf.mtime_ns || sz != sf.size)
+    }).collect();
 
-    if !removed_list.is_empty() || !to_parse.is_empty() {
+    let migrate = !con.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k='answer_windows_v1')", [], |r| r.get::<_, bool>(0))?;
+    if migrate || !removed_list.is_empty() || !to_parse.is_empty() {
         let ztable = ZoneTable::load(vault);
         let kb_cfg = load_kb_config(vault);
         let auto_kb = kb_auto_on(vault);
@@ -674,20 +831,53 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
             .filter_map(|sf| parse_one_file(sf, vault, &ztable, &kb_cfg, auto_kb, &trig_overlays, &cards_map))
             .collect();
 
-        let mut next_rid = con.query_row("SELECT COALESCE(MAX(rid), 0) FROM files", [], |r| r.get::<_, i64>(0)).unwrap_or(0) + 1;
-        let mut next_turn_id = con.query_row("SELECT COALESCE(MAX(turn_id), 0) FROM turns", [], |r| r.get::<_, i64>(0)).unwrap_or(0) + 1;
-        let mut next_pass_id = con.query_row("SELECT COALESCE(MAX(passage_id), 0) FROM passages", [], |r| r.get::<_, i64>(0)).unwrap_or(0) + 1;
+        let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut next_rid = tx.query_row("SELECT COALESCE(MAX(rid), 0) FROM files", [], |r| r.get::<_, i64>(0))? + 1;
+        let mut next_turn_id = tx.query_row("SELECT COALESCE(MAX(turn_id), 0) FROM turns", [], |r| r.get::<_, i64>(0))? + 1;
+        let first_turn = if migrate { 0 } else { next_turn_id };
+        let mut next_pass_id = tx.query_row("SELECT COALESCE(MAX(passage_id), 0) FROM passages", [], |r| r.get::<_, i64>(0))? + 1;
         let exp_dir = zones::experience_rel(vault);
         let sk_dir = zones::skills_rel(vault);
 
-        let tx = con.transaction()?;
-        for (rel, rid) in &removed_list { delete_doc_by_rid(&tx, *rid, rel)?; }
+        // Compare against both the locked index and the current file, not the pre-parse snapshot.
+        let indexed = |rel: &str| -> rusqlite::Result<Option<(i64,i64,i64)>> {
+            tx.query_row("SELECT mtime_ns,size,rid FROM files WHERE rel=?1", [rel],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
+        };
+        for (rel, rid) in &removed_list {
+            if indexed(rel)?.as_ref() == existing.get(rel) && matches!(vault.join(rel).try_exists(), Ok(false)) {
+                delete_doc_by_rid(&tx, *rid, rel)?;
+                removed += 1;
+            }
+        }
 
+        let mut reuse = false;
         for pd in &parsed_docs {
-            let rid = if let Some(&(_, _, old_rid)) = existing.get(&pd.rel) {
+            let current = indexed(&pd.rel)?;
+            if current.is_some_and(|(mt, sz, _)| (mt, sz) == (pd.mtime_ns, pd.size)) { continue; }
+            let Ok(md) = fs::metadata(vault.join(&pd.rel)) else { continue };
+            let mt = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i64);
+            if mt != pd.mtime_ns || md.len() as i64 != pd.size { continue; }
+            let rid = if let Some((_, _, old_rid)) = current {
+                // An edit renumbers a page's passages. Retain vectors only for byte-identical inputs.
+                if !reuse {
+                    tx.execute_batch("CREATE TEMP TABLE saved_vectors AS
+                        SELECT p.rid,p.heading,p.text_raw,e.model,e.content_hash,e.dim,e.vec,e.unit_kind
+                        FROM passages p JOIN embeddings e ON e.unit_id=p.passage_id WHERE 0;
+                        CREATE INDEX temp.saved_by_page ON saved_vectors(rid,heading);")?;
+                    reuse = true;
+                }
+                tx.execute("INSERT INTO saved_vectors SELECT p.rid,p.heading,p.text_raw,e.model,e.content_hash,e.dim,e.vec,e.unit_kind
+                    FROM passages p JOIN embeddings e ON e.unit_id=p.passage_id AND e.rid=p.rid
+                    WHERE p.rid=?1 AND e.unit_kind='passage'
+                    UNION ALL SELECT t.rid,t.ask_raw,substr(t.ans_raw,1,144),e.model,e.content_hash,e.dim,e.vec,e.unit_kind
+                    FROM turns t JOIN embeddings e ON e.unit_id=t.turn_id AND e.rid=t.rid
+                    WHERE t.rid=?1 AND e.unit_kind IN ('lead','question')", [old_rid])?;
                 delete_doc_by_rid(&tx, old_rid, &pd.rel)?;
+                changed += 1;
                 old_rid
             } else {
+                added += 1;
                 let id = next_rid; next_rid += 1; id
             };
 
@@ -750,18 +940,29 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
                        params![pd.rel, pd.folder, pd.origin_score, pd.kb_signals, pd.kb_kind])?;
         }
 
+        index_answer_windows(&tx, first_turn)?;
+        if reuse {
+            tx.execute_batch("INSERT OR IGNORE INTO embeddings(unit_kind,unit_id,rid,model,content_hash,dim,vec)
+                SELECT 'passage',p.passage_id,p.rid,e.model,e.content_hash,e.dim,e.vec
+                FROM passages p JOIN saved_vectors e USING(rid,heading,text_raw)
+                JOIN docs_meta dm ON dm.rid=p.rid WHERE e.unit_kind='passage' AND p.is_refusal=0 AND dm.tier<>'dead'
+                UNION ALL SELECT e.unit_kind,t.turn_id,t.rid,e.model,e.content_hash,e.dim,e.vec
+                FROM turns t JOIN saved_vectors e ON t.rid=e.rid AND t.ask_raw=e.heading
+                    AND (e.unit_kind='question' OR substr(t.ans_raw,1,144)=e.text_raw)
+                JOIN docs_meta dm ON dm.rid=t.rid WHERE dm.doc_type='session-excerpt' AND e.unit_kind IN ('lead','question')
+                  AND t.is_refusal=0 AND t.is_digest=0 AND dm.tier<>'dead' AND dm.kb_kind='';
+                DROP TABLE temp.saved_vectors;")?;
+        }
         tx.execute("DELETE FROM term_stats", [])?;
         tx.execute("INSERT INTO term_stats(term, df) SELECT term, COUNT(*) FROM doc_terms GROUP BY term", [])?;
         recompute_causal_fact_supersedes(&tx)?;
         tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('built_at', ?1)", params![Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()])?;
-        if !sync_embed {
-            // Defer vector generation for short-lived hooks; next full refresh catches up.
-            tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('embed_dirty', '1')", [])?;
-        }
+        // A cancelled or lexical-only refresh must leave an explicit catch-up signal.
+        tx.execute("INSERT OR REPLACE INTO meta(k,v) VALUES ('embed_dirty','1')", [])?;
         tx.commit()?;
     }
 
-    let files_mutated = added + changed + usize::from(!removed_list.is_empty()) > 0;
+    let files_mutated = added + changed + removed > 0;
     if sync_embed {
         sync_missing_embeddings(con, force_rebuild, files_mutated);
     }
@@ -778,7 +979,7 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
 
     Ok(RefreshStats {
         cache: cache_path(vault).to_string_lossy().to_string(),
-        built_at, tiers, added, changed, removed: removed_list.len(), docs,
+        built_at, tiers, added, changed, removed, docs,
     })
 }
 

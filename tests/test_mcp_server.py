@@ -119,6 +119,96 @@ def test_initialize_list_and_ask(tmp_path):
     assert "receipt_version:" in legacy[2]["result"]["content"][0]["text"]
 
 
+def test_local_delta_roundtrip_reset_and_http_isolation(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO / "sdk"))
+    from lmemory.delta import CitationView, DeltaSession
+
+    vault = tmp_path / "vault"
+    shutil.copytree(REPO / "template", vault)
+    env = _isolated_env(tmp_path / "cache", LMEMORY_VAULT=str(vault), LMEMORY_EMBED="0")
+    query = "Agent second brain"
+    args = {"name": "lmemory_ask", "arguments": {"route": "search", "query": query}}
+    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+    with subprocess.Popen([sys.executable, str(SCRIPTS / "mcp_server.py")], env=env, text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        calls = []
+
+        def send(params):
+            calls.append(params)
+            proc.stdin.write(json.dumps(dict(req, params=params)) + "\n")
+            proc.stdin.flush()
+            result = json.loads(proc.stdout.readline())["result"]
+            assert not result["isError"]
+            return result["content"][0]["text"]
+
+        plain = send(args)
+        client = DeltaSession(vault)
+        assert client.ask(send, query, route="search") == plain
+        assert client.stats["paths"] and not client.stats["fallbacks"]
+        assert client.ask(send, query, route="search") == plain
+        assert client.stats["reused"] and not client.stats["fallbacks"]
+        assert CitationView(plain).restore() == plain
+        # Only caller utterances may seed a follow-up. Neither the conversation key nor the reply goes on the wire.
+        client.ask(send, query + " 2026-11-01", conversation_id="dated", project="PlanOps")
+        client.ask(send, "What about that?", conversation_id="dated")
+        assert calls[-1]["_meta"]["lmemory/day"] == "2026-11-01"
+        client.reset_dialogue()
+        client.ask(send, "What about that?", conversation_id="dated")
+        assert "lmemory/day" not in calls[-1]["_meta"] and "lmemory/after" not in calls[-1]["_meta"]
+        client.ask(send, query, conversation_id="first", project="PlanOps")
+        client.ask(send, "What about it?", conversation_id="first")
+        assert calls[-1]["arguments"] == {"route": "evidence", "query": "What about it?", "project": "PlanOps"}
+        assert calls[-1]["_meta"] == {"lmemory/delta": 1, "lmemory/after": hashlib.sha256(query.encode()).hexdigest()}
+        client.ask(send, query, conversation_id="first", project="PlanOps")
+        client.ask(send, "What about it?", conversation_id="second")
+        assert "project" not in calls[-1]["arguments"] and "lmemory/after" not in calls[-1]["_meta"]
+        client.ask(send, query, conversation_id="second", project="PlanOps")
+        client.ask(send, "What about it?", conversation_id="second", project="ZeroGrok")
+        assert "lmemory/after" not in calls[-1]["_meta"]
+        client.ask(send, query, conversation_id="second", project="PlanOps")
+        client.ask(send, "How about it today?", conversation_id="second")
+        assert "lmemory/after" not in calls[-1]["_meta"]
+        # A relative day is anchored to a user date, not the timestamp of a retrieved page.
+        client.ask(send, query + " 2024-02-28", conversation_id="days", project="PlanOps")
+        client.ask(send, "The following day?", conversation_id="days")
+        assert calls[-1]["_meta"]["lmemory/day"] == "2024-02-29"
+        client.ask(send, query + " 2024-02-28", conversation_id="new", project="PlanOps")
+        client.ask(send, "换个话题，那天呢？", conversation_id="new")
+        assert calls[-1]["_meta"] == {"lmemory/delta": 1}
+        named = f"「{query}」"
+        assert not client.ask(send, named, conversation_id="entities", project="PlanOps").startswith("memory: none")
+        client.ask(send, named + "?", conversation_id="entities")
+        assert calls[-1]["_meta"]["lmemory/after"] == hashlib.sha256(named.encode()).hexdigest()
+        for prompt in ("What about " + query + "?", "Check " + query, "And " + query + "?"):
+            assert not client.ask(send, prompt, conversation_id="entities").startswith("memory: none")
+        assert len(calls[-1]["_meta"]["lmemory/earlier"]) == 2
+        client.ask(send, "What about ZeroGrok?", conversation_id="entities")
+        assert calls[-1]["_meta"] == {"lmemory/delta": 1}
+        # A different local root cannot resolve the server's path IDs. It must fetch a full reply.
+        other = DeltaSession(tmp_path)
+        assert other.ask(send, query, route="search") == plain
+        assert other.stats["fallbacks"] == 1
+        assert DeltaSession(vault).ask(send, query, route="search") == plain
+    with _http_mcp(vault, env=env) as post:
+        status, reply = post(dict(req, params=dict(args, _meta={"lmemory/delta": 0})))
+        assert status == 200 and reply["result"]["content"][0]["text"] == plain
+
+
+def test_dialogue_date_boundaries(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO / "sdk"))
+    from datetime import date, timedelta
+    from lmemory.delta import _dated
+
+    assert _dated("昨天") == (date.today() - timedelta(days=1)).isoformat()
+    assert _dated("上一天", "2026-01-01") == "2025-12-31"
+    assert _dated("le lendemain", "2024-02-28") == "2024-02-29"
+    assert _dated("el día siguiente", "2025-02-28") == "2025-03-01"
+    assert _dated("次日") is None
+    assert _dated("次日", "9999-12-31") is None
+    assert _dated("昨天和今天", "2025-01-01") is None
+    assert _dated("2025-02-29") is None
+
+
 def test_no_vault_is_said_plainly(tmp_path):
     env = _isolated_env(tmp_path / "c", LMEMORY_VAULT_FILE=str(tmp_path / "missing"))
     replies = _talk(env, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",

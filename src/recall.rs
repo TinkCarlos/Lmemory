@@ -3,7 +3,7 @@ use crate::config::expand_tilde;
 use crate::embed;
 use crate::index::{self, load_answer_cards_map, page_card_hashes, RefreshStats};
 use crate::markdown::{is_question_text, is_refusal_answer, split_frontmatter};
-use crate::redact::{is_secret_page, redact};
+use crate::redact::{is_secret_page, redact, strip_transport};
 use crate::tokenize::{
     analyze_query, char_bigrams, compact_norm, dice_similarity, fold_text, identifier_position,
     is_cjk_bigram, is_hiragana_only, separate_identifiers, subword_tokens, tokens, QueryAnalysis,
@@ -16,6 +16,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 
 pub const DEFAULT_LIMIT: usize = 5;
 pub const DIRECT_FIRST: usize = 3;
@@ -29,6 +30,16 @@ static HISTORY_QUOTE_RE: Lazy<Regex> = Lazy::new(|| {
 static HISTORY_CTX_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)我问|之前问|当时|那时|那次|历史对话|上次问|问过|问的|怎么答|说过什么|\b(?:asked|said|conversation|chat|previously\s+asked|at\s+the\s+time)\b").unwrap()
 });
+static PRIOR_ANSWER_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)当时|那时|原话|最初|原先|怎么答|说过什么|\b(?:originally|at the time|previously asked|(?:previous|last|earlier) (?:chat|conversation)|what did .{1,24} say)\b").unwrap()
+});
+static CURRENT_DECISION_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)现在|目前|最新|现行|仍然|还要|如今|\b(?:current(?:ly)?|now|latest|still|today)\b").unwrap()
+});
+fn wants_prior_answer(query: &str) -> bool {
+    PRIOR_ANSWER_RE.is_match(query) && !CURRENT_DECISION_RE.is_match(query)
+}
+
 static HISTORY_PROJECT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?ix)
         (?:(?:项目|\bproject)\s*[:：]\s*|\b(?:in|for)\s+(?:the\s+)?project\s+)([\p{L}\p{N}_.-]+)
@@ -50,7 +61,7 @@ static QUOTED_SUBJECT_RE: Lazy<Regex> = Lazy::new(|| {
 static PROPER_ASCII_WORD_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[A-Za-z][A-Za-z0-9_]{2,}").unwrap());
 static EXPLICIT_TURN_OVERRIDE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:\boverride\b|\binstead\s+of\b|\b(?:change|switch|replace)\b.{1,36}\b(?:to|with)\b|改成|改为|改用|换成|换用|不再用|不要再.{0,12}(?:改|用)|不对[，,！!\s]*(?:改成|改为|改用|换成|用)|→|->)").unwrap()
+    Regex::new(r"(?i)(?:\boverride\b|\binstead\s+of\b|\b(?:change|switch|replace)\b.{1,36}\b(?:to|with)\b|改成|改为|改用|换成|换用|不再用|不要再.{0,12}(?:改|用)|^(?:不对|不行|错了)[，,！!\s]+|不对[，,！!\s]*(?:改成|改为|改用|换成|用)|→|->)").unwrap()
 });
 
 fn is_project_skeleton_page(canon_rel: &str, how: &str) -> bool {
@@ -101,8 +112,14 @@ fn is_month_or_weekday(low: &str) -> bool {
 
 fn extract_proper_entities(cleaned: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let dialogue = embed::dialogue_enabled();
     for m in PROPER_ASCII_WORD_RE.find_iter(cleaned) {
         let raw = m.as_str();
+        // ASCII fragments inside accented words are not distinct technology names.
+        if dialogue && cleaned[..m.start()].chars().next_back().into_iter()
+            .chain(cleaned[m.end()..].chars().next()).any(|c| matches!(c, '\u{00c0}'..='\u{024f}') && c.is_alphabetic()) {
+            continue;
+        }
         let low = raw.to_lowercase();
         if crate::tokenize::is_en_stopword(&low) || is_month_or_weekday(&low) {
             continue;
@@ -119,8 +136,8 @@ fn extract_proper_entities(cleaned: &str) -> Vec<String> {
                         c,
                         '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}'
                             | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』'
-                            | '（' | '）' | '【' | '】' | '《' | '》'
-                    )
+                            | '（' | '）' | '【' | '】' | '《' | '》' | '¿' | '¡'
+                    ) || (dialogue && matches!(c, '«' | '»' | '>'))
             })
             .chars()
             .next_back();
@@ -205,6 +222,10 @@ pub struct RecallResult {
     pub missing_identifiers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_matches: Option<usize>,
+    #[serde(skip)]
+    pub(crate) whole_question: bool,
+    #[serde(skip)]
+    pub(crate) deferred_link: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unseen_note: Option<String>,
 }
@@ -213,6 +234,8 @@ pub struct RecallResult {
 pub struct RecallProjectCtx {
     pub project_root: String,
     pub project_name: String,
+    pub(crate) history: Vec<String>,
+    pub(crate) context_day: Option<String>,
 }
 
 impl RecallProjectCtx {
@@ -225,12 +248,12 @@ impl RecallProjectCtx {
                 return None;
             }
             let name = Path::new(&root).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-            Some(Self { project_root: root, project_name: name })
+            Some(Self { project_root: root, project_name: name, ..Default::default() })
         } else {
             if crate::config::is_container_dir_name(t) {
                 return None;
             }
-            Some(Self { project_root: String::new(), project_name: t.to_string() })
+            Some(Self { project_root: String::new(), project_name: t.to_string(), ..Default::default() })
         }
     }
     pub fn matches_doc(&self, doc_project: &str, doc_project_root: &str) -> bool {
@@ -249,18 +272,309 @@ struct TurnMatch {
     is_refusal: bool,
     is_digest: bool,
     is_exact_ask: bool,
+    aligned_question: bool,
     turn_score: f64,
 }
 
 #[derive(Debug, Clone)]
 struct PassageHit {
     rid: i64,
+    pid: i64,
+    turn: Option<usize>,
+    window: bool,
+    fusion: f64,
     line_start: usize,
     line_end: usize,
     text_raw: String,
     sem_cos: f32,
     fts_score: f64,
 }
+
+fn passage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PassageHit> {
+    let kind: String = r.get(5)?;
+    Ok(PassageHit {
+        pid: r.get(0)?, rid: r.get(1)?, line_start: r.get(2)?, line_end: r.get(3)?, text_raw: r.get(4)?,
+        turn: matches!(kind.as_str(), "turn" | "digest" | "answer").then_some(r.get(6)?),
+        window: kind == "answer", sem_cos: 0.0, fts_score: 0.0, fusion: 0.0,
+    })
+}
+
+#[derive(Default)]
+struct QuestionMatches {
+    ranks: HashMap<(i64, usize), usize>,
+    isolated: bool,
+    aligned: Option<(i64, usize)>,
+    repeated: bool,
+    link: Option<TurnLink>,
+}
+
+struct TurnLink {
+    key: (i64, usize),
+    previous: Vec<usize>,
+}
+
+fn different_scripts(a: &str, b: &str) -> bool {
+    let share = |text: &str| {
+        let letters = text.chars().filter(|c| c.is_alphabetic()).count().max(1);
+        text.chars().filter(|&c| crate::tokenize::is_cjk(c)).count() as f32 / letters as f32
+    };
+    (share(a) - share(b)).abs() > 0.18
+}
+
+// When one turn adds an extra numbered constraint or command, the shared prefix is not decisive.
+fn distinguishing_turn(question: &str, asks: &[String]) -> Option<usize> {
+    if asks.len() != 2 { return None; }
+    let (a,b) = if asks[0].len() <= asks[1].len() { (0,1) } else { (1,0) };
+    let shorter = compact_norm(&asks[a]);
+    let mut longer = compact_norm(&asks[b]).chars().collect::<Vec<_>>().into_iter();
+    if shorter.chars().count() < 8 || !shorter.chars().all(|c| longer.any(|x| x == c)) { return None; }
+    static DETAIL: Lazy<Regex> = Lazy::new(|| Regex::new(r"/[A-Za-z][A-Za-z0-9._-]+|[0-9]+").unwrap());
+    let details = |s: &str| DETAIL.find_iter(s).map(|m| m.as_str().to_lowercase()).collect::<HashSet<_>>();
+    let (q, left, right) = (details(question), details(&asks[a]), details(&asks[b]));
+    if left == right || !left.is_subset(&right) { return None; }
+    if q == left { Some(a) } else if q == right { Some(b) } else { None }
+}
+
+// Same-session ties: compare the questions, not the most keyword-rich answer on that page.
+fn resolve_turn_tie(con: &Connection, question: &str, rid: i64, turns: &[usize]) -> Option<usize> {
+    let mut stmt = con.prepare_cached("SELECT ask_raw FROM turns WHERE rid=?1 AND turn_idx=?2
+        AND is_refusal=0 AND is_digest=0").ok()?;
+    let mut asks = Vec::new();
+    for turn in turns {
+        let ask: String = stmt.query_row(params![rid,turn], |r| r.get(0)).ok()?;
+        let human = strip_transport(&ask);
+        if !different_scripts(&human, question) || crate::redact::is_automated_prompt(human.trim()) { return None; }
+        asks.push(human.trim().to_owned());
+    }
+    if embed::dialogue_enabled() {
+        if let Some(index) = distinguishing_turn(question, &asks) { return turns.get(index).copied(); }
+        if question.chars().count() > 320 { return None; }
+    }
+    let asks: Vec<String> = asks.iter().map(|s| s.chars().take(192).collect()).collect();
+    if asks.iter().collect::<HashSet<_>>().len() != asks.len() { return None; }
+    let scores = embed::rerank_passages(question, &asks)?;
+    let &(winner, best) = scores.first()?;
+    if best < 0.0 || best - scores.get(1)?.1 < std::f32::consts::LN_10 { return None; }
+    turns.get(winner).copied()
+}
+
+// A previous user utterance can break a semantic tie, but never supply a new candidate.
+fn adjacent_followup(con: &Connection, ctx: &RecallProjectCtx, scores: &[(f32,(i64,usize))]) -> Option<TurnLink> {
+    if ctx.history.is_empty() { return None; }
+    let mut stmt = con.prepare_cached("SELECT p.ask_raw,d.project,d.project_root,d.date,p.ans_line
+        FROM turns p JOIN docs_meta d USING(rid)
+        WHERE p.rid=?1 AND p.turn_idx=?2 AND p.is_refusal=0 AND p.is_digest=0 AND p.ans_raw<>''
+          AND d.tier<>'dead' AND d.status<>'superseded' AND d.kb_kind=''").ok()?;
+    let mut found = None;
+    let mut best = 0;
+    // A translated ellipsis can have many near-duplicates. Never resolve a partial tie.
+    let tied = scores.iter().take_while(|(score, _)| *score >= 0.62 && scores[0].0 - score <= 0.08);
+    for (rank, &(_, (rid, turn))) in tied.enumerate() {
+        if rank == 32 { return None; }
+        let mut previous = Vec::new();
+        for (idx, hash) in (0..turn).rev().zip(&ctx.history) {
+            let Ok((raw,name,root,date,line)) = stmt.query_row(params![rid,idx], |row| Ok((
+                row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,usize>(4)?,
+            ))) else { break; };
+            let ask = strip_transport(&raw);
+            if !ctx.matches_doc(&name,&root) || (!ctx.project_root.is_empty() && !ctx.project_root.eq_ignore_ascii_case(&root))
+                || ctx.context_day.as_ref().is_some_and(|day| day != &date)
+                || crate::redact::is_automated_prompt(ask.trim()) || crate::config::sha256_hex(ask.trim().as_bytes()) != *hash {
+                break;
+            }
+            previous.push(line);
+        }
+        if previous.len() > best {
+            best = previous.len();
+            found = Some(TurnLink { key: (rid,turn), previous });
+        } else if previous.len() == best {
+            found = None;
+        }
+    }
+    found
+}
+
+// Exact duplicates bypass question vectors. Use the same continuity test.
+fn continued_exact(con: &Connection, ctx: &RecallProjectCtx, norm: &str) -> Option<TurnLink> {
+    let mut stmt = con.prepare_cached("SELECT t.rid,t.turn_idx FROM turns t JOIN docs_meta d USING(rid)
+        WHERE t.ask_norm=?1 AND t.is_digest=0 AND t.is_refusal=0 AND d.doc_type='session-excerpt'
+        AND d.tier<>'dead' AND d.status<>'superseded' AND d.kb_kind='' LIMIT 33").ok()?;
+    let matches = stmt.query_map([norm], |row| Ok((1.0, (row.get(0)?,row.get(1)?)))).ok()?
+        .collect::<rusqlite::Result<Vec<_>>>().ok()?;
+    adjacent_followup(con,ctx,&matches)
+}
+
+fn similar_questions(con: &Connection, question: &str, project: Option<&RecallProjectCtx>) -> QuestionMatches {
+    let mut primary = question_view(con, question, project, true);
+    if !embed::dialogue_enabled() || primary.isolated || primary.ranks.is_empty() || question.chars().count() > 96
+        || question.contains(crate::tokenize::is_cjk) || question.chars().any(|c| c.is_ascii_digit())
+        || !extract_proper_entities(question).is_empty() || primary.link.is_some()
+        || (primary.aligned.is_some() && question.split_whitespace().count() > 5) {
+        return primary;
+    }
+    // Punctuation and case can dominate a very short translation. Require support in the original shortlist.
+    let plain = question.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty())
+        .collect::<Vec<_>>().join(" ").to_lowercase();
+    if !plain.is_empty() && plain != question {
+        let alternate = question_view(con, &plain, project, false);
+        if let Some(link) = alternate.link.filter(|link| primary.ranks.contains_key(&link.key)) {
+            primary.aligned = Some(link.key);
+            primary.link = Some(link);
+            return primary;
+        }
+        if let Some(key) = alternate.aligned.filter(|k| primary.ranks.contains_key(k)) {
+            if primary.aligned.is_none() || (!primary.isolated && !primary.repeated && primary.ranks[&key] == 1) {
+                primary.aligned = Some(key);
+                primary.repeated = alternate.repeated;
+            }
+        }
+    }
+    primary
+}
+
+fn repeated_clause(text: &str) -> bool {
+    let mut parts = text.split(['\n','。','！','？','.','!','?']).map(str::trim).filter(|s| !s.is_empty());
+    let Some(first) = parts.next() else { return false; };
+    first.chars().count() >= 3 && parts.next() == Some(first) && parts.all(|s| s == first)
+}
+
+fn question_view(con: &Connection, question: &str, project: Option<&RecallProjectCtx>, pair: bool) -> QuestionMatches {
+    let Some(mut vector) = embed::question_query(question) else { return QuestionMatches::default() };
+    let intent = embed::intent_enabled();
+    let len = question.chars().count();
+    if intent && len > 94 {
+        match embed::intent_vector(question, &vector) {
+            Some(pooled) => vector = pooled,
+            None => {
+                eprintln!("lmemory: long question encoding failed; using hybrid recall");
+                return QuestionMatches::default();
+            }
+        }
+    }
+    let scan = con.prepare_cached("SELECT rid,turn_idx,vec FROM temp.hot_vectors
+            WHERE unit_kind='question' AND model=?1 AND dim=?2")
+        .or_else(|_| con.prepare_cached("SELECT e.rid,t.turn_idx,e.vec FROM embeddings e
+            JOIN turns t ON t.turn_id=e.unit_id AND t.rid=e.rid
+            WHERE e.unit_kind='question' AND e.model=?1 AND e.dim=?2"));
+    let Ok(mut stmt) = scan else { return QuestionMatches::default() };
+    let Ok(mut rows) = stmt.query(params![embed::QUESTION_MODEL, vector.len()]) else { return QuestionMatches::default() };
+    let mut scores = Vec::new();
+    while let Ok(Some(row)) = rows.next() {
+        let (Ok(id),Ok(turn),Ok(rusqlite::types::ValueRef::Blob(bytes))) =
+            (row.get::<_,i64>(0),row.get::<_,usize>(1),row.get_ref(2)) else { continue };
+        if bytes.len()!=vector.len() { continue; }
+        // Re-normalise after int8 rounding. Closely related questions can be only a few points apart.
+        let mut dot = 0.0;
+        let mut norm = 0.0_f32;
+        for (&q, &byte) in vector.iter().zip(bytes) {
+            let v = (byte as i8) as f32;
+            dot += q*v;
+            norm += v*v;
+        }
+        if norm > 0.0 { scores.push((dot/norm.sqrt(),(id,turn))); }
+    }
+    scores.sort_unstable_by(|a,b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut result = QuestionMatches::default();
+    // A high raw CLS cosine alone also occurs for unrelated inputs. Require local separation.
+    if scores.len() >= 10 {
+        let top = scores[0].0;
+        let mut runner = 1;
+        // Multiple workspaces can record the same request. Only identical source text is one intent.
+        if intent && top >= 0.72 && top - scores[1].0 < 0.012 {
+            if let Ok(mut stmt) = con.prepare_cached("SELECT t.ask_raw, length(t.ans_raw), d.project, d.project_root
+                FROM turns t JOIN docs_meta d USING(rid) WHERE t.rid=?1 AND t.turn_idx=?2
+                AND t.is_refusal=0 AND t.is_digest=0 AND d.status<>'superseded' AND d.tier<>'dead'") {
+                let mut first = None;
+                let mut best = (false, 0);
+                for i in 0..scores.len().min(8) {
+                    let (score, (id, idx)) = scores[i];
+                    if top - score >= 0.012 { break; }
+                    let Ok((ask,size,name,root)) = stmt.query_row(params![id,idx], |row| Ok((
+                        row.get::<_,String>(0)?,row.get::<_,usize>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,
+                    ))) else { break; };
+                    if !different_scripts(&ask, question) || first.get_or_insert_with(|| ask.clone()) != &ask { break; }
+                    let priority = (project.is_some_and(|p| p.matches_doc(&name,&root)), size);
+                    if priority > best { scores.swap(0, i); best = priority; }
+                    runner = i + 1;
+                }
+            }
+        }
+        let (_, (rid,turn)) = scores[0];
+        result.repeated = runner > 1;
+        let margin = top - scores[runner].0;
+        let separation = top - scores[9].0;
+        // Quantization can depress absolute scores. A large gap is only a tie-breaker, never a direct match.
+        result.isolated = top >= 0.60 && margin >= 0.08;
+        if pair && embed::budget_rerank() && top >= 0.72 && margin < 0.012 && separation >= 0.06
+            && (len <= 320 || embed::dialogue_enabled())
+        {
+            let tied = &scores[..scores.partition_point(|(score,_)| top - score < 0.035)];
+            // Never choose from an incomplete tie: fall back to the full hybrid pass instead.
+            if tied.len() <= 3 && tied.iter().all(|(_, (id,_))| *id == rid) {
+                let turns: Vec<_> = tied.iter().map(|(_, (_,idx))| *idx).collect();
+                result.aligned = resolve_turn_tie(con, question, rid, &turns).map(|t| (rid, t));
+            }
+        }
+        let separated = intent && top >= 0.65 && margin >= 0.04 && separation >= 0.10;
+        if (top >= 0.72 && margin >= 0.012 && separation >= 0.035) || separated {
+            let source = con.query_row("SELECT ask_raw FROM turns WHERE rid=?1 AND turn_idx=?2
+                AND is_refusal=0 AND is_digest=0", params![rid,turn], |r| r.get::<_,String>(0));
+            if let Ok(source) = source {
+                let human = strip_transport(&source);
+                let cross_script = different_scripts(&human, question);
+                let distinct = if cross_script { top >= 0.82 || (margin >= 0.018 && separation >= 0.04)
+                        || separated || (intent && top >= 0.75 && separation >= 0.055) }
+                    else { top >= 0.90 && margin >= 0.04 && separation >= 0.06 };
+                let same_session = scores[runner].1.0 == rid && top >= 0.82
+                    && scores.iter().take(10).all(|(score,(id,_))| *id == rid || top - score >= 0.035);
+                let long_ok = len <= 320 || (cross_script && separation >= 0.06
+                    && (margin >= 0.04 || (intent && same_session)));
+                if distinct && long_ok && !crate::redact::is_automated_prompt(human.trim()) {
+                    result.aligned = Some((rid,turn));
+                }
+            }
+        }
+    }
+    // Repeated, identical utterances are a distinct intent cue across writing systems.
+    if embed::dialogue_enabled() && len <= 192 && !result.isolated && repeated_clause(question) {
+        let mut matching = Vec::new();
+        for &(score, (rid, turn)) in scores.iter().take(5) {
+            if score < 0.75 || scores[0].0 - score > 0.05 { continue; }
+            if let Ok((ask, size)) = con.query_row("SELECT ask_raw, length(ans_raw) FROM turns
+                WHERE rid=?1 AND turn_idx=?2 AND is_digest=0 AND is_refusal=0", params![rid,turn],
+                |row| Ok((row.get::<_,String>(0)?,row.get::<_,usize>(1)?))) {
+                if different_scripts(&ask,question) && repeated_clause(&ask) && !crate::redact::is_automated_prompt(&ask) {
+                    matching.push((size, rid, turn, ask));
+                }
+            }
+        }
+        if let Some((_, rid, turn, first)) = matching.iter().max() {
+            if matching.iter().all(|(_,_,_,ask)| ask == first) {
+                result.aligned = Some((*rid,*turn));
+                result.repeated = matching.len() > 1;
+            }
+        }
+    }
+    if intent && len <= 192 && !result.isolated {
+        if let Some(link) = project.and_then(|ctx| adjacent_followup(con, ctx, &scores)) {
+            result.aligned = Some(link.key);
+            if let Some(rank) = scores.iter().position(|(_, key)| *key == link.key) {
+                result.ranks.insert(link.key, rank);
+            }
+            result.link = Some(link);
+        }
+    }
+    for (rank,&(_,key)) in scores.iter().take(8).enumerate() {
+        result.ranks.insert(key,rank);
+    }
+    if !scores.is_empty() && crate::config::env_flag_on("LMEMORY_PROGRESS", false) {
+        eprintln!("[progress] question-search: {} candidates, aligned={}", scores.len(), result.aligned.is_some());
+    }
+    result
+}
+
+// Zero-based reciprocal rank, normalised to one for the first item in each short list.
+fn reciprocal(rank: usize) -> f64 { 12.0 / (12.0 + rank as f64) }
 
 fn single_line_clean(s: &str, max_chars: usize) -> String {
     let collapsed = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
@@ -297,38 +611,62 @@ fn fts_or_query(toks: &[String]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" OR "))
 }
 
+// Key token membership by the actual input, not a reusable page or turn ID.
+type Terms = Rc<HashSet<Box<str>>>;
+
+#[derive(Default)]
+struct TermCache {
+    entries: HashMap<(bool, [u8; 32]), Terms>,
+    bytes: usize,
+}
+
+fn term_set(text: &str, indexed: bool) -> Terms {
+    use sha2::{Digest, Sha256};
+    thread_local! { static CACHE: std::cell::RefCell<TermCache> = Default::default(); }
+    let key = (indexed, Sha256::digest(text.as_bytes()).into());
+    CACHE.with_borrow_mut(|cache| {
+        if let Some(set) = cache.entries.get(&key) { return set.clone(); }
+        let set: Terms = Rc::new(if indexed {
+            text.split_ascii_whitespace().map(Box::from).collect()
+        } else {
+            tokens(text).into_iter().map(String::into_boxed_str).collect()
+        });
+        let cost = 128 + set.capacity() * 24 + set.iter().map(|s| s.len() + 16).sum::<usize>();
+        if cost <= 1024 * 1024 {
+            if cache.bytes + cost > 96 * 1024 * 1024 { return set; }
+            cache.bytes += cost;
+            cache.entries.insert(key, set.clone());
+        }
+        set
+    })
+}
+
 fn score_turn_candidate(
     turn_idx: usize, ask_raw: String, ans_raw: String, ask_norm: &str, hm: &str,
     ask_line: usize, ans_line: usize, is_ref: bool, is_dig: bool, fts_sc: f64,
     qa: &QueryAnalysis, tok_weights: &HashMap<String, f64>, total_w: f64, sem_cos: f32,
+    ask_set: Terms, ans_set: Terms,
 ) -> TurnMatch {
-    let ask_set: HashSet<String> = tokens(&ask_raw).into_iter().collect();
-    let ans_set: HashSet<String> = tokens(&ans_raw).into_iter().collect();
     let (mut ask_w, mut union_w) = (0.0, 0.0);
     for (qt, &w) in tok_weights {
-        let in_ask = ask_set.contains(qt);
+        let in_ask = ask_set.contains(qt.as_str());
         if in_ask { ask_w += w; }
-        if in_ask || ans_set.contains(qt) { union_w += w; }
+        if in_ask || ans_set.contains(qt.as_str()) { union_w += w; }
     }
     let ask_cov = (ask_w / total_w).clamp(0.0, 1.0);
     let union_cov = (union_w / total_w).clamp(0.0, 1.0);
 
-    let ask_bgs = char_bigrams(ask_norm);
-    let dice = dice_similarity(&qa.char_bgs, &ask_bgs);
-    let q_in_ask = if qa.char_bgs.len() >= 4 && !ask_bgs.is_empty() {
-        qa.char_bgs.intersection(&ask_bgs).count() as f64 / qa.char_bgs.len() as f64
-    } else { dice };
-    let mut align = dice.max(q_in_ask * 0.96);
     let exact_eq = !qa.norm.is_empty() && ask_norm == qa.norm;
-    let prefix_exact = !qa.norm.is_empty() && qa.norm.chars().count() >= 14 && (exact_eq || ask_norm.starts_with(&qa.norm));
-    if prefix_exact { align = align.max(0.96); }
-
-    let is_exact_ask = !is_ref && !is_dig && !ans_raw.trim().is_empty()
-        && (exact_eq || prefix_exact || (ask_cov >= 0.68 && align >= 0.68) || align >= 0.85);
-    let ans_low = ans_raw.to_lowercase();
+    let prefix_exact = qa.norm.chars().count() >= 14 && ask_norm.len() <= qa.norm.len() * 2 && ask_norm.starts_with(&qa.norm);
+    // Unordered query bigrams are nearly all present in any sufficiently long transcript.
+    let align = if exact_eq || prefix_exact { 1.0 }
+        else if ask_norm.len() > qa.norm.len().saturating_mul(8).max(512) { 0.0 }
+        else { dice_similarity(&qa.char_bgs, &char_bigrams(ask_norm)) };
+    let is_exact_ask = !is_ref && !is_dig && !ans_raw.trim().is_empty() && (exact_eq || prefix_exact);
+    let ans_low = if qa.anchors.is_empty() { String::new() } else { ans_raw.to_lowercase() };
     let ans_anchors = qa.anchors.iter().filter(|a| {
         let al = a.to_lowercase();
-        ans_low.contains(&al) || ans_set.contains(&al)
+        ans_low.contains(&al) || ans_set.contains(al.as_str())
     }).count();
 
     let mut sc = if is_exact_ask { fts_sc.clamp(0.0, 20.0) * 0.25 } else { fts_sc.max(0.0) * (0.55 + union_cov) };
@@ -338,9 +676,9 @@ fn score_turn_candidate(
         sc += 46.0 * union_cov + (ans_anchors.min(4) as f64) * 14.0;
     }
     if sem_cos > 0.785 && !is_ref && !is_dig {
-        sc += ((sem_cos - 0.785) as f64) * 160.0;
+        sc += ((sem_cos - 0.785) as f64) * 300.0;
     }
-    if exact_eq { sc += 260.0; } else if prefix_exact { sc += 220.0; }
+    if exact_eq { sc += 410.0; } else if prefix_exact { sc += 220.0; }
     let has_signal = ask_cov >= 0.35 || union_cov >= 0.35 || align >= 0.50 || ans_anchors >= 1 || sem_cos >= 0.785;
     if !is_dig && !is_ref && !ans_raw.is_empty() && has_signal {
         sc += 4.0;
@@ -350,7 +688,7 @@ fn score_turn_candidate(
             sc += 0.25 * (ask_line.min(4000) as f64 / 4000.0);
         }
     }
-    TurnMatch { turn_idx, ask_raw, ans_raw, ask_line, ans_line, is_refusal: is_ref, is_digest: is_dig, is_exact_ask, turn_score: sc }
+    TurnMatch { turn_idx, ask_raw, ans_raw, ask_line, ans_line, is_refusal: is_ref, is_digest: is_dig, is_exact_ask, aligned_question: false, turn_score: sc }
 }
 
 fn is_explicit_turn_override_ask(ask: &str) -> bool {
@@ -370,7 +708,24 @@ fn is_explicit_turn_override_ask(ask: &str) -> bool {
     has_arrow_or_replace || !is_question_text(trimmed)
 }
 
+fn aligned_update_matches(text: &str, original: &str) -> bool {
+    let Some(cue) = EXPLICIT_TURN_OVERRIDE_RE.find(text) else { return false; };
+    let prefix = text[..cue.start()].trim();
+    if prefix.is_empty() { return true; }
+    if prefix.contains(['\n','`','{','[']) || prefix.chars().count() > 48 { return false; }
+    // A named subject must be present as a phrase, not just a generic shared word.
+    let subject = prefix.rsplit(['，',',','。',':','：']).map(str::trim)
+        .find(|s| !s.is_empty()).unwrap_or("").trim_start_matches(['把','将']);
+    let norm = compact_norm(subject);
+    norm.chars().count() >= 2 && compact_norm(original).contains(&norm)
+}
+
 fn find_intra_session_override(con: &Connection, rid: i64, base: &TurnMatch, qa: &QueryAnalysis) -> Option<TurnMatch> {
+    // A lookup of a bare code symbol needs the line containing it, not an unrelated next step.
+    let symbol = qa.cleaned.trim();
+    if !symbol.contains(char::is_whitespace) && symbol.contains('_') && base.ans_raw.contains(symbol) {
+        return None;
+    }
     let mut stmt = con.prepare(
         "SELECT turn_idx, ask_raw, ans_raw, ask_line, ans_line, is_refusal, is_digest FROM turns WHERE rid = ?1 AND turn_idx > ?2 AND turn_idx <= ?3 AND is_digest = 0 ORDER BY turn_idx ASC",
     ).ok()?;
@@ -379,33 +734,70 @@ fn find_intra_session_override(con: &Connection, rid: i64, base: &TurnMatch, qa:
             r.get::<_, i64>(3)? as usize, r.get::<_, i64>(4)? as usize, r.get::<_, i64>(5)? != 0, r.get::<_, i64>(6)? != 0))
     }).ok()?.filter_map(Result::ok).collect();
 
+    let mut rows = rows.into_iter().filter_map(|(idx, ask, ans, al, ansl, refusal, digest)| {
+        let human = strip_transport(&ask);
+        let text = human.trim();
+        if refusal || ans.trim().is_empty() || crate::redact::is_automated_prompt(text)
+            || !is_explicit_turn_override_ask(text) { return None; }
+        // Repeating an option from an earlier menu is not a correction of that menu.
+        if embed::dialogue_enabled() && text.contains('→') && compact_norm(text).chars().count() >= 8
+            && compact_norm(&base.ans_raw).contains(&compact_norm(text)) { return None; }
+        // Follow-up implementation instructions and pasted logs are not a correction to the matched question.
+        if (base.aligned_question || (base.is_exact_ask && embed::intent_enabled()))
+            && !aligned_update_matches(text, &format!("{} {}",base.ask_raw,base.ans_raw)) {
+            return None;
+        }
+        Some((idx, text.to_owned(), ans, al, ansl, refusal, digest))
+    }).peekable();
+    rows.peek()?;
     let base_toks: HashSet<String> = tokens(&format!("{} {}", base.ask_raw, base.ans_raw)).into_iter().filter(|t| t.chars().count() >= 2).collect();
-    let q_toks: HashSet<&str> = qa.content_tokens.iter().map(String::as_str).collect();
+    let subject: Vec<_> = qa.content_tokens.iter().filter(|t| base_toks.contains(*t)).collect();
     let mut best = None;
     for (tidx, ask_r, ans_r, al, ansl, is_ref, is_dig) in rows {
-        if is_ref || ans_r.trim().is_empty() || !is_explicit_turn_override_ask(&ask_r) {
-            continue;
-        }
         let ask_toks: HashSet<String> = tokens(&ask_r).into_iter().filter(|t| t.chars().count() >= 2).collect();
         let cur_toks: HashSet<String> = tokens(&format!("{ask_r} {ans_r}")).into_iter().filter(|t| t.chars().count() >= 2).collect();
-        let query_aligned = q_toks.iter().any(|qt| ask_toks.contains(*qt));
-        let adjacent_base = tidx == base.turn_idx + 1 && base_toks.intersection(&cur_toks).count() >= 1;
-        if query_aligned || adjacent_base {
+        let adjacent = tidx == base.turn_idx + 1;
+        // Across intervening turns, one shared entity does not establish the same subject.
+        let topic_match = subject.iter().any(|t| ask_toks.contains(*t))
+            && (subject.len() == 1 || subject.iter().filter(|t| cur_toks.contains(**t)).take(2).count() == 2);
+        if topic_match || (adjacent && !base_toks.is_disjoint(&cur_toks)) {
             best = Some(TurnMatch {
                 turn_idx: tidx, ask_raw: ask_r, ans_raw: ans_r, ask_line: al, ans_line: ansl,
-                is_refusal: is_ref, is_digest: is_dig, is_exact_ask: false, turn_score: base.turn_score + 40.0,
+                is_refusal: is_ref, is_digest: is_dig, is_exact_ask: false, aligned_question: false, turn_score: base.turn_score + 40.0,
             });
         }
     }
     best
 }
 
+fn bare_symbol(s: &str) -> bool {
+    s.len() >= 4 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && (s.contains('_') || s.as_bytes().windows(2).any(|p| p[0].is_ascii_lowercase() && p[1].is_ascii_uppercase()))
+}
+
 fn answer_passage(answer: &str, qa: &QueryAnalysis, limit: usize) -> (usize, String) {
+    let masked;
+    let answer = if crate::redact::redact_enabled() {
+        masked = redact(answer);
+        masked.as_str()
+    } else { answer };
     let head = single_line_clean(answer, limit);
-    if !head.ends_with('…') { return (0, head); }
+    if !head.ends_with('…') || identifier_position(&head, &qa.cleaned).is_some() { return (0, head); }
+    if bare_symbol(&qa.cleaned) {
+        if let Some(pos) = identifier_position(answer, &qa.cleaned) {
+            let before = &answer[..pos];
+            let start = before.rfind('\n').map_or(0, |i| i + 1).max(before.char_indices().rev().nth(60).map_or(0, |(i,_)| i));
+            return (answer[..start].matches('\n').count(), single_line_clean(&answer[start..], limit));
+        }
+    }
     let head_low = head.to_lowercase();
+    let head_matches = qa.content_tokens.iter().filter(|t| head_low.contains(t.as_str())).take(2).count() == 2;
+    if head_matches && qa.anchors.is_empty() && limit < RANK1_ANS_MAX_CHARS && qa.cleaned.contains(char::is_whitespace) {
+        return (0, head);
+    }
     let mut terms: Vec<&str> = qa.anchors.iter().map(String::as_str)
-        .chain(qa.content_tokens.iter().filter(|t| t.chars().count() >= 3).map(String::as_str))
+        .chain(qa.content_tokens.iter().filter(|t| t.chars().count() >= 3
+            && !(head_matches && t.chars().all(|c| c.is_ascii_digit()))).map(String::as_str))
         .filter(|t| !head_low.contains(&t.to_lowercase())).collect();
     terms.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
     for term in terms {
@@ -433,16 +825,52 @@ fn build_snippets_for_hit(
 
     if doc_type == "session-excerpt" {
         if let Some(t) = best_turn.filter(|t| !t.ans_raw.trim().is_empty()) {
-            let override_turn = is_rank1.then(|| find_intra_session_override(con, rid, t, qa)).flatten();
+            let override_turn = (!t.is_digest && !t.is_refusal && !wants_prior_answer(&qa.cleaned))
+                .then(|| find_intra_session_override(con, rid, t, qa)).flatten();
             let primary = override_turn.as_ref().unwrap_or(t);
             let mut out = Vec::new();
             let ask_snip = single_line_clean(&primary.ask_raw, COMPACT_SNIPPET_MAX_CHARS);
             if !ask_snip.is_empty() && !primary.is_digest {
                 out.push(SnippetLine { line: primary.ask_line.max(1), end_line: None, text: format!("{ask_label}{ask_snip}") });
             }
-            let (offset, ans_snip) = answer_passage(&primary.ans_raw, qa, ans_cap);
+            // A complete mid-sized reply costs less than a clipped lead followed by a duplicate source read.
+            let cap = if !is_rank1 || primary.is_exact_ask || override_turn.is_some() { ans_cap }
+                else if embed::budget_rerank() && primary.ans_raw.chars().count() <= 2000 { 2000 }
+                else { 1000 };
+            let lead_answer = !primary.is_exact_ask && !bare_symbol(&qa.cleaned) && qa.anchors.is_empty() && qa.upper_identifiers.is_empty()
+                && qa.content_tokens.len() >= 3 && primary.ans_raw.starts_with("**")
+                && primary.ans_raw.lines().next().is_some_and(|s| s.contains('。') || s.contains(". "));
+            let window = best_passage.filter(|p| p.window && !crate::redact::redact_enabled() && p.turn == Some(primary.turn_idx)
+                && !primary.is_exact_ask && p.line_start >= primary.ans_line
+                && (p.fts_score > 0.0 || p.fusion > 0.0));
+            let (line, ans_snip) = if let Some(p) = window.filter(|p| {
+                let head = single_line_clean(&primary.ans_raw, cap).to_lowercase();
+                let tail = p.text_raw.to_lowercase();
+                let matches = |s: &str| qa.content_tokens.iter().filter(|t| s.contains(t.as_str())).count();
+                let explicit = qa.anchors.iter().any(|a| tail.contains(&a.to_lowercase()) && !head.contains(&a.to_lowercase()));
+                primary.ans_raw.chars().count() > cap && (explicit || matches(&tail) >= matches(&head) + 2)
+            }) {
+                let (offset, snippet) = answer_passage(&p.text_raw, qa, cap);
+                (p.line_start + offset, snippet)
+            } else if lead_answer || primary.aligned_question {
+                (primary.ans_line, single_line_clean(&primary.ans_raw, cap))
+            } else {
+                let (offset, snippet) = answer_passage(&primary.ans_raw, qa, cap);
+                (primary.ans_line.max(primary.ask_line + 1) + offset, snippet)
+            };
+            if is_rank1 && (lead_answer || primary.aligned_question) && line != primary.ans_line {
+                // Spend only the matching window's unused space on the lead; retain both original citations.
+                let mut lead_cap = COMPACT_SNIPPET_MAX_CHARS;
+                if primary.aligned_question && embed::budget_rerank() {
+                    lead_cap += cap.saturating_sub(ans_snip.chars().count());
+                }
+                out.push(SnippetLine {
+                    line: primary.ans_line, end_line: None,
+                    text: format!("{label}{}", single_line_clean(&primary.ans_raw, lead_cap)),
+                });
+            }
             out.push(SnippetLine {
-                line: primary.ans_line.max(primary.ask_line + 1) + offset, end_line: None,
+                line, end_line: None,
                 text: if primary.is_digest { ans_snip } else { format!("{label}{ans_snip}") },
             });
             if is_rank1 && override_turn.is_some() {
@@ -454,7 +882,16 @@ fn build_snippets_for_hit(
         }
     }
 
-    if let Some(ph) = best_passage {
+    if doc_type == "guardrail" {
+        let mut rules = raw_text.lines().enumerate().filter(|(_, line)| {
+            ["- 正确规则：", "- 现在：", "- Rule:", "- Now:"].iter().any(|prefix| line.starts_with(prefix))
+        });
+        if let (Some((idx, rule)), None) = (rules.next(), rules.next()) {
+            return vec![SnippetLine { line: idx + 1, end_line: None, text: single_line_clean(rule, ans_cap) }];
+        }
+    }
+
+    if let Some(ph) = best_passage.filter(|p| !p.window || !crate::redact::redact_enabled()) {
         let cap = if is_rank1 { RANK1_PASSAGE_MAX_CHARS } else { COMPACT_SNIPPET_MAX_CHARS };
         return vec![SnippetLine {
             line: ph.line_start.max(1), end_line: (ph.line_end > ph.line_start).then_some(ph.line_end),
@@ -481,6 +918,9 @@ fn build_snippets_for_hit(
 fn extract_query_date_cues(query: &str) -> (Vec<(Option<u16>, u8, u8)>, Vec<(u8, u8, u8)>) {
     let (mut exact, mut periods) = (Vec::new(), Vec::new());
     for caps in EXPLICIT_ISO_DATE_RE.captures_iter(query).chain(EXPLICIT_ZH_MD_RE.captures_iter(query)) {
+        // A versioned identifier ending in -MM-D is not an explicit date.
+        if embed::dialogue_enabled() && caps.get(1).is_none() && caps.get(0).is_some_and(|m| query[..m.start()].strip_suffix('-')
+            .is_some_and(|prefix| prefix.ends_with(|c: char| c.is_ascii_alphanumeric()))) { continue; }
         let year = caps.get(1).and_then(|m| m.as_str().parse::<u16>().ok());
         let (Ok(month), Ok(day)) = (caps[2].parse::<u8>(), caps[3].parse::<u8>()) else { continue; };
         if chrono::NaiveDate::from_ymd_opt(year.unwrap_or(2000).into(), month.into(), day.into()).is_some() {
@@ -556,6 +996,7 @@ fn history_query_subject(query: &str, project: &str) -> Option<QueryAnalysis> {
 
 fn try_historical_quoted_recall(
     con: &Connection, vault: &Path, query: &str, scope_rel: &str, stats: &RefreshStats,
+    project_ctx: Option<&RecallProjectCtx>,
 ) -> Option<RecallResult> {
     let caps = HISTORY_QUOTE_RE.captures(query)?;
     let quoted = (1..=5).find_map(|i| caps.get(i).map(|m| m.as_str()))?;
@@ -564,7 +1005,10 @@ fn try_historical_quoted_recall(
     if !HISTORY_CTX_RE.is_match(&context) { return None; }
     let (days, _) = extract_query_date_cues(&context);
     if days.len() != 1 { return None; }
-    let projects = historical_projects(con, &context);
+    let mut projects = historical_projects(con, &context);
+    if projects.is_empty() && embed::dialogue_enabled() {
+        if let Some(ctx) = project_ctx { projects.push(ctx.project_name.to_lowercase()); }
+    }
     let q_norm = compact_norm(quoted);
     if q_norm.chars().count() < 6 { return None; }
 
@@ -585,6 +1029,16 @@ fn try_historical_quoted_recall(
             && (scope_rel.is_empty() || r.0 == scope_rel || r.0.starts_with(&format!("{scope_rel}/")))
     }).collect();
     if rows.is_empty() {
+        // A quoted field in a paraphrase is not a verbatim historical question. Stay within the named project/day.
+        if embed::dialogue_enabled() && projects.len() == 1 && requested_project(query).as_ref() == projects.first()
+            && !HISTORY_CTX_RE.is_match(&query[..m0.start()]) && !is_question_text(quoted) {
+            let mut check = con.prepare("SELECT t.day FROM turns t JOIN docs_meta d USING(rid)
+                WHERE t.project=?1 COLLATE NOCASE AND instr(t.ask_norm,?2)>0 AND t.is_refusal=0 AND t.is_digest=0
+                AND d.tier<>'dead' AND d.kb_kind='' AND d.status<>'superseded'").ok()?;
+            let found = check.query_map(params![projects[0],q_norm], |r| r.get::<_,String>(0)).ok()?
+                .flatten().any(|day| doc_matches_exact_query_day(&day,&days));
+            if found { return None; }
+        }
         return Some(RecallResult { confidence: "none".into(), stats: stats.clone(), history_matches: Some(0), ..Default::default() });
     }
     let (verified, incomplete): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| {
@@ -644,11 +1098,140 @@ pub fn recall_with_project(
     vault: &Path, con: &mut Connection, query: &str, scope_rel: &str, slots: (usize, usize),
     lines_budget: usize, refresh_first: bool, gate: bool, project_ctx: Option<&RecallProjectCtx>,
 ) -> RecallResult {
-    let (limit, direct_limit) = slots;
+    recall_view(vault, con, query, scope_rel, slots, lines_budget, refresh_first, gate, project_ctx, false)
+}
+
+pub(crate) fn recall_view(
+    vault: &Path, con: &mut Connection, query: &str, scope_rel: &str, slots: (usize, usize),
+    lines_budget: usize, refresh_first: bool, gate: bool, project_ctx: Option<&RecallProjectCtx>, evidence: bool,
+) -> RecallResult {
+    let mut result = recall_with_models(vault, con, query, scope_rel, slots, lines_budget, refresh_first, gate, project_ctx, true);
+    if gate && scope_rel.is_empty() && slots.0 >= 2 && lines_budget > 0 && result.history_matches.is_none()
+        && result.conflict.is_none() && !result.hits.is_empty() && !embed::remote_embedding_configured()
+    {
+        let trimmed = query.trim();
+        if trimmed.chars().count() <= 240 && !trimmed.contains("://") && !HISTORY_QUOTE_RE.is_match(trimmed)
+            && crate::tokenize::literal_upper_identifiers(trimmed).is_empty()
+        {
+            if let Some((first, second)) = linked_clauses(trimmed) {
+                // A reply to the entire query is primary. Never defer a possible correction or a partial match.
+                let head = &result.hits[0];
+                if evidence && result.whole_question && !result.partial && !CURRENT_DECISION_RE.is_match(trimmed)
+                    && !wants_prior_answer(trimmed) && head.conflict.is_none()
+                    && head.snippets.iter().any(|s| s.text.starts_with("**答**") || s.text.starts_with("**A**"))
+                    && !head.snippets.iter().any(|s| s.text.starts_with("(superseded")) {
+                    result.deferred_link = true;
+                } else {
+                    complete_linked_question(vault, con, first, second, project_ctx, slots.0, &mut result);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn linked_clauses(query: &str) -> Option<(&str, &str)> {
+    let body = query.trim_end_matches(['?', '？']);
+    let (left, right) = if let Some((i, sep)) = body.match_indices(['?', '？']).next() {
+        query.split_at(i + sep.len())
+    } else {
+        let i = query.find("，为什么").or_else(|| query.find("，为何"))?;
+        (&query[..i], &query[i + '，'.len_utf8()..])
+    };
+    (!right.trim_end_matches(['?', '？']).contains(['?', '？'])).then_some((left.trim(), right.trim()))
+}
+
+// A second question can omit its subject. Borrow only words present in both the first
+// question and its cited answer, not arbitrary text from the retrieved document.
+fn complete_linked_question(
+    vault: &Path, con: &mut Connection, first: &str, second: &str,
+    project: Option<&RecallProjectCtx>, capacity: usize, result: &mut RecallResult,
+) {
+    let left = analyze_query(first);
+    let right = analyze_query(second);
+    if left.content_tokens.len() < 2 || right.content_tokens.len() < 2 { return; }
+    let find = |db: &mut Connection, q: &str| {
+        let r = recall_with_models(vault, db, q, "", (3, 3), 1, false, true, project, true);
+        if r.conflict.is_some() || r.partial { return None; }
+        r.hits.into_iter().find(|h| h.doc_type == "session-excerpt" && h.tier != "dead" && !h.snippets.is_empty())
+    };
+    let Some(mut a) = find(con, first) else { return; };
+    let Some(support) = a.snippets.iter().find(|s| s.text.starts_with("**答**") || s.text.starts_with("**A**")) else { return; };
+    let answer = fold_text(&support.text);
+    let question = fold_text(first);
+    let mut bridge = String::new();
+    for token in &left.content_tokens {
+        if !answer.contains(token) { continue; }
+        let Some(start) = question.find(token) else { continue; };
+        let mut phrase = token.to_owned();
+        for ch in question[start + token.len()..].chars().take(12) {
+            if !ch.is_alphanumeric() || !answer.contains(&format!("{phrase}{ch}")) { break; }
+            phrase.push(ch);
+        }
+        if phrase.chars().count() > bridge.chars().count() { bridge = phrase; }
+    }
+    if bridge.is_empty() { return; }
+    let Some(mut b) = find(con, &format!("{bridge} {second}")) else { return; };
+    for hit in [&mut a, &mut b] {
+        hit.snippets.retain(|s| s.text.starts_with("**答**") || s.text.starts_with("**A**"));
+    }
+    let Some(response) = b.snippets.first() else { return; };
+    let evidence = fold_text(&response.text);
+    let novel = right.content_tokens.iter().filter(|t| !left.content_tokens.contains(t)
+        && evidence.contains(t.as_str())).take(2).count();
+    if novel < 2 { return; }
+    let shared_name = QUOTED_SUBJECT_RE.captures_iter(&answer).any(|caps| {
+        caps.iter().skip(1).flatten().any(|m| m.as_str().chars().count() >= 3 && evidence.contains(m.as_str()))
+    });
+    let shared_terms = left.content_tokens.iter().filter(|t| bridge.contains(t.as_str())
+        && evidence.contains(t.as_str())).take(2).count();
+    if !evidence.contains(&bridge) && !shared_name && shared_terms < 2 { return; }
+
+    // Keep the full-query head. Don't discard one half of an evidence pair to make room for the other.
+    let needed = [&result.hits[0].rel, &a.rel, &b.rel].into_iter().collect::<HashSet<_>>().len();
+    if needed > capacity { return; }
+    let mut next = 1;
+    for hit in [a,b] {
+        if let Some(i) = result.hits.iter().position(|h| h.rel == hit.rel) {
+            let previous = &mut result.hits[i];
+            for s in hit.snippets {
+                if let Some(seen) = previous.snippets.iter_mut().find(|seen| {
+                    seen.line == s.line && s.text.starts_with(seen.text.trim_end_matches('…'))
+                }) {
+                    *seen = s;
+                } else if !previous.snippets.iter().any(|seen| seen.line == s.line && seen.text.starts_with(s.text.trim_end_matches('…'))) {
+                    previous.snippets.push(s);
+                }
+            }
+            if i < next { continue; }
+            result.hits.swap(next, i);
+        } else {
+            result.hits.insert(next, hit);
+        }
+        next += 1;
+    }
+    result.hits.truncate(capacity);
+    result.assoc.retain(|h| !result.hits.iter().any(|r| r.rel == h.rel));
+    result.assoc.truncate(capacity - result.hits.len());
+}
+
+pub(crate) fn recall_with_models(
+    vault: &Path, con: &mut Connection, query: &str, scope_rel: &str, slots: (usize, usize),
+    lines_budget: usize, refresh_first: bool, gate: bool, project_ctx: Option<&RecallProjectCtx>, use_models: bool,
+) -> RecallResult {
     let stats = if refresh_first { index::refresh(vault, con, false).unwrap_or_default() } else { RefreshStats::default() };
+    rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, true, stats)
+}
+
+fn rank_memory(
+    vault: &Path, con: &mut Connection, query: &str, scope_rel: &str, slots: (usize, usize),
+    lines_budget: usize, gate: bool, project_ctx: Option<&RecallProjectCtx>, use_models: bool,
+    allow_alignment: bool, stats: RefreshStats,
+) -> RecallResult {
+    let (limit, direct_limit) = slots;
     let scope_clean = scope_rel.replace('\\', "/").trim_matches('/').to_string();
     if gate {
-        if let Some(hist) = try_historical_quoted_recall(con, vault, query, &scope_clean, &stats) { return hist; }
+        if let Some(hist) = try_historical_quoted_recall(con, vault, query, &scope_clean, &stats, project_ctx) { return hist; }
     }
 
     let qa = analyze_query(query);
@@ -683,7 +1266,13 @@ pub fn recall_with_project(
 
     let explicitly_asks_skeleton = explicitly_asks_project_skeleton(&qa.cleaned);
     let (exact_query_days, query_month_periods) = extract_query_date_cues(query);
-    let history_project = if exact_query_days.len() == 1 && HISTORY_CTX_RE.is_match(query) { requested_project(query) } else { None };
+    let dialogue = project_ctx.filter(|ctx| !ctx.history.is_empty() && embed::dialogue_enabled());
+    let dated = dialogue.filter(|ctx| ctx.context_day.is_some() && exact_query_days.is_empty()
+        && query_month_periods.is_empty() && requested_project(query).is_none_or(|p| p == ctx.project_name.to_lowercase()));
+    let history_project = if exact_query_days.len() == 1 && HISTORY_CTX_RE.is_match(query) {
+        requested_project(query).or_else(|| project_ctx.filter(|_| embed::dialogue_enabled())
+            .map(|ctx| ctx.project_name.to_lowercase()))
+    } else { None };
     let history_subject = history_project.as_deref().and_then(|p| history_query_subject(query, p));
     let passage_query = history_subject.as_ref().unwrap_or(&qa);
 
@@ -711,49 +1300,120 @@ pub fn recall_with_project(
             && (scope_clean.is_empty() || rel == scope_clean || rel.starts_with(&format!("{scope_clean}/")))
     };
 
-    // Stage 1A: Multilingual E5 semantic vector scan
-    let q_vec = embed::embed_query(&passage_query.cleaned);
+    let symbol = bare_symbol(&qa.cleaned);
+    let alignment_limit = if embed::intent_enabled() { 4096 } else if embed::budget_rerank() { 512 } else { 320 };
+    let alignable = allow_alignment && gate && use_models && embed::align_questions() && !symbol && scope_clean.is_empty()
+        && qa.upper_identifiers.is_empty() && exact_query_days.is_empty() && query_month_periods.is_empty()
+        && (qa.content_tokens.len() >= 2 || (embed::dialogue_enabled() && !qa.content_tokens.is_empty()
+            && qa.cleaned.contains(char::is_whitespace)))
+        && (6..=alignment_limit).contains(&qa.cleaned.chars().count());
+    // A short literal follow-up need not qualify for the multilingual encoder.
+    let check_exact = dialogue.is_some() && gate && allow_alignment && use_models && scope_clean.is_empty()
+        && !symbol && exact_query_days.is_empty() && query_month_periods.is_empty() && !qa.norm.is_empty();
+    let verbatim_ask = (alignable || check_exact) && con.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns t JOIN docs_meta dm USING(rid) WHERE t.ask_norm=?1
+            AND t.is_refusal=0 AND t.is_digest=0 AND dm.doc_type='session-excerpt'
+            AND dm.tier<>'dead' AND dm.kb_kind='' AND dm.status<>'superseded')",
+        [&qa.norm], |r| r.get::<_,bool>(0)).unwrap_or(false);
+    let questions = if alignable && !verbatim_ask {
+        similar_questions(con, &qa.cleaned, project_ctx)
+    } else if check_exact && !verbatim_ask && qa.upper_identifiers.is_empty()
+        && (4..=192).contains(&qa.cleaned.chars().count()) {
+        // A one-word ellipsis is too weak on its own. Keep only a verified continuation.
+        let short = question_view(con, &qa.cleaned, project_ctx, false);
+        if short.link.is_some() { short } else { QuestionMatches::default() }
+    } else { QuestionMatches::default() };
+    let continuity = dialogue.filter(|_| verbatim_ask).and_then(|ctx| continued_exact(con, ctx, &qa.norm));
+    let link = continuity.as_ref().or(questions.link.as_ref());
+    let aligned = questions.aligned;
+    let has_question_scores = !questions.ranks.is_empty();
+
+    // On a well-separated parallel question, defer the expensive passage scan.
+    let q_vec = if use_models && aligned.is_none() { embed::embed_query(&passage_query.cleaned) } else { None };
     let has_vectors = q_vec.is_some();
     let mut passage_hits: HashMap<i64, PassageHit> = HashMap::new();
     let mut best_passage_by_rid: HashMap<i64, PassageHit> = HashMap::new();
+    let mut semantic_rank = HashMap::new();
     let mut doc_sem_max: HashMap<i64, f32> = HashMap::new();
     let mut turn_sem_map: HashMap<(i64, usize), f32> = HashMap::new();
     let mut bg_sem: f32 = 0.0;
+    let mut lead_rank = HashMap::new();
 
     if let Some(ref qv) = q_vec {
         let mut all_sims = Vec::new();
-        let mut top_vecs = Vec::new();
-        if let Ok(mut stmt) = con.prepare(
-            "SELECT e.unit_id, e.rid, e.vec, p.unit_kind, p.turn_idx FROM embeddings e JOIN passages p ON p.passage_id = e.unit_id WHERE e.unit_kind = 'passage'",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)? as usize))
-            }) {
-                for (pid, rid, blob, uk, tidx) in rows.flatten() {
-                    let sim = embed::cosine_i8(qv, &blob);
-                    all_sims.push(sim);
-                    let entry = doc_sem_max.entry(rid).or_insert(0.0);
-                    if sim > *entry { *entry = sim; }
-                    if matches!(uk.as_str(), "turn" | "digest") {
-                        let te = turn_sem_map.entry((rid, tidx)).or_insert(0.0);
-                        if sim > *te { *te = sim; }
+        // Original parent recall and focused window retrieval have independent candidate budgets.
+        let focused = embed::focused_query(qv);
+        let mut lists = [Vec::new(), Vec::new(), Vec::new()];
+        let mut leads = Vec::new();
+        let scan = con.prepare_cached("SELECT unit_id,rid,vec,unit_kind,turn_idx FROM temp.hot_vectors WHERE model=?1 AND dim=?2")
+            .or_else(|_| con.prepare_cached(&format!("SELECT * FROM ({}) WHERE model=?1 AND dim=?2", index::VECTOR_ROWS)));
+        if let Ok(mut stmt) = scan {
+            if let Ok(mut rows) = stmt.query(params![embed::model_tag(), qv.len()]) {
+                while let Ok(Some(row)) = rows.next() {
+                    let (Ok(pid), Ok(rid), Ok(rusqlite::types::ValueRef::Blob(blob)), Some(kind), Ok(tidx)) = (
+                        row.get::<_, i64>(0), row.get::<_, i64>(1), row.get_ref(2),
+                        row.get_ref(3).ok().and_then(|v| v.as_str().ok()), row.get::<_, usize>(4),
+                    ) else { continue; };
+                    let sim = embed::cosine_i8(qv, blob);
+                    if kind == "lead" {
+                        if let Some(v) = &focused {
+                            leads.push((embed::cosine_i8(v,blob),rid,tidx,sim));
+                        }
+                        continue;
                     }
-                    if sim >= 0.58 { top_vecs.push((sim, pid, rid)); }
+                    if kind == "question" { continue; }
+                    let window = kind == "answer";
+                    if !window { all_sims.push(sim); }
+                    if sim >= 0.58 {
+                        if !window { lists[0].push((sim, pid, rid, sim)); }
+                        if let Some(v) = &focused {
+                            lists[1 + usize::from(window)].push((embed::cosine_i8(v, blob), pid, rid, sim));
+                        } else if window { lists[2].push((sim, pid, rid, sim)); }
+                    }
+                    let best = doc_sem_max.entry(rid).or_insert(0.0);
+                    *best = best.max(sim);
+                    if window || matches!(kind, "turn" | "digest") {
+                        let te = turn_sem_map.entry((rid, tidx)).or_insert(0.0);
+                        *te = te.max(sim);
+                    }
                 }
             }
         }
         if all_sims.len() >= 4 {
-            all_sims.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            bg_sem = all_sims[all_sims.len() / 2];
+            let mid = all_sims.len() / 2;
+            bg_sem = *all_sims.select_nth_unstable_by(mid, f32::total_cmp).1;
         }
-        top_vecs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        top_vecs.truncate(80);
-        if let Ok(mut p_stmt) = con.prepare("SELECT line_start, line_end, text_raw FROM passages WHERE passage_id = ?1") {
-            for (sim, pid, rid) in top_vecs {
-                if let Ok((ls, le, tr)) = p_stmt.query_row(params![pid], |r| {
-                    Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize, r.get::<_, String>(2)?))
-                }) {
-                    passage_hits.insert(pid, PassageHit { rid, line_start: ls, line_end: le, text_raw: tr, sem_cos: sim, fts_score: 0.0 });
+        leads.sort_unstable_by(|a,b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (rank, &(_, rid, tidx, sim)) in leads.iter().take(48).enumerate() {
+            lead_rank.insert((rid,tidx),rank);
+            if sim > 0.76 && sim-bg_sem > 0.035 {
+                let prev = semantic_rank.entry(rid).or_insert(rank);
+                *prev = (*prev).min(rank);
+            }
+        }
+        let by_score = |a: &(f32, i64, i64, f32), b: &(f32, i64, i64, f32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+        if let Ok(mut stmt) = con.prepare("SELECT passage_id,rid,line_start,line_end,text_raw,unit_kind,turn_idx FROM passages WHERE passage_id=?1") {
+            for (channel, list) in lists.iter_mut().enumerate() {
+                if list.len() > 80 {
+                    list.select_nth_unstable_by(80, by_score);
+                    list.truncate(80);
+                }
+                list.sort_unstable_by(by_score);
+                for (rank, &(_, pid, rid, sim)) in list.iter().enumerate() {
+                    let hit = match passage_hits.entry(pid) {
+                        std::collections::hash_map::Entry::Occupied(h) => h.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(h) => {
+                            let Ok(ph) = stmt.query_row([pid], passage_row) else { continue };
+                            h.insert(ph)
+                        }
+                    };
+                    hit.sem_cos = sim;
+                    if sim >= 0.76 && sim - bg_sem >= 0.035 {
+                        let weight = if channel == 0 && focused.is_some() { 0.45 } else { 1.0 };
+                        hit.fusion += weight * reciprocal(rank);
+                        let prev = semantic_rank.entry(rid).or_insert(rank);
+                        *prev = (*prev).min(rank);
+                    }
                 }
             }
         }
@@ -770,24 +1430,22 @@ pub fn recall_with_project(
 
     if let Some(fts_q) = fts_or_query(&fts_toks) {
         if let Ok(mut stmt) = con.prepare(
-            "SELECT p.passage_id, p.rid, p.line_start, p.line_end, p.text_raw, -bm25(passages_fts, 3.0, 2.0, 1.2) AS sc
+            "SELECT p.passage_id,p.rid,p.line_start,p.line_end,p.text_raw,p.unit_kind,p.turn_idx,
+                    -bm25(passages_fts, 3.0, 2.0, 1.2) AS sc
              FROM passages_fts JOIN passages p ON p.passage_id = passages_fts.rowid
-             WHERE passages_fts MATCH ?1 AND p.is_refusal = 0 ORDER BY sc DESC LIMIT 90",
+             WHERE passages_fts MATCH ?1 AND p.is_refusal = 0 ORDER BY sc DESC,p.passage_id LIMIT 90",
         ) {
-            if let Ok(rows) = stmt.query_map(params![&fts_q], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as usize, r.get::<_, i64>(3)? as usize, r.get::<_, String>(4)?, r.get::<_, f64>(5)?))
-            }) {
-                for (pid, rid, ls, le, tr, sc) in rows.flatten() {
-                    let entry = passage_hits.entry(pid).or_insert_with(|| PassageHit {
-                        rid, line_start: ls, line_end: le, text_raw: tr, sem_cos: 0.0, fts_score: 0.0,
-                    });
-                    entry.fts_score = sc.max(0.0);
+            if let Ok(rows) = stmt.query_map(params![&fts_q], |r| Ok((passage_row(r)?,r.get::<_, f64>(7)?))) {
+                for (rank, (ph, score)) in rows.flatten().enumerate() {
+                    let entry = passage_hits.entry(ph.pid).or_insert(ph);
+                    entry.fts_score = score.max(0.0);
+                    entry.fusion += reciprocal(rank);
                 }
             }
         }
     }
 
-    if embed::rerank_enabled() && !passage_hits.is_empty() {
+    if use_models && embed::rerank_enabled() && !passage_hits.is_empty() {
         let mut cands: Vec<(i64, f64)> = passage_hits.iter().map(|(&pid, ph)| {
             (pid, ((ph.sem_cos as f64 - 0.76).max(0.0)) * 300.0 + ph.fts_score)
         }).collect();
@@ -803,26 +1461,47 @@ pub fn recall_with_project(
         }
     }
 
-    let passage_rank = |ph: &PassageHit| ((ph.sem_cos as f64 - 0.76).max(0.0)) * 300.0 + ph.fts_score;
+    // Overlap must not award more votes to a long answer just because it has more chunks.
+    let mut turn_fusion = HashMap::<(i64, usize), f64>::new();
+    let mut windows = HashMap::<(i64, usize), PassageHit>::new();
+    let passage_rank = |ph: &PassageHit| ph.fusion * 48.0 + ph.fts_score + (ph.sem_cos as f64 - 0.76).max(0.0) * 220.0;
     for ph in passage_hits.into_values() {
-        let comb = passage_rank(&ph);
-        if best_passage_by_rid.get(&ph.rid).is_none_or(|prev| comb > passage_rank(prev)) {
+        let better = |prev: &PassageHit| (passage_rank(&ph), -ph.pid) > (passage_rank(prev), -prev.pid);
+        if let Some(turn) = ph.turn {
+            let key = (ph.rid, turn);
+            let best = turn_fusion.entry(key).or_default();
+            *best = best.max(ph.fusion);
+            if ph.window && windows.get(&key).is_none_or(better) { windows.insert(key, ph.clone()); }
+        }
+        if best_passage_by_rid.get(&ph.rid).is_none_or(better) {
             best_passage_by_rid.insert(ph.rid, ph);
         }
     }
 
     let mut best_turn_by_rid: HashMap<i64, TurnMatch> = HashMap::new();
-    let mut turn_cand_rows: HashMap<i64, (i64, usize, String, String, String, String, usize, usize, bool, bool, f64)> = HashMap::new();
+    // Score each turn once, after the page, passage and turn candidate sets have been merged.
+    let mut turn_scores = HashMap::new();
     if let Some(fts_q) = fts_or_query(&fts_toks.iter().take(14).cloned().collect::<Vec<_>>()) {
         if let Ok(mut stmt) = con.prepare(
-            "SELECT t.turn_id, t.rid, t.turn_idx, t.ask_raw, t.ans_raw, t.ask_norm, t.hm, t.ask_line, t.ans_line, t.is_refusal, t.is_digest, -bm25(turns_fts, 6.0, 1.2) AS sc
-             FROM turns_fts JOIN turns t ON t.turn_id = turns_fts.rowid WHERE turns_fts MATCH ?1 ORDER BY sc DESC LIMIT 90",
+            "SELECT t.rid, t.turn_idx, f.sc FROM
+             (SELECT rowid, -bm25(turns_fts, 6.0, 1.2) AS sc FROM turns_fts
+              WHERE turns_fts MATCH ?1 ORDER BY sc DESC, rowid LIMIT 90) f
+             JOIN turns t ON t.turn_id = f.rowid",
         ) {
-            if let Ok(rows) = stmt.query_map(params![fts_q], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as usize, r.get::<_, String>(3)?, r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, i64>(7)? as usize, r.get::<_, i64>(8)? as usize, r.get::<_, i64>(9)? != 0, r.get::<_, i64>(10)? != 0, r.get::<_, f64>(11)?))
-            }) {
-                for r in rows.flatten() { turn_cand_rows.insert(r.0, (r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11)); }
+            if let Ok(rows) = stmt.query_map(params![fts_q], |r| Ok(((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?), r.get::<_, f64>(2)?))) {
+                turn_scores.extend(rows.flatten());
+            }
+        }
+    }
+    if symbol {
+        // Restrict to answer-side FTS matches before verifying the intact identifier boundary.
+        if let Ok(mut stmt) = con.prepare("SELECT t.rid,t.turn_idx,t.ans_raw FROM turns_fts f
+            JOIN turns t ON t.turn_id=f.rowid WHERE turns_fts MATCH ?1 AND t.is_digest=0 AND t.is_refusal=0") {
+            let phrase = format!("ans_toks:\"{}\"",qa.cleaned);
+            if let Ok(rows) = stmt.query_map([phrase], |r| Ok(((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?), r.get::<_, String>(2)?))) {
+                for (key, body) in rows.flatten() {
+                    if identifier_position(&body, &qa.cleaned).is_some() { turn_scores.entry(key).or_insert(20.0); }
+                }
             }
         }
     }
@@ -830,23 +1509,17 @@ pub fn recall_with_project(
         let probe: String = qa.norm.chars().take(20).collect();
         let bound = next_prefix_bound(&probe);
         if let Ok(mut stmt) = con.prepare(
-            "SELECT turn_id, rid, turn_idx, ask_raw, ans_raw, ask_norm, hm, ask_line, ans_line, is_refusal, is_digest FROM turns WHERE ask_norm = ?1 OR (ask_norm >= ?2 AND ask_norm < ?3) LIMIT 40",
+            "SELECT rid, turn_idx FROM turns WHERE ask_norm = ?1 OR (ask_norm >= ?2 AND ask_norm < ?3) LIMIT 40",
         ) {
-            if let Ok(rows) = stmt.query_map(params![qa.norm, probe, bound], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as usize, r.get::<_, String>(3)?, r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, i64>(7)? as usize, r.get::<_, i64>(8)? as usize, r.get::<_, i64>(9)? != 0, r.get::<_, i64>(10)? != 0))
-            }) {
-                for r in rows.flatten() { turn_cand_rows.entry(r.0).or_insert((r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, 20.0)); }
+            if let Ok(rows) = stmt.query_map(params![qa.norm, probe, bound], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?))) {
+                for key in rows.flatten() { turn_scores.entry(key).or_insert(20.0); }
             }
         }
     }
-    for (_, (rid, tidx, ask_raw, ans_raw, ask_norm, hm, ask_line, ans_line, is_ref, is_dig, fts_sc)) in turn_cand_rows {
-        let sem = turn_sem_map.get(&(rid, tidx)).copied().unwrap_or(0.0);
-        let cand = score_turn_candidate(tidx, ask_raw, ans_raw, &ask_norm, &hm, ask_line, ans_line, is_ref, is_dig, fts_sc, passage_query, &tok_weights, total_w, sem);
-        let replace = best_turn_by_rid.get(&rid).is_none_or(|prev| (prev.is_refusal && !cand.is_refusal) || (!(!prev.is_refusal && cand.is_refusal) && cand.turn_score > prev.turn_score));
-        if replace { best_turn_by_rid.insert(rid, cand); }
-    }
 
+    if let Some(chain) = &continuity {
+        turn_scores.entry(chain.key).or_insert(20.0);
+    }
     let mut doc_base_scores: HashMap<i64, f64> = HashMap::new();
     if let Some(fts_q) = fts_or_query(&fts_toks.iter().take(16).cloned().collect::<Vec<_>>()) {
         if let Ok(mut stmt) = con.prepare("SELECT rowid, -bm25(docs_fts, 5.0, 4.5, 1.0) AS sc FROM docs_fts WHERE docs_fts MATCH ?1 ORDER BY sc DESC LIMIT 90") {
@@ -855,7 +1528,9 @@ pub fn recall_with_project(
             }
         }
     }
-    for (&rid, tm) in &best_turn_by_rid { doc_base_scores.entry(rid).or_insert(tm.turn_score * 0.25); }
+    for &(rid, _) in turn_scores.keys().chain(lead_rank.keys()).chain(questions.ranks.keys()) {
+        doc_base_scores.entry(rid).or_insert(0.0);
+    }
     for (&rid, ph) in &best_passage_by_rid {
         let psc = ((ph.sem_cos as f64 - 0.76).max(0.0)) * 220.0 + ph.fts_score * 0.75;
         let e = doc_base_scores.entry(rid).or_insert(0.0);
@@ -867,8 +1542,8 @@ pub fn recall_with_project(
         if let Ok(rows) = rstmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
             for (rrid, rname, rtitle) in rows.flatten() {
                 if doc_base_scores.contains_key(&rrid) { continue; }
-                let tset: HashSet<String> = tokens(&rtitle).into_iter().collect();
-                if (!qa.norm.is_empty() && rname.contains(&qa.norm)) || qa.content_tokens.iter().any(|qt| tset.contains(qt)) {
+                let tset = term_set(&rtitle, false);
+                if (!qa.norm.is_empty() && rname.contains(&qa.norm)) || qa.content_tokens.iter().any(|qt| tset.contains(qt.as_str())) {
                     doc_base_scores.insert(rrid, 10.0);
                 }
             }
@@ -891,19 +1566,74 @@ pub fn recall_with_project(
         doc_base_scores = scoped;
     }
 
-    if history_subject.is_some() { best_turn_by_rid.clear(); }
-    if let Ok(mut fstmt) = con.prepare("SELECT turn_idx, ask_raw, ans_raw, ask_norm, hm, ask_line, ans_line, is_refusal, is_digest FROM turns WHERE rid = ?1") {
+    // Avoid an expensive pair scorer for already aligned questions and unknown technical names.
+    let ungrounded_names = has_question_scores && extract_proper_entities(&qa.cleaned).iter()
+        .filter(|name| df_map.get(*name) == Some(&0)).take(2).count() == 2;
+    let rerank = !symbol && !ungrounded_names && gate && use_models && q_vec.is_some() && embed::adaptive_rerank()
+        && scope_clean.is_empty() && exact_query_days.is_empty() && qa.upper_identifiers.is_empty()
+        && qa.content_tokens.len() >= 3 && qa.cleaned.chars().count() <= 320;
+    let mut alternatives = Vec::new();
+    let mut wrapped_pages = HashSet::new();
+    // Reuse the exact token streams stored at index time instead of tokenising every answer again.
+    if let Ok(mut fstmt) = con.prepare(
+        "SELECT t.turn_idx,t.ask_raw,t.ans_raw,t.ask_norm,t.hm,t.ask_line,t.ans_line,t.is_refusal,t.is_digest,
+                f.ask_toks,f.ans_toks,t.project FROM turns t JOIN turns_fts f ON f.rowid=t.turn_id WHERE t.rid=?1"
+    ) {
         let rids: Vec<i64> = doc_base_scores.keys().copied().collect();
         for rid in rids {
             if let Ok(rows) = fstmt.query_map(params![rid], |r| {
                 Ok((r.get::<_, i64>(0)? as usize, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?, r.get::<_, i64>(5)? as usize, r.get::<_, i64>(6)? as usize, r.get::<_, i64>(7)? != 0, r.get::<_, i64>(8)? != 0))
+                    r.get::<_, String>(4)?, r.get::<_, i64>(5)? as usize, r.get::<_, i64>(6)? as usize, r.get::<_, i64>(7)? != 0, r.get::<_, i64>(8)? != 0,
+                    r.get::<_, String>(9)?, r.get::<_, String>(10)?, r.get::<_, String>(11)?))
             }) {
-                for (tidx, ask_r, ans_r, ask_n, hm, al, ansl, is_ref, is_dig) in rows.flatten() {
-                    let sem = turn_sem_map.get(&(rid, tidx)).copied().unwrap_or(0.0);
-                    let cand = score_turn_candidate(tidx, ask_r, ans_r, &ask_n, &hm, al, ansl, is_ref, is_dig, 12.0, passage_query, &tok_weights, total_w, sem);
-                    let replace = best_turn_by_rid.get(&rid).is_none_or(|prev| (prev.is_refusal && !cand.is_refusal) || (!(!prev.is_refusal && cand.is_refusal) && cand.turn_score > prev.turn_score));
-                    if replace { best_turn_by_rid.insert(rid, cand); }
+                let mut project_tokens = None;
+                for (tidx, ask_r, ans_r, ask_n, hm, al, ansl, is_ref, is_dig, ask_stream, ans_stream, project) in rows.flatten() {
+                    let human = strip_transport(&ask_r);
+                    if crate::redact::is_automated_prompt(human.trim()) {
+                        wrapped_pages.insert(rid);
+                        continue;
+                    }
+                    let mut sem = turn_sem_map.get(&(rid, tidx)).copied().unwrap_or(0.0);
+                    let mut fts = if history_subject.is_some() { 12.0 } else {
+                        turn_scores.get(&(rid, tidx)).copied().unwrap_or_default().max(12.0)
+                    };
+                    let prefix = project_tokens.get_or_insert_with(|| crate::tokenize::fts_token_stream(&project));
+                    let (ask_r, ask_n, ask_terms) = if human != ask_r {
+                        wrapped_pages.insert(rid);
+                        sem = 0.0;
+                        fts = 0.0;
+                        turn_fusion.remove(&(rid,tidx));
+                        lead_rank.remove(&(rid,tidx));
+                        turn_sem_map.remove(&(rid,tidx));
+                        windows.remove(&(rid,tidx));
+                        (human.trim().to_owned(), compact_norm(&human), term_set(&human, false))
+                    } else {
+                        let stream = ask_stream.strip_prefix(prefix.as_str()).unwrap_or(&ask_stream);
+                        (ask_r, ask_n, term_set(stream, true))
+                    };
+                    let mut cand = score_turn_candidate(tidx, ask_r, ans_r, &ask_n, &hm, al, ansl, is_ref, is_dig, fts, passage_query, &tok_weights, total_w, sem, ask_terms, term_set(&ans_stream, true));
+                    if has_vectors && !is_ref && !is_dig && !cand.is_exact_ask && fts > 0.0 {
+                        cand.turn_score += 64.0 * turn_fusion.get(&(rid,tidx)).copied().unwrap_or_default();
+                        if let Some(&rank) = lead_rank.get(&(rid,tidx)) { cand.turn_score += 45.0 * reciprocal(rank); }
+                        if cand.ans_raw.starts_with("### 优化后的") { cand.turn_score *= 0.35; }
+                    }
+                    if !cand.is_exact_ask && !is_ref && !is_dig && aligned == Some((rid,tidx)) {
+                        cand.aligned_question = true;
+                        cand.turn_score += 480.0;
+                    }
+                    if cand.is_exact_ask && continuity.as_ref().is_some_and(|c| c.key == (rid,tidx)) { cand.turn_score += 80.0; }
+                    if symbol && !is_ref && !is_dig && identifier_position(&cand.ans_raw, &qa.cleaned).is_some() {
+                        cand.turn_score += 410.0;
+                    }
+                    let replace = best_turn_by_rid.get(&rid).is_none_or(|prev| {
+                        (!cand.is_refusal, cand.is_exact_ask, cand.turn_score) > (!prev.is_refusal, prev.is_exact_ask, prev.turn_score)
+                    });
+                    let runner_up = if replace { best_turn_by_rid.insert(rid, cand) } else { Some(cand) };
+                    if rerank {
+                        if let Some(t) = runner_up.filter(|t| !t.is_digest && !t.is_refusal && (turn_fusion.contains_key(&(rid,t.turn_idx)) || lead_rank.contains_key(&(rid,t.turn_idx)) || questions.ranks.contains_key(&(rid,t.turn_idx)))) {
+                            alternatives.push((rid,t));
+                        }
+                    }
                 }
             }
         }
@@ -914,7 +1644,7 @@ pub fn recall_with_project(
         rid: i64, rel: String, canon_rel: String, tier: String, status: String, doc_type: String,
         date: String, title: String, how: String, kb_kind: String, kb_signals: String, source_url: String,
         score: f64, idf_cov: f64, strong_count: usize, anchor_hits: usize, sem_cos: f32,
-        exact_memory_hit: bool, matched_terms: HashSet<String>,
+        exact_memory_hit: bool, verbatim: bool, matched_terms: HashSet<String>,
     }
 
     let mut lookup_terms: Vec<String> = passage_query.content_tokens.clone();
@@ -929,8 +1659,10 @@ pub fn recall_with_project(
     };
 
     let mut meta_stmt = con.prepare("SELECT rel, canon_rel, tier, status, doc_type, scope, date, project, project_root, title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undistilled FROM docs_meta WHERE rid = ?1").unwrap();
+    let query_subwords: HashMap<_, _> = tok_weights.keys().map(|t| (t, subword_tokens(t))).collect();
     let mut dterm_stmt = con.prepare(&dterm_sql).unwrap();
-    let mut doc_turns_stmt = con.prepare("SELECT ask_raw, ans_raw, is_refusal FROM turns WHERE rid = ?1 AND is_digest = 0").unwrap();
+    let mut doc_turns_stmt = con.prepare("SELECT t.ask_raw,t.ans_raw,t.is_refusal,f.ask_toks,f.ans_toks
+        FROM turns t LEFT JOIN turns_fts f ON f.rowid=t.turn_id WHERE t.rid=?1 AND t.is_digest=0").unwrap();
 
     let (mut mem_cands, mut kb_cands, mut asked_pages) = (Vec::new(), Vec::new(), Vec::new());
     let (mut anchor_present, mut raw_doc_cache) = (HashSet::new(), HashMap::new());
@@ -944,6 +1676,10 @@ pub fn recall_with_project(
                 r.get::<_, String>(12)?, r.get::<_, String>(13)?, r.get::<_, String>(14)?, r.get::<_, i64>(15)? != 0))
         }) else { continue; };
         if !in_scope(&rel) { continue; }
+        let wrapped = wrapped_pages.contains(&rid);
+        if wrapped && !best_turn_by_rid.get(&rid).is_some_and(|tm| !tm.is_refusal && tm.turn_score > 0.0) {
+            continue;
+        }
         let mut guardrail_matches_ctx = false;
         if doc_type == "guardrail" && doc_scope == "project" {
             if let Some(ctx) = project_ctx {
@@ -959,12 +1695,21 @@ pub fn recall_with_project(
             && !best_turn_by_rid.get(&rid).is_some_and(|tm| !tm.is_refusal && !tm.is_digest && tm.ans_raw.trim().chars().count() >= 2)
         {
             let (mut saw_q, mut saw_sub) = (false, false);
-            if let Ok(rows) = doc_turns_stmt.query_map(params![rid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0))) {
-                for (ar, ansr, ir) in rows.flatten() {
+            // The FTS question includes the project prefix; that prefix is not evidence of a recorded answer.
+            let prefix = crate::tokenize::fts_token_stream(&project);
+            if let Ok(rows) = doc_turns_stmt.query_map([rid], |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?,
+            ))) {
+                for (ar, ansr, ir, ask_terms, answer_terms) in rows.flatten() {
                     let ok_ans = !ir && !is_refusal_answer(&ansr);
-                    if ok_ans && tokens(&ansr).iter().any(|t| qset_all.contains(t.as_str())) { saw_sub = true; break; }
-                    let atoks: HashSet<String> = tokens(&ar).into_iter().collect();
-                    let mq = qa.content_tokens.iter().filter(|t| atoks.contains(*t)).count();
+                    if ok_ans {
+                        let terms = answer_terms.as_deref().map_or_else(|| term_set(&ansr, false), |s| term_set(s, true));
+                        if qset_all.iter().any(|t| terms.contains(*t)) { saw_sub = true; break; }
+                    }
+                    let atoks = ask_terms.as_deref().and_then(|s| s.strip_prefix(&prefix))
+                        .map_or_else(|| term_set(&ar, false), |s| term_set(s, true));
+                    let mq = qa.content_tokens.iter().filter(|t| atoks.contains(t.as_str())).count();
                     if mq >= 2 || (mq >= 1 && mq * 2 >= qa.content_tokens.len().max(1)) {
                         if !is_question_text(&ar) || (ok_ans && ansr.trim().chars().count() >= 2) { saw_sub = true; break; }
                         saw_q = true;
@@ -984,7 +1729,15 @@ pub fn recall_with_project(
             }
         } else if !kb_kind.is_empty() || tier == "dead" {
             let raw = raw_doc_cache.entry(rid).or_insert_with(|| fs::read_to_string(vault.join(&rel)).unwrap_or_default());
-            for t in tokens(raw) { dmap.entry(t).or_insert(false); }
+            let terms = term_set(raw, false);
+            for t in tok_weights.keys() {
+                if terms.contains(t.as_str()) { dmap.insert(t.clone(), false); }
+            }
+            for anchor in &passage_query.anchors {
+                for t in tokens(anchor) {
+                    if terms.contains(t.as_str()) { dmap.insert(t, false); }
+                }
+            }
         }
 
         let (mut matched_w, mut strong_count, mut title_hits, mut matched_terms) = (0.0, 0usize, 0usize, HashSet::new());
@@ -1000,16 +1753,17 @@ pub fn recall_with_project(
             }
         }
         // Per-token subword matching bridges compounds & inflections across scripts and exempts matched tokens from unseen_entities.
-        if !passage_query.subwords.is_empty() {
-            let sub_src = best_passage_by_rid.get(&rid).map(|p| p.text_raw.as_str()).unwrap_or_else(|| {
-                raw_doc_cache.entry(rid).or_insert_with(|| fs::read_to_string(vault.join(&rel)).unwrap_or_default()).as_str()
-            });
-            let p_subs: HashSet<String> = subword_tokens(sub_src).into_iter().collect();
+        if !wrapped && !passage_query.subwords.is_empty() {
+            let subwords = best_passage_by_rid.get(&rid).and_then(|p| {
+                con.prepare_cached("SELECT subwords FROM passages_fts WHERE rowid=?1").ok()?
+                    .query_row([p.pid], |r| r.get::<_, String>(0)).ok()
+            }).unwrap_or_default();
+            let p_subs: HashSet<_> = subwords.split_ascii_whitespace().collect();
             for (qt, &w) in &tok_weights {
                 if dmap.contains_key(qt) || is_hiragana_only(qt) { continue; }
-                let q_subs = subword_tokens(qt);
+                let q_subs = &query_subwords[qt];
                 if q_subs.is_empty() { continue; }
-                let hits = q_subs.iter().filter(|s| p_subs.contains(*s)).count();
+                let hits = q_subs.iter().filter(|s| p_subs.contains(s.as_str())).count();
                 let ok = if qt.is_ascii() {
                     q_subs.len() >= 2 && hits * 3 >= q_subs.len() * 2
                 } else {
@@ -1055,7 +1809,8 @@ pub fn recall_with_project(
         if skel_demote { tier_mult *= 0.15; }
 
         let exact_turn = best_turn_by_rid.get(&rid).is_some_and(|tm| tm.is_exact_ask);
-        let sem_cos = doc_sem_max.get(&rid).copied().unwrap_or(0.0);
+        let base_sc = if wrapped { 0.0 } else { base_sc };
+        let sem_cos = if wrapped { 0.0 } else { doc_sem_max.get(&rid).copied().unwrap_or(0.0) };
         let sem_above = (sem_cos as f64 - 0.76).max(0.0);
         let eff_base = if exact_turn && doc_type == "session-excerpt" { 12.0 + base_sc.clamp(0.0, 20.0) * 0.05 } else { base_sc.min(120.0) };
         let mut score = if exact_turn && doc_type == "session-excerpt" {
@@ -1063,7 +1818,9 @@ pub fn recall_with_project(
         } else {
             eff_base * tier_mult * (0.55 + 0.95 * idf_cov) + sem_above * 260.0 * tier_mult
         };
-        let mut exact_memory_hit = false;
+        let mut exact_memory_hit = symbol && best_turn_by_rid.get(&rid).is_some_and(|t| {
+            !t.is_refusal && !t.is_digest && identifier_position(&t.ans_raw, &qa.cleaned).is_some()
+        });
 
         if !skel_demote && (doc_type != "session-excerpt" || !exact_turn) {
             if !qa.norm.is_empty() && name_norm.contains(&qa.norm) && qa.norm.chars().count() >= 4 {
@@ -1082,26 +1839,48 @@ pub fn recall_with_project(
         if !project.is_empty() && qa.cleaned.to_lowercase().contains(&project.to_lowercase()) { score += 14.0; }
         if strong_count >= 2 || anchor_hits >= 1 || exact_turn || sem_cos >= 0.79 {
             score += doc_date_alignment_bonus(&date, &exact_query_days, &query_month_periods);
+            // Inherited dates can break project-local ties, never filter out other evidence.
+            if dated.is_some_and(|ctx| ctx.context_day.as_ref() == Some(&date)
+                && ctx.matches_doc(&project, &doc_root)
+                && (ctx.project_root.is_empty() || ctx.project_root.eq_ignore_ascii_case(&doc_root))) {
+                score += 16.0;
+            }
         }
         if let Some(tm) = best_turn_by_rid.get(&rid).filter(|t| !t.is_refusal) {
             if tm.turn_score >= 4.0 { score += tm.turn_score; }
             if tm.is_exact_ask {
                 exact_memory_hit = true; strong_count = strong_count.max(3);
-                if let Ok(d) = chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
-                    score += (d - chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()).num_days().max(0) as f64 * 6.0;
-                }
             }
+        }
+        // Keep strongly separated semantic neighbours competitive across scripts.
+        if !wrapped && !exact_turn && !skel_demote && tier != "dead" && status != "provisional" {
+            if let Some(&rank) = semantic_rank.get(&rid) {
+                score += 85.0 * reciprocal(rank);
+            }
+        }
+        if !exact_turn && best_turn_by_rid.get(&rid).is_some_and(|t| t.ans_raw.starts_with("### 优化后的")) {
+            score *= 0.5;
         }
         score += (anchor_hits as f64) * 26.0;
 
+        let verbatim = exact_turn && doc_type == "session-excerpt"
+            && best_turn_by_rid.get(&rid).is_some_and(|t| t.ask_raw.trim() == query.trim());
+        if verbatim {
+            if project_ctx.is_some_and(|ctx| ctx.matches_doc(&project, &doc_root)) { score += 24.0; }
+            // Exact duplicates from parallel workspaces: a small, bounded evidence-depth tie-break.
+            score += best_turn_by_rid[&rid].ans_raw.lines().filter(|s| !s.trim().is_empty()).take(24).count() as f64 * 0.35;
+        }
         let sd = ScoredDoc {
-            rid, rel, canon_rel, tier, status, doc_type, date, title: title_raw, how,
+            rid, rel, canon_rel, tier, status, doc_type, date, title: title_raw, how, verbatim,
             kb_kind: kb_kind.clone(), kb_signals, source_url, score, idf_cov, strong_count,
             anchor_hits, sem_cos, exact_memory_hit, matched_terms,
         };
         if kb_kind.is_empty() { mem_cands.push(sd); } else { kb_cands.push(sd); }
     }
 
+    drop(meta_stmt);
+    drop(dterm_stmt);
+    drop(doc_turns_stmt);
     if !anchor_present.is_empty() {
         for sd in &mut mem_cands {
             if sd.anchor_hits == 0 && !sd.exact_memory_hit && sd.sem_cos < 0.79 { sd.score *= 0.45; }
@@ -1172,9 +1951,154 @@ pub fn recall_with_project(
     }
     dead_cands.extend(newly_dead);
 
-    live_cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.date.cmp(&a.date)).then_with(|| b.rel.cmp(&a.rel)));
+    let prefer_source = !CURRENT_DECISION_RE.is_match(query) && exact_query_days.is_empty() && query.chars().count() >= 12;
+    live_cands.sort_by(|a,b| (prefer_source && b.verbatim && b.status != "superseded")
+        .cmp(&(prefer_source && a.verbatim && a.status != "superseded"))
+        .then_with(|| b.score.total_cmp(&a.score)).then_with(|| b.date.cmp(&a.date)).then_with(|| b.rel.cmp(&a.rel)));
+    // If filtering, correction or disambiguation removed the aligned winner, restore full recall.
+    if aligned.is_some() && !live_cands.first().is_some_and(|c| {
+        best_turn_by_rid.get(&c.rid).is_some_and(|t| t.aligned_question)
+    }) {
+        return rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, false, stats);
+    }
+    // Compare answer-bearing turns, not surface similarity of headings or a page's best unrelated snippet.
+    let mut verified_by_pair = None;
+    let asked_score = asked_pages.iter().map(|(_,s)| *s).fold(0.0, f64::max);
+    if rerank && live_cands.first().is_some_and(|top| !top.exact_memory_hit && !top.verbatim && top.score >= asked_score
+        && !best_turn_by_rid.get(&top.rid).is_some_and(|t| t.aligned_question)
+        && top.tier == "log" && top.status != "superseded"
+        && (top.idf_cov < 0.55 || live_cands.get(1).is_some_and(|b| b.score >= top.score * 0.8)))
+    {
+        let eligible: HashSet<_> = live_cands.iter().filter(|c| c.doc_type=="session-excerpt"
+            && c.status!="superseded").map(|c| c.rid).collect();
+        let names = extract_proper_entities(&qa.cleaned);
+        let strong_lexical = live_cands[0].idf_cov >= 0.4 && names.is_empty();
+        let budget = embed::budget_rerank() && embed::align_questions() && (has_question_scores || !alignable || verbatim_ask);
+        let mut width = if has_question_scores && strong_lexical { 4 }
+            else if has_question_scores || strong_lexical { 8 } else { 16 };
+        let mut pool: Vec<_> = live_cands.iter().filter_map(|c| {
+            best_turn_by_rid.get(&c.rid).filter(|t| eligible.contains(&c.rid) && !t.is_refusal && !t.is_digest)
+                .map(|t| (c.rid, t))
+        }).take((width / 2).min(4)).collect();
+        let mut remaining: Vec<_> = alternatives.iter().map(|(id,t)| (*id,t))
+            .chain(best_turn_by_rid.iter().map(|(&id,t)| (id,t)))
+            .filter(|(id,t)| eligible.contains(id) && !t.is_refusal && !t.is_digest
+                && (turn_fusion.contains_key(&(*id,t.turn_idx)) || lead_rank.contains_key(&(*id,t.turn_idx))
+                    || questions.ranks.contains_key(&(*id,t.turn_idx))))
+            .collect();
+        let named = |t: &TurnMatch| !names.is_empty() && t.ask_raw.len() < 640
+            && names.iter().any(|n| t.ask_raw.to_lowercase().contains(n));
+        let weight = |(id,t): &(i64,&TurnMatch)| {
+            let k = (*id,t.turn_idx);
+            let subject = named(t);
+            let lead = lead_rank.get(&k).map_or(0.0, |r| reciprocal(*r));
+            let lexical = turn_fusion.get(&k).copied().unwrap_or_default();
+            let agreement = if subject && lead > 0.0 && lexical > 0.0 { 1.6 }
+                else if subject { 0.65 } else { 0.0 };
+            let parallel = questions.ranks.get(&k).map_or(0.0, |r| 0.9 / (1.0 + *r as f64));
+            lexical + lead + t.turn_score.min(150.0) / 300.0 + agreement + parallel
+        };
+        if budget {
+            // Two independent top ranks can resolve a close race without a pair model.
+            let top = &live_cands[0];
+            let key = best_turn_by_rid.get(&top.rid).map(|t| (top.rid, t.turn_idx));
+            let supported = key.is_some_and(|k| questions.ranks.contains_key(&k)
+                && lead_rank.get(&k).is_some_and(|&r| r < 3));
+            let consensus = remaining.iter().find(|(rid, t)| {
+                let k = (*rid, t.turn_idx);
+                questions.ranks.get(&k) == Some(&0) && lead_rank.get(&k).is_some_and(|&r| r < 3 || questions.isolated)
+                    && turn_fusion.contains_key(&k) && best_turn_by_rid.get(rid).is_some_and(|b| b.turn_idx == t.turn_idx)
+                    && turn_sem_map.get(&k).is_some_and(|v| *v - bg_sem >= 0.035)
+            });
+            let competing_names = remaining.iter().filter(|(rid, t)| {
+                let k = (*rid,t.turn_idx);
+                named(t) && lead_rank.contains_key(&k) && turn_fusion.contains_key(&k)
+            }).take(2).count() == 2;
+            let cross = best_turn_by_rid.get(&top.rid).is_some_and(|t| different_scripts(&qa.cleaned, &t.ask_raw));
+            let disputed = key.is_some_and(|k| !questions.ranks.contains_key(&k) && lead_rank.contains_key(&k)
+                && turn_fusion.get(&k).is_some_and(|&support| {
+                    (top.idf_cov == 0.0 && support < 1.0) || remaining.iter().any(|(rid, t)| {
+                        let other = (*rid, t.turn_idx);
+                        questions.ranks.contains_key(&other) && lead_rank.get(&other).is_some_and(|&r| r < 5)
+                    })
+                }));
+            let lexical_leader = live_cands.iter().skip(1).find(|c| c.idf_cov == 1.0 && c.idf_cov > top.idf_cov
+                && c.score >= top.score * 0.8 && best_turn_by_rid.get(&c.rid).is_some_and(|t| {
+                    let k = (c.rid, t.turn_idx);
+                    lead_rank.get(&k).is_some_and(|&r| r < 3) && turn_fusion.get(&k).is_some_and(|&f| f >= 2.0)
+                })).map(|c| c.rid);
+            if let Some(rid) = consensus.map(|x| x.0).or(lexical_leader).filter(|_| names.is_empty()) {
+                let floor = top.score * 0.8;
+                if let Some(doc) = live_cands.iter_mut().find(|c| c.rid == rid && c.score >= floor) {
+                    doc.score += 48.0;
+                    live_cands.sort_by(|a,b| b.score.total_cmp(&a.score));
+                }
+                width = 0;
+            } else if !supported && names.len() >= 3 && top.idf_cov < 0.25 {
+                // Multiple entities with little grounding still need the original pair check.
+                width = 8;
+            } else if cross && !supported && has_question_scores && (competing_names || (names.is_empty() && disputed && !strong_lexical)) {
+                width = if key.is_some_and(|k| !questions.ranks.contains_key(&k)) { 16 } else { 8 };
+            } else {
+                width = 0;
+            }
+            if crate::config::env_flag_on("LMEMORY_PROGRESS", false) {
+                eprintln!("[progress] rerank-budget: {width}");
+            }
+        }
+        if width == 0 { pool.clear(); remaining.clear(); }
+        remaining.sort_by_cached_key(|&(id,t)| (std::cmp::Reverse((weight(&(id,t))*10000.0) as i64),id,t.turn_idx));
+        for (id,t) in remaining {
+            if pool.len() >= width { break; }
+            // A long session should not consume the entire ambiguity budget.
+            if budget && width > 8 && pool.iter().filter(|(rid,_)| *rid == id).count() >= 2 { continue; }
+            if !pool.iter().any(|(rid,prev)| *rid==id && prev.turn_idx==t.turn_idx) {
+                pool.push((id,t));
+            }
+        }
+        let docs: Vec<_> = pool.iter().map(|(_,t)| format!("{}\n{}",
+            single_line_clean(&t.ask_raw,64), single_line_clean(&t.ans_raw,156))).collect();
+        if let Some(scores) = embed::rerank_passages(&qa.cleaned, &docs) {
+            let separated = scores.len() >= 2 && scores[0].1 - scores[1].1 >= std::f32::consts::LN_10;
+            let leader = scores.first().map(|s| s.0);
+            let mut winners = HashMap::new();
+            for (i, logit) in scores {
+                if !logit.is_finite() { continue; }
+                if let Some(&(rid,t)) = pool.get(i) {
+                    // For close answers, retain evidence from both lexical and semantic agreement.
+                    let original = best_turn_by_rid[&rid].turn_idx == t.turn_idx;
+                    let joint = logit as f64 + weight(&(rid,t)) * 0.55 + if original { 0.65 } else { 0.0 };
+                    let best = winners.entry(rid).or_insert((joint,logit,t,i));
+                    if joint > best.0 { *best = (joint,logit,t,i); }
+                }
+            }
+            let mut updates = Vec::new();
+            for c in &mut live_cands {
+                if let Some((_,logit,turn,i)) = winners.remove(&c.rid) {
+                    if logit <= -7.0 { continue; }
+                    let old = best_turn_by_rid[&c.rid].turn_score;
+                    let lead = fold_text(&single_line_clean(&turn.ans_raw, 220));
+                    let coverage = tok_weights.iter().filter(|(term,_)| lead.contains(term.as_str()))
+                        .map(|(_,w)| *w).sum::<f64>() / total_w;
+                    // Low-resource queries can have low absolute logits across the board. Require
+                    // both a separated winner and corroboration by the independent lead channel.
+                    let cross_match = separated && leader == Some(i) && names.is_empty()
+                        && turn_sem_map.get(&(c.rid,turn.turn_idx)).is_some_and(|s| *s - bg_sem >= 0.025)
+                        && lead_rank.contains_key(&(c.rid,turn.turn_idx));
+                    c.score += turn.turn_score - old + 60.0 * (logit as f64 + 7.0).min(15.0)
+                        + 260.0 * coverage + if cross_match { 100.0 } else { 0.0 };
+                    updates.push((c.rid,turn.clone()));
+                    if (logit >= 0.0 || cross_match) && verified_by_pair.is_none_or(|(_,s)| logit>s) {
+                        verified_by_pair = Some((c.rid,logit));
+                    }
+                }
+            }
+            best_turn_by_rid.extend(updates);
+            live_cands.sort_by(|a,b| b.score.total_cmp(&a.score));
+        }
+    }
     dead_cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    asked_pages.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    asked_pages.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let top_live_sc = live_cands.first().map_or(0.0, |d| d.score);
     let top_auth = live_cands.first().is_some_and(|d| d.exact_memory_hit || d.tier == "rule" || (d.doc_type == "correction" && d.status == "active"));
     let asked_lead = !top_auth && !asked_pages.is_empty() && asked_pages[0].1 > top_live_sc;
@@ -1222,6 +2146,7 @@ pub fn recall_with_project(
     }
     let proper_entities = extract_proper_entities(&passage_query.cleaned);
     let mut unseen_proper = 0usize;
+    let mut opaque_missing = false;
     let mut matched_proper_in_top = 0usize;
     if !proper_entities.is_empty() {
         let mut df_stmt = con.prepare("SELECT df FROM term_stats WHERE term = ?1").ok();
@@ -1248,15 +2173,23 @@ pub fn recall_with_project(
                 matched_proper_in_top += 1;
             } else if df == 0 {
                 unseen_proper += 1;
+                opaque_missing |= PROPER_ASCII_WORD_RE.find_iter(&passage_query.cleaned).any(|word| {
+                    word.as_str().eq_ignore_ascii_case(pe)
+                        && word.as_str().bytes().skip(1).any(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                });
             }
         }
     }
-    let hard_unseen_proper = unseen_proper >= 2
-        || (unseen_proper >= 1 && unseen_entities >= 2)
-        || (unseen_proper >= 1 && matched_proper_in_top == 0 && top.anchor_hits == 0);
-
-    let sem_strong = has_vectors
-        && (top.sem_cos >= 0.845
+    let aligned_top = best_turn_by_rid.get(&top.rid).is_some_and(|t| aligned == Some((top.rid,t.turn_idx)));
+    let semantic_leader = aligned_top || verified_by_pair.is_some_and(|(rid,_)| rid == top.rid)
+        || (semantic_rank.get(&top.rid).is_some_and(|rank| *rank < DEFAULT_LIMIT)
+            && top.sem_cos >= 0.78 && top.sem_cos - bg_sem >= 0.04);
+    // Ordinary capitalized words are not necessarily identifiers in other languages.
+    let hard_unseen_proper = unseen_proper >= 2 || (unseen_proper == 1
+        && (opaque_missing || !semantic_leader)
+        && (unseen_entities >= 2 || (matched_proper_in_top == 0 && top.anchor_hits == 0)));
+    let sem_strong = aligned_top || has_vectors
+        && (semantic_leader || top.sem_cos >= 0.845
             || (top.sem_cos >= 0.810 && (top.sem_cos - bg_sem) >= 0.040)
             || (top.sem_cos >= 0.790 && (top.anchor_hits >= 1 || top.strong_count >= 2)));
     let sem_weak = has_vectors && top.sem_cos < 0.805 && (top.sem_cos - bg_sem) < 0.035;
@@ -1266,9 +2199,9 @@ pub fn recall_with_project(
             refuse = true;
         } else if asked_lead && top.idf_cov < 0.55 && margin < 1.35 && !sem_strong {
             refuse = true;
-        } else if unseen_cjk >= 2 && matched_cjk == 0 && top.sem_cos < 0.825 && top.strong_count == 0 {
+        } else if unseen_cjk >= 2 && matched_cjk == 0 && top.sem_cos < 0.825 && top.strong_count == 0 && !semantic_leader {
             refuse = true;
-        } else if sem_strong && (unseen_entities == 0 || (unseen_entities <= 1 && top.sem_cos >= 0.855)) {
+        } else if semantic_leader || (sem_strong && (unseen_entities == 0 || (unseen_entities <= 1 && top.sem_cos >= 0.855))) {
             refuse = false;
         } else if has_vectors && sem_weak && top.strong_count < 2 && top.anchor_hits == 0 {
             refuse = true;
@@ -1289,6 +2222,9 @@ pub fn recall_with_project(
                 refuse = true;
             }
         }
+    }
+    if refuse && aligned.is_some() {
+        return rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, false, stats);
     }
     if refuse {
         return RecallResult {
@@ -1314,8 +2250,16 @@ pub fn recall_with_project(
 
     let mut top_tuples: Vec<_> = live_cands.iter().take(2).map(|d| (d.rel.clone(), d.tier.clone(), d.status.clone(), d.date.clone(), d.score)).collect();
     let strong_pair = (live_cands[0].strong_count, live_cands.get(1).map_or(0, |d| d.strong_count));
-    let conflict_info = associate::resolve_top_conflict(vault, con, &mut top_tuples, strong_pair);
-    if conflict_info.as_ref().is_some_and(|ci| ci.reorder) && live_cands.len() >= 2 { live_cands.swap(0, 1); }
+    let mut conflict_info = associate::resolve_top_conflict(vault, con, &mut top_tuples, strong_pair);
+    if let Some(conflict) = conflict_info.as_mut().filter(|c| c.reorder) {
+        if aligned.is_some() {
+            return rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, false, stats);
+        }
+        // Keep verbatim provenance first, but still identify the newer decision in the receipt.
+        if prefer_source && live_cands[0].verbatim && limit > 1 {
+            conflict.reorder = false;
+        } else { live_cands.swap(0, 1); }
+    }
 
     let top_after = &live_cands[0];
     let partial = passage_query.content_tokens.len() > 1 && top_after.strong_count < 2 && !top_after.exact_memory_hit && !sem_strong;
@@ -1327,7 +2271,7 @@ pub fn recall_with_project(
     let unseen_note = unverified_history.contains(&top_after.rid).then(|| {
         if zones::lang(vault) == "en" { "The top excerpt matches the date but lacks project metadata; verify its project before attributing this answer.".into() }
         else { "首条摘录的日期匹配，但旧记录没有项目字段，引用时请先核对项目归属。".into() }
-    });
+    }).or_else(|| (questions.repeated && aligned_top).then(|| "Same question in multiple records; verify the project and date before citing.".into()));
 
     // Stage 4: Associative Spread & Complete Evidence Receipt
     let keep_direct = limit.min(direct_limit).min(live_cands.len());
@@ -1350,10 +2294,23 @@ pub fn recall_with_project(
     let mut final_hits = Vec::new();
     for (idx, d) in chosen_docs.into_iter().enumerate() {
         let is_rank1 = idx == 0 && d.tier != "dead";
-        let snips = build_snippets_for_hit(
+        let turn = best_turn_by_rid.get(&d.rid);
+        let mut snips = build_snippets_for_hit(
             con, vault, d.rid, &d.rel, &d.canon_rel, &d.doc_type, passage_query,
-            best_turn_by_rid.get(&d.rid), best_passage_by_rid.get(&d.rid), is_rank1, lines_budget,
+            turn, turn
+                .and_then(|t| windows.get(&(d.rid,t.turn_idx))).or_else(|| best_passage_by_rid.get(&d.rid)),
+            is_rank1, lines_budget,
         );
+        // Attach provenance only after ranking. Older replies are not current claims or retrieval hints.
+        if let (Some(chain), Some(t)) = (link, turn) {
+            if is_rank1 && !partial && conflict_info.is_none() && chain.key == (d.rid, t.turn_idx)
+                && snips.iter().any(|s| s.line == t.ans_line && (s.text.starts_with("**答**") || s.text.starts_with("**A**")))
+                && !snips.iter().any(|s| s.text.starts_with("(superseded")) {
+                let lines = chain.previous.iter().rev().map(|n| format!("L{n}")).collect::<Vec<_>>().join(" → ");
+                snips.push(SnippetLine { line: t.ans_line, end_line: None,
+                    text: format!("prior replies: {lines} (history only; verify before combining)") });
+            }
+        }
         let mut gen_ans = None;
         if !partial && d.tier != "dead" {
             if let Some(cards) = cards_map.get(&d.rel) {
@@ -1386,6 +2343,9 @@ pub fn recall_with_project(
         confidence: confidence.into(), margin, strong: top_after.strong_count, partial, clipped: false,
         query_tokens: qa.raw_tokens, stats, asked: asked_list, asked_lead, missing_identifiers,
         history_matches: None, unseen_note,
+        whole_question: top_after.verbatim || (aligned_top && !questions.repeated && best_turn_by_rid.get(&top_after.rid)
+            .is_some_and(|t| qa.cleaned.contains(crate::tokenize::is_cjk) != t.ask_raw.contains(crate::tokenize::is_cjk))),
+        deferred_link: false,
     }
 }
 
@@ -1475,6 +2435,44 @@ mod tests {
     }
 
     #[test]
+    fn aligned_followup_respects_a_named_correction() {
+        assert!(is_explicit_turn_override_ask("不行，必须要一二级都有"));
+        for update in ["配置改为按需加载", "配置：改为按需加载", "配置，改为按需加载"] {
+            assert!(aligned_update_matches(update, "配置"));
+        }
+        assert!(!aligned_update_matches("配置改为按需加载", "订单超时取消怎么定？"));
+        assert!(aligned_update_matches("不行，必须要一二级都有", "一级和二级"));
+        assert!(aligned_update_matches("推理级别改成xhigh", "修改默认模型 推理级别为 high"));
+        assert!(!aligned_update_matches("推理级别改成xhigh", "修改默认模型"));
+        assert!(!is_explicit_turn_override_ask("有没有办法可以提高上传的速度或者效率"));
+    }
+
+    #[test]
+    fn symbol_lookup_does_not_capture_a_whole_question() {
+        assert!(bare_symbol("reportEvent"));
+        assert!(bare_symbol("add_scheme_node"));
+        assert!(!bare_symbol("Why do Pi commands /model and /new not work in Mira chat?"));
+        assert!(!bare_symbol("Markdown"));
+    }
+
+    #[test]
+    fn compound_questions_preserve_punctuation_and_do_not_recurse() {
+        let q = "项目经理换人后能看历史报表吗？之前在线核实的是哪个项目，实际登录验收了吗？";
+        assert_eq!(linked_clauses(q), Some(("项目经理换人后能看历史报表吗？", "之前在线核实的是哪个项目，实际登录验收了吗？")));
+        assert!(linked_clauses("网站的行业分类，只有一级没有二级可以吗？").is_none());
+    }
+
+    #[test]
+    fn history_cue_is_about_a_previous_answer_not_a_chat_product() {
+        assert!(!PRIOR_ANSWER_RE.is_match("Why do Pi commands /model and /new not work in Mira chat?"));
+        assert!(PRIOR_ANSWER_RE.is_match("历史条数调到多少，为什么当时没发布？"));
+        assert!(wants_prior_answer("What was decided in our previous chat?"));
+        assert!(!wants_prior_answer("What is the current setting after our previous chat?"));
+        assert!(is_explicit_turn_override_ask("不行，必须要一二级都有"));
+        assert!(is_explicit_turn_override_ask("不对，产品的信息你要接入啊"));
+    }
+
+    #[test]
     fn intra_session_override_and_multilingual_passage_line() {
         let vault = make_temp_vault("override_and_passage");
         fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
@@ -1496,6 +2494,10 @@ mod tests {
         assert!(!r_ov.hits.is_empty());
         let joined: String = r_ov.hits[0].snippets.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
         assert!(joined.contains("15 分钟") && joined.contains("Redis"), "got: {joined}");
+        for route in ["evidence", "search"] {
+            let receipt = crate::route::execute_route_opts(&vault, &mut con, route, "订单超时取消怎么定", true, false).unwrap();
+            assert!(receipt.contains("15 分钟") && receipt.contains("Redis") && receipt.contains("superseded earlier turn"));
+        }
         let _ = fs::remove_dir_all(&vault);
     }
 
@@ -1535,7 +2537,7 @@ mod tests {
         ).unwrap();
 
         let mut con = index::connect(&vault.join(".tskel.sqlite")).unwrap();
-        let ctx = RecallProjectCtx { project_root: "/Users/dev/repos/planops".into(), project_name: "planops".into() };
+        let ctx = RecallProjectCtx { project_root: "/Users/dev/repos/planops".into(), project_name: "planops".into(), ..Default::default() };
         let res_p = crate::route::execute_route_with_project(
             &vault, &mut con, "project",
             "请确认 planops 项目在修改运营策略额外要求页面后的 E2E 验收注意事项与关键验证点。",
@@ -1620,7 +2622,7 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) fn force_init_regexes() {
-    for re in [&*HISTORY_QUOTE_RE, &*HISTORY_CTX_RE, &*HISTORY_PROJECT_RE, &*EXPLICIT_ISO_DATE_RE, &*EXPLICIT_ZH_MD_RE, &*EXPLICIT_ZH_PERIOD_RE, &*QUOTED_SUBJECT_RE, &*PROPER_ASCII_WORD_RE, &*EXPLICIT_TURN_OVERRIDE_RE] {
+    for re in [&*HISTORY_QUOTE_RE, &*HISTORY_CTX_RE, &*PRIOR_ANSWER_RE, &*CURRENT_DECISION_RE, &*HISTORY_PROJECT_RE, &*EXPLICIT_ISO_DATE_RE, &*EXPLICIT_ZH_MD_RE, &*EXPLICIT_ZH_PERIOD_RE, &*QUOTED_SUBJECT_RE, &*PROPER_ASCII_WORD_RE, &*EXPLICIT_TURN_OVERRIDE_RE] {
         let _ = re.as_str();
     }
 }

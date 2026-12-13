@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub const VERSION: &str = "2.3.3";
 pub const ROUTES: &[&str] = &[
     "search",
+    "evidence",
     "preference",
     "correction",
     "memory",

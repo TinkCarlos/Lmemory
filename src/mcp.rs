@@ -49,9 +49,9 @@ impl Metrics {
     }
 }
 
-struct SessionCtx { client_name: String, sampling_declared: bool }
-impl Default for SessionCtx { fn default() -> Self { Self { client_name: "mcp-client".into(), sampling_declared: false } } }
-struct CachedConn { con: Connection, last_refresh: Instant, doc_count: usize }
+struct SessionCtx { client_name: String, sampling_declared: bool, delta: crate::delta::Delta }
+impl Default for SessionCtx { fn default() -> Self { Self { client_name: "mcp-client".into(), sampling_declared: false, delta: Default::default() } } }
+struct CachedConn { con: Connection, last_refresh: Instant, doc_count: usize, vectors: Option<(i64, u64)> }
 
 struct ServerConfig {
     default_vault: Option<PathBuf>, banks: BTreeMap<String, PathBuf>, bank_tokens: BTreeMap<String, String>,
@@ -92,7 +92,7 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
         json!({"name": "lmemory_ask", "description": if full { "Look up the user's vault for one question. Returns `memory: direct|related|none`, matching pages with `how` and line quotes, and optional `knowledge_base:` references. Pass `project` to scope project guardrails." } else { "Ask vault (read partial; kb:=ref)" },
             "inputSchema": {"type": "object", "properties": {
                 "query": sprop(), "question": sprop(), "project": sprop(),
-                "route": if full { json!({"type": "string", "enum": ["search", "preference", "correction", "memory", "project", "suggest"]}) } else { sprop() }
+                "route": if full { json!({"type": "string", "enum": ["search", "evidence", "preference", "correction", "memory", "project", "suggest"]}) } else { sprop() }
             }}}),
         if full { json!({"name": "lmemory_status", "description": "Health of the memory vault, index, and nightly self-evolution job.", "inputSchema": {"type": "object", "properties": {}}}) }
         else { json!({"name": "lmemory_status", "description": "Status", "inputSchema": {"type": "object"}}) },
@@ -130,7 +130,7 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
     tools
 }
 
-fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, user_opt: Option<&UserEntry>, auth_kind: &str, tool_name: &str, args: &serde_json::Map<String, Value>) -> (String, bool, bool) {
+fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, user_opt: Option<&UserEntry>, auth_kind: &str, tool_name: &str, args: &serde_json::Map<String, Value>, meta: Option<&serde_json::Map<String, Value>>) -> (String, bool, bool) {
     let may_write = cfg.allow_write && user_opt.is_none_or(|u| u.role != "read");
     let eff_lbl = if !bank_label.is_empty() { bank_label } else { cfg.label.as_str() };
     let pfx = if eff_lbl.is_empty() { String::new() } else { format!("vault_label: {eff_lbl}\n") };
@@ -149,16 +149,61 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
             let vb = v.to_path_buf();
             if !guard.contains_key(&vb) {
                 let Ok(mut con) = index::connect(&index::cache_path(v)) else { return ("Failed to open recall index".into(), true, false); };
+                // Avoid repeatedly copying the same FTS and turn pages through SQLite's small default cache.
+                #[cfg(unix)]
+                if let Err(e) = con.execute_batch("PRAGMA mmap_size=536870912;") {
+                    eprintln!("lmemory: mmap unavailable; using page cache: {e}");
+                }
                 let doc_c = index::refresh(v, &mut con, false).map(|s| s.docs).unwrap_or(0);
-                guard.insert(vb.clone(), CachedConn { con, last_refresh: Instant::now(), doc_count: doc_c });
+                guard.insert(vb.clone(), CachedConn { con, last_refresh: Instant::now(), doc_count: doc_c, vectors: None });
             }
             let entry = guard.get_mut(&vb).unwrap();
             if entry.doc_count <= 500 || entry.last_refresh.elapsed() >= Duration::from_secs(cfg.refresh_every_secs.max(2)) {
                 if let Ok(st) = index::refresh(v, &mut entry.con, false) { entry.doc_count = st.docs; }
                 entry.last_refresh = Instant::now();
             }
-            let pctx = args.get("project").or_else(|| args.get("cwd")).and_then(|v| v.as_str()).and_then(RecallProjectCtx::from_arg);
-            match execute_route_with_project(v, &mut entry.con, args.get("route").and_then(|v| v.as_str()).unwrap_or("search"), q, cfg.compact_receipts, false, pctx.as_ref()) {
+            let mut pctx = args.get("project").or_else(|| args.get("cwd")).and_then(|v| v.as_str()).and_then(RecallProjectCtx::from_arg);
+            if !cfg.is_http && matches!(sarg("route"), "search" | "evidence") {
+                if let (Some(ctx), Some(meta)) = (&mut pctx, meta) {
+                    if let Some(key) = meta.get("lmemory/after") {
+                        let mut history = vec![key];
+                        if crate::embed::dialogue_enabled() {
+                            if let Some(value) = meta.get("lmemory/earlier") {
+                                let Some(list) = value.as_array().filter(|v| v.len() <= 2) else {
+                                    return ("invalid earlier questions".into(), true, false);
+                                };
+                                history.extend(list);
+                            }
+                            if let Some(value) = meta.get("lmemory/day") {
+                                let Some(day) = value.as_str().filter(|d| d.len() == 10 && chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()) else {
+                                    return ("invalid context date".into(), true, false);
+                                };
+                                ctx.context_day = Some(day.to_owned());
+                            }
+                        }
+                        for value in history {
+                            let Some(hash) = value.as_str().filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())) else {
+                                return ("invalid previous question hash".into(), true, false);
+                            };
+                            ctx.history.push(hash.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            // Pin the same WAL snapshot for the hot vector table and the source rows it references.
+            if let Err(e) = entry.con.execute_batch("BEGIN DEFERRED") {
+                return (format!("Failed to open retrieval snapshot: {e}"), true, false);
+            }
+            let response = index::warm_vectors(&entry.con, &mut entry.vectors)
+                .map_err(|e| format!("Failed to refresh retrieval snapshot: {e}"))
+                .and_then(|_| execute_route_with_project(v, &mut entry.con,
+                    args.get("route").and_then(|v| v.as_str()).unwrap_or("search"), q, cfg.compact_receipts, false, pctx.as_ref()));
+            let finish = if response.is_ok() { "COMMIT" } else { entry.vectors = None; "ROLLBACK" };
+            if let Err(e) = entry.con.execute_batch(finish) {
+                guard.remove(&vb);
+                return (format!("Failed to finish retrieval snapshot: {e}"), true, false);
+            }
+            match response {
                 Ok(b) => (format!("{pfx}{b}"), false, b.contains("\nrecall: none") || b.starts_with("memory: none")),
                 Err(m) => (m, true, false),
             }
@@ -250,6 +295,7 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
                     let cl: String = cn.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
                     if !cl.is_empty() { c.client_name = cl; }
                 }
+                c.delta = Default::default();
                 c.sampling_declared = p.and_then(|x| x.get("capabilities")).and_then(|cap| cap.as_object()).is_some_and(|cap| cap.contains_key("sampling"));
             }
             let has_sk = vault_opt.is_some_and(|v| !skills_listing(v).is_empty());
@@ -266,7 +312,20 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
             let (t0, p, empty) = (Instant::now(), obj.get("params").and_then(|x| x.as_object()), serde_json::Map::new());
             let tn = p.and_then(|x| x.get("name")).and_then(|n| n.as_str()).unwrap_or("");
             let am = p.and_then(|x| x.get("arguments")).and_then(|a| a.as_object()).unwrap_or(&empty);
-            let (text, is_err, refused) = call_tool(cfg, vault_opt, bank, user_opt, auth_k, tn, am);
+            let meta = p.and_then(|params| params.get("_meta")).and_then(Value::as_object);
+            let (mut text, is_err, refused) = call_tool(cfg, vault_opt, bank, user_opt, auth_k, tn, am, meta);
+            // A private, serial stdio client opts in per request. HTTP and ordinary MCP clients never share a dictionary.
+            if !cfg.is_http && tn == "lmemory_ask" && !is_err
+                && matches!(am.get("route").and_then(Value::as_str), Some("evidence" | "search"))
+            {
+                let mode = meta.and_then(|m| m.get("lmemory/delta")).and_then(Value::as_u64);
+                if matches!(mode, Some(0 | 1)) {
+                    if let (Some(vault), Ok(mut ctx)) = (vault_opt, cfg.ctx.lock()) {
+                        if mode == Some(0) { ctx.delta = Default::default(); }
+                        text = ctx.delta.encode(vault, &text);
+                    }
+                }
+            }
             cfg.metrics.record_call(if !bank.is_empty() { bank } else if !cfg.label.is_empty() { &cfg.label } else { "default" }, tn, is_err, refused, t0.elapsed().as_millis() as u64);
             Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {"content": [{"type": "text", "text": text}], "isError": is_err}}))
         }
@@ -511,10 +570,10 @@ mod tests {
     #[test]
     fn lmemory_ask_accepts_question_alias_and_rejects_blank() {
         let cfg = ServerConfig { default_vault: None, banks: BTreeMap::new(), bank_tokens: BTreeMap::new(), shared_token: None, users_file: None, allow_origins: Vec::new(), label: String::new(), is_http: false, allow_write: false, compact_receipts: true, full_schema: false, refresh_every_secs: 2, metrics: Metrics::new(), ctx: Mutex::new(SessionCtx::default()), conns: Mutex::new(HashMap::new()) };
-        let (me, ee, _) = call_tool(&cfg, None, "", None, "none", "lmemory_ask", &serde_json::Map::new());
+        let (me, ee, _) = call_tool(&cfg, None, "", None, "none", "lmemory_ask", &serde_json::Map::new(), None);
         assert!(ee && me == "query is required");
         let mut a = serde_json::Map::new(); a.insert("question".into(), Value::String("测试别名查询".into()));
-        let (ma, ea, _) = call_tool(&cfg, None, "", None, "none", "lmemory_ask", &a);
+        let (ma, ea, _) = call_tool(&cfg, None, "", None, "none", "lmemory_ask", &a, None);
         assert!(ea && ma.contains("No vault configured"));
     }
 
@@ -560,13 +619,13 @@ mod tests {
         let mut args = serde_json::Map::new();
         args.insert("id".into(), Value::String("Smcp1".into()));
         args.insert("adopt".into(), Value::Bool(true));
-        let (msg_ro, err_ro, _) = call_tool(&ro_cfg, Some(&vault), "", None, "none", "lmemory_skill", &args);
+        let (msg_ro, err_ro, _) = call_tool(&ro_cfg, Some(&vault), "", None, "none", "lmemory_skill", &args, None);
         assert!(err_ro && msg_ro.contains("read-only"), "msg_ro={msg_ro}");
         assert!(!vault.join("90 系统文件/自动化/经验卡使用记录.jsonl").exists());
 
         // Writable call with adopt: true records adopted and promotes Smcp1 to active
         let rw_cfg = mk_cfg(true);
-        let (msg_rw, err_rw, _) = call_tool(&rw_cfg, Some(&vault), "", None, "none", "lmemory_skill", &args);
+        let (msg_rw, err_rw, _) = call_tool(&rw_cfg, Some(&vault), "", None, "none", "lmemory_skill", &args, None);
         assert!(!err_rw && msg_rw.contains("adopt_receipt:"), "msg_rw={msg_rw}");
         let sk_after = fs::read_to_string(skills_dir.join("技能｜MCP草稿转正测试.md")).unwrap();
         assert!(sk_after.contains("status: active"), "sk_after={sk_after}");

@@ -183,6 +183,9 @@ pub fn execute_route_opts(vault: &Path, con: &mut Connection, route: &str, query
 }
 
 pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool, refresh_first: bool, project_ctx: Option<&RecallProjectCtx>) -> Result<String, String> {
+    // Evidence is an opt-in view of search; expanding it re-runs the same scope and permission checks.
+    let evidence = route == "evidence";
+    let compact = compact || evidence;
     if route == "status" { return Ok(run_status_route(vault)); }
     if route == "topics" { return Ok(crate::ops::standing_topics_text(vault, query.trim())); }
     if !ROUTES.contains(&route) { return Err(format!("route must be one of {}", ROUTES.join(", "))); }
@@ -238,7 +241,7 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
     let scope_rel = scope_for_route(vault, route);
     let lines_budget = if !scope_rel.is_empty() && scope_rel.ends_with(".md") { 4 } else { 1 };
     let mut widened = false;
-    let mut res = recall::recall_with_project(vault, con, query, &scope_rel, slots, lines_budget, refresh_first, true, project_ctx);
+    let mut res = recall::recall_view(vault, con, query, &scope_rel, slots, lines_budget, refresh_first, true, project_ctx, evidence);
     if route == "correction" && (res.hits.is_empty() || res.confidence == "none") {
         let legacy_corr = zones::real(vault, "90 系统文件/Agent记忆/纠错与取代记录.md");
         let legacy_res = recall::recall_with_project(vault, con, query, &legacy_corr, slots, 4, false, true, project_ctx);
@@ -303,6 +306,8 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
 
     out.push(if is_single_hist_direct {
         if compact { "memory: direct" } else if vlang == "en" { "memory: direct (verified recorded answer for this exact question and date)" } else { "memory: direct（库里记下了这一天对同一问题的明确回答）" }
+    } else if evidence {
+        "memory: related (quote evidence; verify partial answers)"
     } else if compact {
         "memory: related (quote matching line; if snippet is partial, read listed vault page to verify before saying not in memory)"
     } else if vlang == "en" {
@@ -328,16 +333,39 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
     if let Some(ref ci) = res.conflict { out.push(format!("recall_conflict: {} ({}) is newer than {} ({}); answer from the newer page", ci.newer, ci.newer_day, ci.older, ci.older_day)); }
 
     out.push("recall:".into());
-    for h in &res.hits {
+    let query_norm = compact_norm(query);
+    let defer_context = evidence && res.whole_question && !res.partial && res.confidence != "low" && res.conflict.is_none()
+        && res.history_matches.is_none() && res.missing_identifiers.is_empty()
+        && res.hits.first().is_some_and(|top| top.doc_type == "session-excerpt"
+            && top.snippets.iter().any(|s| s.text.starts_with("**答**") || s.text.starts_with("**A**")))
+        && !query.trim_end_matches(['?', '？']).contains(['?', '？', ';', '；'])
+        && !query.contains("，为什么") && !query.contains("，为何");
+    for (rank, h) in res.hits.iter().enumerate() {
         let mut head = format!("- {} tier={}", h.rel, h.tier);
         if !h.status.is_empty() { head.push_str(&format!(" status={}", h.status)); }
         if let Some(ref cf) = h.conflict { head.push_str(&format!(" conflict={cf}")); }
-        out.push(format!("{head} score={}", h.score));
+        if defer_context && rank > 0 && h.doc_type == "session-excerpt" && h.tier == "log"
+            && h.status != "superseded" && h.conflict.is_none() && h.generated_answer.is_none()
+            && h.identifier.is_none() && h.score < res.hits[0].score * 0.5
+            && h.snippets.len() == 1 && h.snippets[0].end_line.is_none()
+            // Search can merge a duplicate quote into an unnumbered 'how' line.
+            && compact_norm(&h.snippets[0].text) != compact_norm(&h.how)
+        {
+            out.push(format!("{head} L{} (context)", h.snippets[0].line));
+            continue;
+        }
+        out.push(if evidence { head } else { format!("{head} score={}", h.score) });
         if let Some(ref ga) = h.generated_answer { out.push(format!("  answer (generated): {ga}")); }
-        if !h.how.is_empty() { out.push(format!("  how: {}", h.how)); }
+        let redundant_heading = compact && (rank > 0 || evidence) && h.doc_type == "session-excerpt"
+            && h.conflict.is_none() && !h.snippets.is_empty()
+            && (h.how.starts_with("会话摘录（") || h.how.starts_with("session excerpt ("));
+        if !h.how.is_empty() && !redundant_heading { out.push(format!("  how: {}", h.how)); }
         let norm_how = compact_norm(&h.how);
         for sn in &h.snippets {
-            if compact && !norm_how.is_empty() && compact_norm(&sn.text) == norm_how { continue; }
+            if compact && !redundant_heading && !norm_how.is_empty() && compact_norm(&sn.text) == norm_how { continue; }
+            if compact && h.conflict.is_none() && h.snippets.len() > 1 && sn.text
+                .strip_prefix("- **问**：").or_else(|| sn.text.strip_prefix("- **Q**: "))
+                .is_some_and(|s| compact_norm(s) == query_norm) { continue; }
             out.push(match sn.end_line {
                 Some(el) => format!("  L{} (passage L{}-L{}): {}", sn.line, sn.line, el, sn.text),
                 None => format!("  L{}: {}", sn.line, sn.text),
@@ -364,7 +392,9 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
         }
     }
     format_kb_block(&mut out, &res.kb, &vlang, 1);
-    out.push(if compact { "open_page: read top hit in vault if snippet leaves part of the question open" } else { "open_page: read any relevant listed page needed to verify a sentence that answers the question" }.into());
+    if res.deferred_link { out.push("linked questions: repeat with route=search to check each part (context)".into()); }
+    out.push(if evidence { "open_page: verify by line; repeat with route=search for context" }
+        else if compact { "open_page: read top hit in vault if snippet leaves part of the question open" } else { "open_page: read any relevant listed page needed to verify a sentence that answers the question" }.into());
     let live: Vec<String> = res.hits.iter().filter(|h| h.tier != "dead").map(|h| h.rel.clone()).collect();
     log_query(route, query, if widened { "ranked-recall-complete+widened" } else { "ranked-recall-complete" }, live.first().map(String::as_str).unwrap_or(""), &res.confidence, &live);
     Ok(out.join("\n"))

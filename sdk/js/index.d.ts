@@ -21,7 +21,7 @@ export declare class Answer {
   toString(): string;
 }
 
-export type Route = "search" | "preference" | "correction" | "memory" | "project" | "suggest";
+export type Route = "search" | "evidence" | "preference" | "correction" | "memory" | "project" | "suggest";
 
 export declare class Lmemory {
   static local(options?: { vault?: string; python?: string; server?: string }): Lmemory;

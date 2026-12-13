@@ -53,6 +53,11 @@ async function checks(kr) {
   assert.match(a.how, /8080/);
   assert.equal(a.state, "related");
   assert.deepEqual(a.references, [REFERENCE]);
+  const compact = await kr.ask(QUESTION, { route: "evidence" });
+  assert.equal(compact.isError, false);
+  assert.equal(compact.page, a.page);
+  assert.equal(compact.state, a.state);
+  assert.deepEqual(compact.references, a.references);
   const none = await kr.ask("which espresso grinder setting do we use");
   assert.equal(none.refused, true);
   assert.equal(none.page, "");

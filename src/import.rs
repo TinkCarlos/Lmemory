@@ -1,6 +1,6 @@
 use crate::config::{acquire_named_lock, atomic_write, expand_tilde, home_dir, project_root, state_dir};
 use crate::markdown::{parse_page_turns, split_frontmatter};
-use crate::redact::{human_words, is_machine_noise, redact, redact_secrets_always, unwrap_user_text};
+use crate::redact::{is_automated_prompt, is_machine_noise, redact, redact_secrets_always, unwrap_user_text};
 use crate::zones;
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone, Utc};
 use once_cell::sync::Lazy;
@@ -315,6 +315,21 @@ pub(crate) fn summarize_tool_action(tool_name: &str, raw_args: &str) -> Option<S
     None
 }
 
+// A generated turn must close the preceding human turn even if its own text is discarded.
+fn import_questions(parts: &[impl AsRef<str>], nocap: &mut bool) -> (Vec<String>, bool) {
+    let mut boundary = false;
+    let mut asks = Vec::new();
+    for part in parts {
+        let raw = part.as_ref();
+        let text = unwrap_user_text(raw);
+        let automated = is_automated_prompt(&text);
+        if !automated && (is_machine_noise(raw) || is_machine_noise(&text)) { continue; }
+        *nocap |= has_no_capture_marker(&text);
+        if automated { boundary = true; } else { asks.push(text); }
+    }
+    (asks, boundary)
+}
+
 fn read_codex_transcript(path: &Path) -> Option<RawSession> {
     if path.components().any(|c| c.as_os_str() == "subagents") { return None; }
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -357,13 +372,13 @@ fn read_codex_transcript(path: &Path) -> Option<RawSession> {
         if role == "user" {
             let Some(c) = pl.get("content") else { continue; };
             let rts = extract_content_texts(c, &["input_text", "text"]);
-            let asks: Vec<String> = rts.iter().map(|rt| human_words(rt)).filter(|hw| !hw.trim().is_empty()).inspect(|hw| nocap |= has_no_capture_marker(hw)).collect();
+            let (asks, boundary) = import_questions(&rts, &mut nocap);
             if !asks.is_empty() {
                 if let Some(p) = cur.take() { if !p.ask.is_empty() { turns.push(p); } }
                 cur_fin = false;
                 let (day, hm) = parse_ts_local(&ts, fb_day);
                 cur = Some(RawTurn { ts, day, hm, ask: asks.join("\n"), answer: String::new(), actions: Vec::new() });
-            } else if rts.iter().any(|rt| { let st = rt.trim_start(); st.starts_with("<hook_prompt") || st.starts_with("<turn_aborted") || st.starts_with("<codex_internal_context") || st.starts_with("Error: Antigravity API error") || st.starts_with("Briefly inform the user about the task result") }) {
+            } else if boundary || rts.iter().any(|rt| { let st = rt.trim_start(); st.starts_with("<hook_prompt") || st.starts_with("<turn_aborted") || st.starts_with("<codex_internal_context") || st.starts_with("Error: Antigravity API error") || st.starts_with("Briefly inform the user about the task result") }) {
                 if let Some(p) = cur.take() { if !p.ask.is_empty() && !p.answer.is_empty() { turns.push(p); } }
                 cur_fin = false;
             }
@@ -410,6 +425,7 @@ fn read_antigravity_transcript(path: &Path) -> Option<RawSession> {
     let ap = if path.file_name().and_then(|s| s.to_str()) == Some("transcript.jsonl") && path.with_file_name("transcript_full.jsonl").is_file() { path.with_file_name("transcript_full.jsonl") } else { path.to_path_buf() };
     let sid = ap.parent()?.parent()?.parent()?.file_name()?.to_str()?.to_string();
     if sid.is_empty() { return None; }
+    let mut last_reply = None;
     let ws = agy_recorded_workspace(&ap, &sid).unwrap_or_default();
     if is_eval_or_temp_cwd(&ws) { return None; }
     let fb_day = file_fallback_day(&ap);
@@ -427,7 +443,12 @@ fn read_antigravity_transcript(path: &Path) -> Option<RawSession> {
                 if cwd.is_empty() { if let Some(pos) = rc.find("Command Working Directory:") { if let Some(ln) = rc[pos..].lines().next() { cwd = ln.trim_start_matches("Command Working Directory:").trim().into(); } } }
                 let unw = unwrap_user_text(rc);
                 if has_no_capture_marker(&unw) { nocap = true; }
+                if is_automated_prompt(&unw) {
+                    if let Some(p) = cur.take() { turns.push(p); }
+                    continue;
+                }
                 if is_machine_noise(&unw) || unw.trim().is_empty() { continue; }
+                last_reply = None;
                 if let Some(p) = cur.take() { if !p.ask.is_empty() { turns.push(p); } }
                 let ts = d.get("created_at").or_else(|| d.get("timestamp")).and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let (day, hm) = parse_ts_local(&ts, fb_day);
@@ -445,7 +466,17 @@ fn read_antigravity_transcript(path: &Path) -> Option<RawSession> {
                     }
                 }
                 let a = d.get("content").or_else(|| d.get("response")).and_then(|x| x.as_str()).unwrap_or("").trim();
-                if !a.is_empty() { t.answer = a.into(); }
+                if a.is_empty() { continue; }
+                // A terminal acknowledgement can follow a complete reply in the same user turn.
+                if a.eq_ignore_ascii_case("ok") {
+                    t.answer = last_reply.clone().unwrap_or_else(|| a.into());
+                } else {
+                    t.answer = a.into();
+                    let tool_step = ["tool_calls", "toolCalls"].iter().any(|k| d[*k].as_array().is_some_and(|v| !v.is_empty()));
+                    if !tool_step && d["status"].as_str().is_none_or(|s| s == "DONE") {
+                        last_reply = Some(t.answer.clone());
+                    }
+                }
             }
             _ => {}
         }
@@ -473,9 +504,13 @@ fn read_claude_transcript(path: &Path) -> Option<RawSession> {
         if typ == "user" {
             if d["origin"]["kind"].as_str().is_some_and(|k| k != "human") { continue; }
             let Some(c) = d.get("message").and_then(|m| m.get("content")) else { continue; };
-            let asks: Vec<String> = extract_content_texts(c, &["text"]).into_iter().inspect(|rt| nocap |= has_no_capture_marker(rt)).map(|rt| human_words(&rt)).filter(|hw| !hw.trim().is_empty()).collect();
-            if !asks.is_empty() {
+            let parts = extract_content_texts(c, &["text"]);
+            nocap |= parts.iter().any(|p| has_no_capture_marker(p));
+            let (asks, boundary) = import_questions(&parts, &mut nocap);
+            if boundary || !asks.is_empty() {
                 if let Some(p) = cur.take() { turns.push(p); }
+            }
+            if !asks.is_empty() {
                 let (day, hm) = parse_ts_local(&ts, fb_day);
                 cur = Some(RawTurn { ts, day, hm, ask: asks.join("\n"), answer: String::new(), actions: Vec::new() });
             }
@@ -542,10 +577,12 @@ fn read_cursor_transcript(path: &Path) -> Option<RawSession> {
         let Some(c) = d.get("message").and_then(|m| m.get("content")).or_else(|| d.get("content")) else { continue; };
         let joined = extract_content_texts(c, &["text"]).join("\n");
         if role == "user" {
-            let ask = CURSOR_QUERY_RE.captures(&joined).map(|c| c[1].trim().to_string()).unwrap_or_else(|| human_words(&joined));
-            if has_no_capture_marker(&ask) { nocap = true; }
-            if !ask.is_empty() && !is_machine_noise(&ask) {
+            let query = CURSOR_QUERY_RE.captures(&joined).and_then(|c| c.get(1)).map_or(joined.as_str(), |m| m.as_str().trim());
+            let (asks, boundary) = import_questions(&[query], &mut nocap);
+            if boundary || !asks.is_empty() {
                 if let Some(p) = cur.take() { turns.push(p); }
+            }
+            if let Some(ask) = asks.into_iter().next() {
                 let ts = d.get("timestamp").or_else(|| d.pointer("/message/timestamp")).and_then(|v| v.as_str())
                     .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok()).map(|dt| dt.with_timezone(&Utc).to_rfc3339())
                     .or_else(|| cursor_question_time(&joined)).unwrap_or_default();
@@ -617,9 +654,11 @@ fn read_pi_transcript(path: &Path) -> Option<RawSession> {
                 let Ok(dt) = DateTime::parse_from_rfc3339(&ts) else { cur = None; continue; };
                 if forked_at.is_some_and(|f| dt.with_timezone(&Utc) < f) { cur = None; continue; }
                 let Some(c) = msg.get("content") else { continue; };
-                let ask = human_words(&extract_content_texts(c, &["text"]).join("\n"));
+                let (asks, boundary) = import_questions(&extract_content_texts(c, &["text"]), &mut nocap);
+                if boundary { cur = None; }
+                let ask = asks.join("\n");
                 let tr = ask.trim();
-                if tr.is_empty() || is_machine_noise(tr) || tr.starts_with("<skill name=") || (tr.starts_with("Background subagent job ") && tr.lines().next().unwrap_or("").contains(" finished")) { continue; }
+                if tr.is_empty() || tr.starts_with("<skill name=") || (tr.starts_with("Background subagent job ") && tr.lines().next().unwrap_or("").contains(" finished")) { continue; }
                 if let Some(ref mut t) = cur { t.ask.push('\n'); t.ask.push_str(tr); }
                 else { let (day, hm) = parse_ts_local(&ts, fb_day); cur = Some(RawTurn { ts, day, hm, ask: tr.into(), answer: String::new(), actions: Vec::new() }); }
             }
@@ -1300,6 +1339,15 @@ mod tests {
         fs::write(&tmp_f, tmp_rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
         assert!(read_pi_transcript(&tmp_f).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn automated_questions_end_a_turn_before_filtering() {
+        let mut nocap = false;
+        let (asks, boundary) = import_questions(&["<USER_REQUEST>【Matrix】session title\nWrite a short title for a chat session.</USER_REQUEST>"], &mut nocap);
+        assert!(boundary && asks.is_empty() && !nocap);
+        let (asks, boundary) = import_questions(&["【Matrix】session title\nWrite a short title for a chat session. #nocapture"], &mut nocap);
+        assert!(nocap && boundary && asks.is_empty());
     }
 
     #[test]

@@ -186,7 +186,7 @@ export class Lmemory {
     return new Answer((r.content || []).map((c) => c.text || "").join("\n"), Boolean(r.isError));
   }
 
-  /** Ask the memory one question. `route`: search (default), preference, correction, memory, project, suggest. */
+  /** Ask the memory one question. `route`: search (default), evidence (compact; repeat with search for context), preference, correction, memory, project, suggest. */
   ask(query, { route = "search" } = {}) { return this.#tool("lmemory_ask", { query, route }); }
 
   status() { return this.#tool("lmemory_status", {}); }

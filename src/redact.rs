@@ -164,12 +164,34 @@ static MACHINE_NOISE_HEAD_RE: Lazy<Regex> = Lazy::new(|| {
     .unwrap()
 });
 
+static SESSION_MESSAGE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(
+    r"(?ms)^<session-message [^>]*>.*?^</session-message>[ \t]*\r?$(?:\n\((?:A message from another Mira session|This status was sent automatically by Mira)[^\n]*\))?"
+).unwrap());
+
+/// Also applied at read time: older excerpts contain the transport envelope in the question.
+pub(crate) fn strip_transport(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut body = text;
+    if body.starts_with("Content of urn:pi-bridge:context-digest/")
+        || body.starts_with("[The pi session's system prompt has changed.")
+    {
+        if let Some((_, tail)) = body.split_once("[END SYSTEM PROMPT]") {
+            body = tail.trim_start();
+            body = body.strip_prefix("---\n").or_else(|| body.strip_prefix("---\r\n")).unwrap_or(body);
+        }
+    }
+    if body.contains("<session-message ") {
+        return SESSION_MESSAGE_RE.replace_all(body, "");
+    }
+    std::borrow::Cow::Borrowed(body)
+}
+
 /// Symmetrically unwrap Antigravity, T3, and Codex IDE wrappers to expose the real human prompt.
 pub fn unwrap_user_text(raw: &str) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
-    let cleaned = META_BLOCKS_RE.replace_all(raw, "");
+    let human = strip_transport(raw.trim_start());
+    let cleaned = META_BLOCKS_RE.replace_all(&human, "");
     let mut s = if USER_REQ_RE.is_match(&cleaned) {
         USER_REQ_RE
             .captures_iter(&cleaned)
@@ -200,12 +222,23 @@ pub fn unwrap_user_text(raw: &str) -> String {
     s
 }
 
+pub(crate) fn is_automated_prompt(s: &str) -> bool {
+    s.starts_with("Task: You are a delegated subagent running from a fork of the parent session.")
+        || s.starts_with("【Matrix】session title\nWrite a short title for a chat session.")
+        || s.starts_with("Perform post-session reflection on this coding/assistant conversation segment")
+        || s.starts_with("You are an impartial blind A/B judge ")
+        || s.starts_with("You are a blind A/B judge of ")
+        || s.starts_with("You are participating in a read-only offline evaluation sandbox ")
+        || s.starts_with("You are an independent, neutral routing arbiter (do NOT use any tools)")
+        || (s.starts_with("First read ONLY `") && s.contains("then simulate applying it literally to the conversation turn below"))
+}
+
 pub fn is_machine_noise(raw_or_unwrapped: &str) -> bool {
     let s = raw_or_unwrapped.trim();
     if s.is_empty() {
         return true;
     }
-    if MACHINE_NOISE_HEAD_RE.is_match(s) {
+    if is_automated_prompt(s) || MACHINE_NOISE_HEAD_RE.is_match(s) {
         return true;
     }
     if s.starts_with("# Files mentioned by the user:") && !s.contains("My request") {
@@ -253,6 +286,7 @@ pub(crate) fn force_init_regexes() {
         &*META_BLOCKS_RE,
         &*T3_WRAP_RE,
         &*INLINE_MACHINE_XML_RE,
+        &*SESSION_MESSAGE_RE,
         &*CODEX_MY_REQ_RE,
         &*IMAGE_TAG_RE,
         &*MACHINE_NOISE_HEAD_RE,
@@ -264,6 +298,13 @@ pub(crate) fn force_init_regexes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_envelopes_preserve_the_human_followup() {
+        assert_eq!(human_words("Content of urn:pi-bridge:context-digest/8:\n[END SYSTEM PROMPT]\n---\n这是为什么？"), "这是为什么？");
+        assert_eq!(human_words("确认\n<session-message from=\"桌面版需求与设计只读复核\">\n</session-message>"), "确认");
+        assert_eq!(human_words("【Matrix】session title\nWrite a short title for a chat session."), "");
+    }
 
     #[test]
     fn always_redacts_real_secrets_while_preserving_placeholders_and_db_props() {

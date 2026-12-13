@@ -4,6 +4,7 @@ pub mod capture;
 pub mod config;
 pub mod demo;
 pub mod doctor;
+mod delta;
 pub mod embed;
 pub mod extract;
 pub mod import;
@@ -146,7 +147,7 @@ fn run_cli() -> i32 {
                         j += 1;
                     }
                     "--help" | "-h" => {
-                        println!("usage: lmemory [--vault V] ask <question> [--route search|preference|correction|memory|project|suggest] [--project P|--cwd DIR] [--compact]");
+                        println!("usage: lmemory [--vault V] ask <question> [--route search|evidence|preference|correction|memory|project|suggest] [--project P|--cwd DIR] [--compact]");
                         return 0;
                     }
                     other => {
