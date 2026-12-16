@@ -64,6 +64,8 @@ jobs:
         run: brew install ripgrep
       - name: Install Python deps
         run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - name: Native privacy and preview boundaries
+        run: python -m unittest discover -s tests -p test_runtime_safety.py
       - name: Unit & contract tests
         run: python -m pytest -q tests/test_mcp_server.py tests/test_view.py tests/test_antigravity_hook.py tests/test_claude_desktop.py tests/test_doctor_lang.py tests/test_optional_extras.py tests/test_template_clean.py tests/test_deploy.py tests/test_router_script.py tests/test_lme_qa.py tests/test_decision_capture_bench.py
       - uses: actions/setup-node@v4

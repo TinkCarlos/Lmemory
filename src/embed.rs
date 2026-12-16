@@ -14,7 +14,7 @@ pub const DEFAULT_MODEL_ID: &str = "multilingual-e5-small";
 enum EngineState {
     Uninit,
     Local(TextEmbedding, String),
-    Remote(String, String, String), // url, key, model
+    Remote(String, String, String, Option<usize>), // url, key, model, observed dimension
     Disabled,
 }
 
@@ -77,7 +77,7 @@ pub fn model_tag() -> String {
     }
     let name = configured_model_name();
     if let Some((url,_)) = remote_embedding() {
-        return format!("remote:{}:{name}", crate::config::sha256_hex(url.trim_end_matches('/').as_bytes()));
+        return format!("remote-v2:{}:{name}", crate::config::sha256_hex(url.trim_end_matches('/').as_bytes()));
     }
     name
 }
@@ -258,7 +258,7 @@ fn with_engine<T, F: FnOnce(&mut EngineState) -> Option<T>>(f: F) -> Option<T> {
     if matches!(*guard, EngineState::Uninit) {
         let model_name = configured_model_name();
         if let Some((url, key)) = remote_embedding() {
-            *guard = EngineState::Remote(url, key, model_name);
+            *guard = EngineState::Remote(url, key, model_name, None);
             return f(&mut guard);
         }
         *guard = match init_local_embedder(&model_name) {
@@ -269,7 +269,7 @@ fn with_engine<T, F: FnOnce(&mut EngineState) -> Option<T>>(f: F) -> Option<T> {
     f(&mut guard)
 }
 
-fn call_remote_embeddings(url: &str, key: &str, model: &str, inputs: &[String]) -> Option<Vec<Vec<f32>>> {
+fn call_remote_embeddings(url: &str, key: &str, model: &str, inputs: &[String], dim: &mut Option<usize>) -> Option<Vec<Vec<f32>>> {
     let endpoint = if url.ends_with("/embeddings") {
         url.to_string()
     } else {
@@ -282,17 +282,25 @@ fn call_remote_embeddings(url: &str, key: &str, model: &str, inputs: &[String]) 
         .ok()?;
     let val: Value = resp.into_json().ok()?;
     let arr = val.get("data")?.as_array()?;
-    let mut out = Vec::with_capacity(arr.len());
+    if arr.len() != inputs.len() || arr.is_empty() { return None; }
+    let mut out = vec![None; inputs.len()];
+    let mut expected = *dim;
     for item in arr {
-        let vec = item
-            .get("embedding")?
-            .as_array()?
-            .iter()
-            .filter_map(|x| x.as_f64().map(|f| f as f32))
-            .collect::<Vec<f32>>();
-        out.push(vec);
+        let idx = usize::try_from(item.get("index")?.as_u64()?).ok()?;
+        let slot = out.get_mut(idx)?;
+        if slot.is_some() { return None; }
+        let values = item.get("embedding")?.as_array()?;
+        if values.is_empty() || *expected.get_or_insert(values.len()) != values.len() { return None; }
+        let vector = values.iter().map(|x| {
+            let f = x.as_f64()? as f32;
+            f.is_finite().then_some(f)
+        }).collect::<Option<Vec<_>>>()?;
+        let norm = vector.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt() as f32;
+        if !norm.is_finite() || norm <= 1e-12 { return None; }
+        *slot = Some(vector);
     }
-    (out.len() == inputs.len()).then_some(out)
+    *dim = expected;
+    out.into_iter().collect()
 }
 
 pub fn normalize_unit(v: &[f32]) -> Vec<f32> {
@@ -349,8 +357,13 @@ pub fn embed_query(text: &str) -> Option<Vec<f32>> {
                 eng.embed(vec![input.clone()], None).ok()?.pop().map(|v| normalize_unit(&v))
             })
         }
-        EngineState::Remote(url, key, name) => {
-            let vecs = call_remote_embeddings(url, key, name, &[clean.to_string()])?;
+        EngineState::Remote(url, key, name, dim) => {
+            if crate::config::no_query_log() || crate::import::has_no_capture_marker(clean)
+                || crate::redact::is_outbound_secret_page(clean, &crate::markdown::split_frontmatter(clean).0) {
+                return None;
+            }
+            let clean = crate::redact::redact_secrets_always(clean);
+            let vecs = call_remote_embeddings(url, key, name, &[clean], dim)?;
             vecs.into_iter().next().map(|v| normalize_unit(&v))
         }
         _ => None,
@@ -372,7 +385,11 @@ pub fn embed_passages(texts: &[String]) -> Option<Vec<Vec<u8>>> {
     if texts.is_empty() {
         return Some(Vec::new());
     }
-    let clipped: Vec<String> = texts.iter().map(|t| t.chars().take(480).collect()).collect();
+    let remote = remote_embedding_configured();
+    let clipped: Vec<String> = texts.iter().map(|t| {
+        if remote { crate::redact::redact_secrets_always(t).chars().take(480).collect() }
+        else { t.chars().take(480).collect() }
+    }).collect();
     let mut order: Vec<usize> = (0..clipped.len()).collect();
     order.sort_by_key(|&i| clipped[i].len());
     with_engine(|st| match st {
@@ -397,11 +414,12 @@ pub fn embed_passages(texts: &[String]) -> Option<Vec<Vec<u8>>> {
             }
             Some(out)
         }
-        EngineState::Remote(url, key, name) => {
+        EngineState::Remote(url, key, name, dim) => {
+            if !remote { return None; }
             let mut out = vec![Vec::new(); clipped.len()];
             for chunk in order.chunks(16) {
                 let batch: Vec<String> = chunk.iter().map(|&idx| clipped[idx].clone()).collect();
-                let vecs = call_remote_embeddings(url, key, name, &batch)?;
+                let vecs = call_remote_embeddings(url, key, name, &batch, dim)?;
                 for (&idx, v) in chunk.iter().zip(vecs) {
                     out[idx] = quantize_i8(&v);
                 }

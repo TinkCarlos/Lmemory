@@ -12,7 +12,7 @@ latest release; can also be run from a clone. What it does, in order:
 3. Install the router skill and the agent rules, keeping an existing alias table. Re-running it is an upgrade.
 4. Check for a model: a logged-in CLI or an API key. If there is none, say in one sentence what to do.
 5. Connect the apps it finds (a copy of every settings file it changes is kept as `*.lmemory-bak`, and each one is
-   listed at the end) and start remembering from now on: turns are recorded as they end, on this machine, redacted,
+   listed at the end) and start remembering from now on: turns are recorded as they end, on this machine,
    no model. Past sessions are not imported by default; the last line says the one command that brings in the last
    7 days. `--all` does that too (the old default); `--no-import` records nothing (lookup only). `--ask` asks about
    importing (and claude-mem's memory), distilling and the nightly job; `--import`, `--import-distill` and `--timer`
@@ -32,11 +32,15 @@ import locale
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 from pathlib import Path
+
+import host_config as host
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
@@ -68,11 +72,10 @@ MSG = {
         "timer_skip_noninteractive": "不是在交互终端里运行，所以没有开启每晚自动整理（需要你明确同意）。想开的时候运行：{cmd}",
         "lookup_only": "装的是只查询的版本：不导入会话、不装夜间任务，没有任何内容离开这台机器。\n"
         "想让它开始记住你和 agent 定下的事（会先问你、先说清发出多少字），运行：{cmd}",
-        "import_ask": "要把本机已有的 agent 会话导进记忆文件夹吗？找到近 7 天 {agents} 的 {sessions} 个会话、{turns} 轮。"
-        "只留你的提问和每轮最后的回答，先脱敏，只写在本机这个记忆文件夹里，不发给任何模型；以后每晚也导入前一天的。导入？[y/N] ",
-        "distill_ask": "再让 {lane} 把最近 {n} 个会话「定了什么、改了什么」提炼出来吗？会发出约 {chars} 字（已脱敏），"
-        "需要几分钟；以后每晚只提炼前一天的。提炼？[y/N] ",
-        "import_none": "本机没找到近 7 天的 Claude Code / Codex 会话，跳过导入。",
+        "import_ask": "找到 {start} 至 {end} 的 {agents} 会话，共 {sessions} 个会话日、{turns} 轮。导入本机记忆文件夹并开启后续记录？默认保留本地原文，不发给模型。[y/N] ",
+        "distill_ask": "允许 {lane} 提炼最近的会话并开启后续提炼吗？预计 {n} 个会话日，原文约 {chars} 字，另含提示词、工具和上下文。会向模型发送内容。[y/N] ",
+        "unknown": "无法估算",
+        "import_none": "所选时间范围内未找到可导入的会话。",
         "import_off": "没有导入会话。想导的时候运行：{cmd}",
         "import_done": "导入了 {pages} 页会话摘录（{folder}）{distilled}。",
         "distilled": "，其中 {n} 个会话已提炼出定下来的事",
@@ -82,13 +85,10 @@ MSG = {
         "mcp_desktop": "已把 Lmemory 加进 Claude Desktop 的 MCP 设置（重启 Claude Desktop 后生效）。",
         "mcp_app": "已把 Lmemory 加进 {app} 的 MCP 设置（{file}；重启 {app} 后生效）。",
         "mcp_app_skip": "{app} 的设置文件 {file} 不是纯 JSON（可能带注释），没动它；要接上，把 lmemory 这一项手动加进 {key}。",
-        "cmem_ask": "发现 claude-mem 的记忆库：{sessions} 个会话、{decisions} 条决定和改动（{projects} 个项目）。要导进记忆文件夹吗？"
-        "只读它的库、不改 claude-mem，脱敏后写在本机{distill}；以后每晚同步一次。导入？[y/N] ",
-        "cmem_distill": "，并让模型把每个项目的决定理一遍：哪些还有效、哪些被后来的取代了（约 {chars} 字）",
-        "cmem_done": "从 claude-mem 导入了 {sessions} 个会话、{decisions} 条决定和改动{distilled}。",
-        "cmem_distilled": "，{n} 个项目已理出现在有效的决定",
+        "cmem_ask": "发现 claude-mem 的 {observations} 条记录。只读源库并导入本机记忆文件夹？[y/N] ",
+        "cmem_done": "从 claude-mem 导入了 {observations} 条记录。",
         "plugin_done": "已装上 Claude Code 插件（来自这份校验过的发布包）：会话结束时自动记下，开新会话时带上本项目的决定，你当场纠正的话也会记下。",
-        "capture_on": "从现在起它自己记：{how}。只写进本机这个记忆文件夹，先脱敏，不调任何模型。某个会话不想记，在提问里写 #不记；"
+        "capture_on": "从现在起它自己记：{how}。只写进本机这个记忆文件夹，默认保留本地原文。某个会话不想记，在提问里写 #不记；"
         "整个停掉：{revoke}；这次导入的每一页都记在 {ledger}，按里面的 run 编号可以撤回。",
         "capture_how_plugin": "Claude Code 的每个会话结束时记下",
         "capture_how_live": "{apps} 每轮结束时当场记下",
@@ -112,7 +112,7 @@ MSG = {
         "里点安装（不改配置文件、不用重启）：{mcpb}",
         "desktop_uninstall_running": "Claude Desktop 正在运行，没有改它的配置文件（它退出时会把旧内容写回去）。退出 Claude Desktop 后运行："
         "{cmd}；如果是用扩展包装的，在 Claude Desktop 的「设置 → 扩展」里移除 Lmemory。",
-        "capture_now": "从现在起它自己记：{how}。只写进本机这个记忆文件夹，先脱敏，不调任何模型。某个会话不想记，在提问里写 #不记；"
+        "capture_now": "从现在起它自己记：{how}。只写进本机这个记忆文件夹，默认保留本地原文。某个会话不想记，在提问里写 #不记；"
         "整个停掉：{revoke}。以前的会话没有导入；要把近 7 天的导进来，一条命令：{cmd}",
         "changed": "改动的文件（每个改之前都在旁边留了一份 *.lmemory-bak）：",
         "created": "新建的文件和文件夹：",
@@ -150,12 +150,10 @@ MSG = {
         "timer_skip_noninteractive": "Not run from an interactive terminal, so the nightly upkeep was not turned on (it needs your yes). To turn it on: {cmd}",
         "lookup_only": "Installed for lookup only: no session import, no nightly job, nothing leaves this machine.\n"
         "To have it start remembering what you and your agents decide (it asks first and says how much it sends): {cmd}",
-        "import_ask": "Import the agent sessions already on this machine? Found {sessions} sessions ({turns} turns) from {agents} "
-        "in the last 7 days. Only your questions and each turn's closing answer are kept, redacted, written to this memory folder "
-        "on this machine, and sent to no model; each night it imports the previous day too. Import? [y/N] ",
-        "distill_ask": "Also have {lane} pull out what was decided and what changed in the latest {n} sessions? It sends about "
-        "{chars} characters (redacted) and takes a few minutes; after that only the previous day, each night. Distill? [y/N] ",
-        "import_none": "No Claude Code / Codex sessions from the last 7 days on this machine; nothing to import.",
+        "import_ask": "Found {sessions} session days ({turns} turns) from {agents}, {start} to {end}. Import locally and enable future capture? Text is kept locally by default, with no model call. [y/N] ",
+        "distill_ask": "Allow {lane} to distill recent sessions and enable future distillation? Estimated session days {n}, about {chars} source characters plus prompts, tools and context sent to the model. [y/N] ",
+        "unknown": "unknown",
+        "import_none": "No sessions to import in the selected date range.",
         "import_off": "Sessions were not imported. To import them later: {cmd}",
         "import_done": "Imported {pages} session excerpt pages ({folder}){distilled}.",
         "distilled": "; {n} sessions distilled into what was decided",
@@ -166,15 +164,10 @@ MSG = {
         "mcp_desktop": "Added Lmemory to Claude Desktop's MCP settings (restart Claude Desktop to load it).",
         "mcp_app": "Added Lmemory to {app}'s MCP settings ({file}; restart {app} to load it).",
         "mcp_app_skip": "{app}'s settings file {file} is not plain JSON (comments?), so it was left alone; to connect it, add the lmemory entry under {key} by hand.",
-        "cmem_ask": "Found a claude-mem memory: {sessions} sessions, {decisions} decisions and changes ({projects} projects). Import it? "
-        "It is read only (claude-mem is not changed), redacted, written on this machine{distill}, then synced nightly. "
-        "Import? [y/N] ",
-        "cmem_distill": ", and the model sorts each project's decisions into still in force and replaced (about {chars} characters)",
-        "cmem_done": "Imported {sessions} sessions and {decisions} decisions and changes from claude-mem{distilled}.",
-        "cmem_distilled": "; {n} projects sorted into the decisions in force",
+        "cmem_ask": "Found {observations} claude-mem observations. Import locally without changing the source database? [y/N] ",
+        "cmem_done": "Imported {observations} observations from claude-mem.",
         "plugin_done": "Installed the Claude Code plugin (from this checksummed release): each session is recorded when it ends, a new one starts with this project's decisions, and a correction you type is noted on the spot.",
-        "capture_on": "From now on it keeps up by itself: {how}. Written only to this memory folder on this machine, redacted, no model "
-        "called. To keep a session out, put #nocapture in a question; to stop it: {revoke}; every page this import wrote is "
+        "capture_on": "From now on it keeps up by itself: {how}. Written only to this memory folder on this machine, with local text retained by default. To keep a session out, put #nocapture in a question; to stop it: {revoke}; every page this import wrote is "
         "listed in {ledger}, and its run number takes it back.",
         "capture_how_plugin": "each Claude Code session when it ends",
         "capture_how_live": "each turn in {apps}, as it ends",
@@ -202,7 +195,7 @@ MSG = {
         "desktop_uninstall_running": "Claude Desktop is running, so its settings file was left alone (it would write the old "
         "contents back when it quits). Quit Claude Desktop, then run {cmd}; if Lmemory was installed as an extension, "
         "remove it in Claude Desktop under Settings → Extensions.",
-        "capture_now": "From now on it keeps up by itself: {how}. Written only to this memory folder on this machine, redacted, "
+        "capture_now": "From now on it keeps up by itself: {how}. Written only to this memory folder on this machine, "
         "no model called. To keep a session out, put #nocapture in a question; to stop it: {revoke}. Past sessions were not "
         "imported; to bring in the last 7 days, one command: {cmd}",
         "changed": "Files changed (a copy of each, taken first, sits next to it as *.lmemory-bak):",
@@ -565,19 +558,36 @@ DISTILL_AT_INSTALL = 8  # 安装时只提炼最近几个会话，免得一装就
 
 
 def _rust_lmemory_bin() -> str | None:
-    """Native Rust `lmemory` binary if available (env override > workspace release > ~/.local/bin/lmemory)."""
-    candidates = [
-        os.environ.get("LMEMORY_RUST_BIN", ""),
-        str(ROOT / "target" / "release" / ("lmemory.exe" if WINDOWS else "lmemory")),
-        str(Path.home() / ".local" / "bin" / ("lmemory.exe" if WINDOWS else "lmemory")),
-    ]
-    for raw in candidates:
-        if not raw:
-            continue
-        p = Path(raw).expanduser()
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
-    return None
+    from _rust_shim import find_rust_bin
+
+    return find_rust_bin(include_path=False)
+
+
+def install_native_engine() -> str | None:
+    from _rust_shim import ensure_rust_bin
+
+    try:
+        version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+        return ensure_rust_bin(version)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"Cannot install the native Lmemory engine: {exc}", file=sys.stderr)
+        return None
+
+
+def import_options(args: argparse.Namespace, distill: bool = False) -> list[str]:
+    options = ["--all"] if args.all_history else []
+    if distill:
+        options.extend(["--distill", "--distill-max", str(DISTILL_AT_INSTALL)])
+    return options
+
+
+def import_receipt(res: subprocess.CompletedProcess) -> dict:
+    if res.returncode:
+        raise RuntimeError(f"Import failed (exit {res.returncode}): {res.stderr[-500:]}")
+    data = json.loads(res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "null")
+    if not isinstance(data, dict) or data.get("import") == "partial" or data.get("distill_failed"):
+        raise RuntimeError("Incomplete import receipt. Check the import log before retrying.")
+    return data
 
 
 def run_import(vault: Path, *extra: str) -> dict:
@@ -586,25 +596,44 @@ def run_import(vault: Path, *extra: str) -> dict:
     cmd = ([rust_bin, "--vault", str(vault), "import", *extra]
            if rust_bin else [sys.executable, str(IMPORT), "--vault", str(vault), *extra])
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3600)
+    return import_receipt(res)
+
+
+def previous_consent() -> bool | None:
+    path = state_path() / "import.json"
     try:
-        return json.loads(res.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return {}
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError("Broken import state link")
+        return None
+    if (not isinstance(state, dict) or not isinstance(state.get("consent"), bool)
+            or not isinstance(state.get("exclude_roots", []), list)
+            or not all(isinstance(root, str) for root in state.get("exclude_roots", []))):
+        raise ValueError("Invalid import.json. Existing capture settings left untouched.")
+    return state["consent"]
 
 
-def consent_from_now() -> None:
-    """Remember from now on without importing anything from before: record the same yes `import_sessions.py --consent`
-    records (the hooks only work after it), with nothing imported."""
+def consent_from_now() -> bool:
+    """Initialize once, without overwriting an existing or concurrent revocation."""
     from datetime import datetime, timezone
 
-    sys.path.insert(0, str(IMPORT.parent))
-    import import_sessions
-
-    st = import_sessions.load_state()
-    if not st.get("consent"):
-        import_sessions.save_state({**st, "consent": True, "distill": False, "overlap": st.get("overlap") or "link",
-                                    "cli": "", "exclude_roots": st.get("exclude_roots") or [], "past_imported": False,
-                                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+    known = previous_consent()
+    if known is not None:
+        return known
+    path = state_path() / "import.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps({"consent": True, "distill": False, "overlap": "link", "exclude_roots": [],
+                          "past_imported": False, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}).encode()
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(content)
+    try:
+        os.link(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    if path.read_bytes() != content:
+        raise RuntimeError("Import state verification failed")
+    return True
 
 
 def decide_import(args: argparse.Namespace, vault: Path, t: dict, lane_kind: str) -> tuple[bool, bool, bool]:
@@ -614,22 +643,23 @@ def decide_import(args: argparse.Namespace, vault: Path, t: dict, lane_kind: str
         return False, False, False
     if not (args.ask or args.import_sessions or args.import_distill):
         return False, False, False  # 默认：不导入以前的会话，只从现在起记（main 里记下同意、接上钩子）
-    preview = run_import(vault, "--dry-run")
+    preview = run_import(vault, "--dry-run", *import_options(args))
     if not preview.get("pages"):
         print(t["import_none"])
         return False, False, False
     if args.import_sessions or args.import_distill:
         return True, bool(args.import_distill and lane_kind), False
-    answer = ask_tty(t["import_ask"].format(sessions=preview["sessions"], turns=preview["turns"],
+    answer = ask_tty(t["import_ask"].format(start=preview["from"], end=preview["through"],
+                                            sessions=preview["sessions"], turns=preview["turns"],
                                             agents=" / ".join(preview.get("agents") or [])))
     if answer is None or answer.strip().lower() not in {"y", "yes", "是", "好", "导"}:
         return False, False, True
     if not lane_kind:
         return True, False, False
-    est = run_import(vault, "--dry-run", "--distill", "--distill-max", str(DISTILL_AT_INSTALL))
+    est = run_import(vault, "--dry-run", *import_options(args, True))
     lane = "your API key" if lane_kind == "key" else lane_kind
-    answer = ask_tty(t["distill_ask"].format(lane=lane, n=est.get("distilled") or DISTILL_AT_INSTALL,
-                                             chars=est.get("chars") or 0))
+    answer = ask_tty(t["distill_ask"].format(lane=lane, n=est.get("estimated_sessions", t["unknown"]),
+                                             chars=est.get("chars", t["unknown"])))
     return True, bool(answer and answer.strip().lower() in {"y", "yes", "是", "好"}), False
 
 
@@ -640,10 +670,7 @@ def run_claude_mem(vault: Path, *extra: str) -> dict:
     env = {**os.environ, "OBSIDIAN_VAULT": str(vault), "LMEMORY_NO_QUERY_LOG": "1"}
     res = subprocess.run([sys.executable, str(CLAUDE_MEM), "--vault", str(vault), *extra], env=env,
                          capture_output=True, text=True, timeout=3600)
-    try:
-        return json.loads(res.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return {}
+    return import_receipt(res)
 
 
 def offer_claude_mem(args: argparse.Namespace, vault: Path, t: dict, distill: bool) -> dict:
@@ -653,19 +680,21 @@ def offer_claude_mem(args: argparse.Namespace, vault: Path, t: dict, distill: bo
         return {}
     if not (args.ask or args.import_sessions or args.import_distill):
         return {}
-    preview = run_claude_mem(vault, "--dry-run", *(["--distill"] if distill else []))
-    if preview.get("claude_mem") != "dry-run" or not preview.get("sessions"):
+    preview = run_claude_mem(vault, "--dry-run")
+    if preview.get("claude_mem") == "missing":
+        return {}
+    if preview.get("claude_mem") != "dry-run" or "observations" not in preview:
+        raise RuntimeError("Missing claude-mem observation count in preview")
+    if not preview["observations"]:
         return {}
     if args.ask and not (args.import_sessions or args.import_distill):
-        note = t["cmem_distill"].format(chars=preview.get("chars") or 0) if distill else ""
-        answer = ask_tty(t["cmem_ask"].format(sessions=preview["sessions"], decisions=preview.get("decisions", 0),
-                                              projects=preview.get("projects", 0), distill=note))
+        answer = ask_tty(t["cmem_ask"].format(observations=preview["observations"]))
         if not answer or answer.strip().lower() not in {"y", "yes", "是", "好", "导"}:
             return {}
-    out = run_claude_mem(vault, "--consent", *(["--distill"] if distill else []))
-    n = out.get("distilled") or 0
-    print(t["cmem_done"].format(sessions=out.get("sessions", 0), decisions=out.get("decisions", 0),
-                                distilled=t["cmem_distilled"].format(n=n) if n else ""))
+    out = run_claude_mem(vault, "--consent")
+    if out.get("claude_mem") != "done":
+        raise RuntimeError("claude-mem import did not finish")
+    print(t["cmem_done"].format(observations=out["observations"]))
     return out
 
 
@@ -745,7 +774,7 @@ def app_config(app: dict) -> Path | None:
     raw = os.environ.get(env, "") or (os.environ.get("LMEMORY_CLAUDE_DESKTOP_CONFIG", "") if app["id"] == "claude-desktop" else "")
     if raw:
         return Path(raw).expanduser()
-    return app["file"]() if app["dir"]().is_dir() else None
+    return app["file"]() if app["dir"]().is_dir() or app["file"]().is_file() else None
 
 
 def claude_desktop_running() -> bool:
@@ -795,22 +824,15 @@ def claude_desktop_config() -> Path | None:
 
 
 def _is_ours_mcp_entry(entry_obj: object) -> bool:
-    """True if this MCP config entry was registered by Lmemory (either Python mcp_server.py or native Rust lmemory)."""
-    if not entry_obj:
-        return False
-    dump = json.dumps(entry_obj)
-    if "mcp_server.py" in dump:
-        return True
-    if isinstance(entry_obj, dict):
-        cmd = str(entry_obj.get("command") or "").strip().replace("\\", "/")
-        base = cmd.rsplit("/", 1)[-1].lower()
-        args = [str(a) for a in (entry_obj.get("args") or []) if isinstance(a, (str, int, float))]
-        if base in ("lmemory", "lmemory.exe") and "mcp" in args:
-            return True
-    return False
+    return host.ours(entry_obj)
 
 
-def register_app(app: dict, server: list[str], dry: bool, t: dict | None = None, vault: Path | None = None) -> bool:
+def state_path() -> Path:
+    return Path(os.environ.get("LMEMORY_STATE_DIR") or host.DEFAULT_STATE).expanduser().resolve()
+
+
+def register_app(app: dict, server: list[str], dry: bool, t: dict | None = None, vault: Path | None = None,
+                 *, bridge: list[str] | None = None, previous: Path | None = None) -> bool:
     """Add Lmemory to one app's MCP settings, keeping everything else in the file. Never touches a file it cannot
     parse, or a `lmemory` entry that is not Lmemory's mcp_server.py / Rust binary; keeps a copy of the file it changes."""
     cfg = app_config(app)
@@ -822,7 +844,7 @@ def register_app(app: dict, server: list[str], dry: bool, t: dict | None = None,
                                      "(Lmemory.mcpb) built instead" if running else f"add {app['key']}.lmemory to {cfg}"))
         return False
     if running:
-        mcpb = desktop_extension(server[0], vault)
+        mcpb = desktop_extension(sys.executable, vault)
         DESKTOP_DEFERRED["mcpb"] = str(mcpb) if mcpb else ""
         if t:
             cmd = f'{"python" if WINDOWS else "python3"} "{ROOT / "scripts" / "bootstrap.py"}" --connect claude-desktop'
@@ -840,25 +862,30 @@ def register_app(app: dict, server: list[str], dry: bool, t: dict | None = None,
     if not isinstance(data, dict) or not isinstance(data.get(app["key"], {}), dict):
         return False
     servers = data.setdefault(app["key"], {})
-    entry = app["entry"](server[0], server[1:])
     old = servers.get("lmemory")
+    if old is not None and not _is_ours_mcp_entry(old):
+        return False
+    custom = (old or {}).get("env", {})
+    if not isinstance(custom, dict):
+        return False
+    if old is not None:
+        host.validate(old, vault or Path(recorded_vault()), state_path(), bool(bridge), previous)
+    server = bridge or server
+    entry = {**app["entry"](server[0], server[1:]), **(old or {}), "command": server[0], "args": server[1:]}
+    if vault is not None and state_path() != host.DEFAULT_STATE:
+        entry["env"] = {"LMEMORY_STATE_DIR": str(state_path()), **custom}
     if old == entry:
         return True
-    if old is not None and not _is_ours_mcp_entry(old):
-        return False  # 别人的 lmemory 条目，不动
     backup(cfg)
     servers["lmemory"] = entry
-    cfg.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfg.with_name(cfg.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg)
+    _write_json(cfg, data)
     return True
 
 
-def unregister_apps(dry: bool) -> list[str]:
+def unregister_apps(dry: bool, vault: Path | None = None) -> list[str]:
     """Take our lmemory entry out of every app's MCP settings; keep the rest."""
     gone = []
-    for app in MCP_APPS:
+    for app in (*MCP_APPS, CLAUDE):
         cfg = app_config(app)
         if cfg is None or not cfg.is_file():
             continue
@@ -869,17 +896,18 @@ def unregister_apps(dry: bool) -> list[str]:
         servers = data.get(app["key"]) if isinstance(data, dict) else None
         if not isinstance(servers, dict) or not _is_ours_mcp_entry(servers.get("lmemory")):
             continue
+        if vault is not None:
+            host.validate(servers["lmemory"], vault, state_path(), host.is_bridge(servers["lmemory"]))
         if app["id"] == "claude-desktop" and claude_desktop_running():
             cmd = f'{"python" if WINDOWS else "python3"} "{ROOT / "scripts" / "bootstrap.py"}" --unregister-mcp'
+            DESKTOP_DEFERRED["uninstall"] = True
             print("HOST ACTION: " + MSG["en"]["desktop_uninstall_running"].format(cmd=cmd))
             continue
         if dry:
             print(f"would: remove {app['key']}.lmemory from {cfg}")
             continue
         servers.pop("lmemory")
-        tmp = cfg.with_name(cfg.name + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, cfg)
+        _write_json(cfg, data)
         print(f"removed: MCP server lmemory ({app['name']})")
         gone.append(app["id"])
     return gone
@@ -923,31 +951,60 @@ def hooks_config(app: dict) -> Path | None:
     raw = os.environ.get("LMEMORY_HOOKS_CONFIG_" + app["id"].upper(), "")
     if raw:
         return Path(raw).expanduser()
-    return app["file"]() if app["dir"]().is_dir() else None
+    return app["file"]() if app["dir"]().is_dir() or app["file"]().is_file() else None
 
 
 def _arg(x: str) -> str:
     if WINDOWS:
         return f'"{x}"' if " " in x else x
-    import shlex
-
     return shlex.quote(x)
 
 
-def _ours(entry, agent: str) -> bool:
-    text = json.dumps(entry, ensure_ascii=False)
-    return "lmemory_capture.py" in text and f"--agent {agent}" in text
+# A failure in a later client must not strand earlier clients on a different vault.
+HOST_WRITES: dict[Path, tuple[bytes | None, bytes]] = {}
+
+
+def replace_config(cfg: Path, content: bytes, *, track: bool = True) -> None:
+    cfg = cfg.resolve()
+    before = cfg.read_bytes() if cfg.exists() else None
+    if before == content:
+        return
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=cfg.parent, delete=False) as dest:
+        dest.write(content)
+    tmp = Path(dest.name)
+    try:
+        os.replace(tmp, cfg)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if track:
+        original = HOST_WRITES[cfg][0] if cfg in HOST_WRITES else before
+        HOST_WRITES[cfg] = (original, content)
+
+
+def rollback_hosts() -> None:
+    for cfg, (before, written) in reversed(HOST_WRITES.items()):
+        try:
+            if cfg.read_bytes() != written:
+                print(f"Concurrent change, left intact: {cfg}", file=sys.stderr)
+            elif before is None:
+                cfg.unlink()
+            else:
+                replace_config(cfg, before, track=False)
+        except OSError as exc:
+            print(f"Could not recover {cfg}: {exc}", file=sys.stderr)
+    HOST_WRITES.clear()
 
 
 def _write_json(cfg: Path, data: dict) -> None:
-    cfg.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfg.with_name(cfg.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg)
+    replace_config(cfg, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
 
 
-def _drop_ours(hooks: dict, app: dict) -> bool:
+def _drop_ours(hooks: dict, app: dict, vault: Path | None = None, previous: Path | None = None) -> bool:
     """Take Lmemory's entries out of `hooks` (Codex: inside each matcher group); True when something was removed."""
+    def owned(entry):
+        return isinstance(entry, dict) and host.owns_hook(entry.get("command"), app["id"], vault, state_path(), previous)
+
     gone = False
     for event in list(hooks):
         groups = hooks[event]
@@ -956,11 +1013,11 @@ def _drop_ours(hooks: dict, app: dict) -> bool:
         keep = []
         for g in groups:
             if app["id"] == "codex" and isinstance(g, dict) and isinstance(g.get("hooks"), list):
-                inner = [h for h in g["hooks"] if not _ours(h, "codex")]
+                inner = [h for h in g["hooks"] if not owned(h)]
                 gone |= len(inner) != len(g["hooks"])
                 if inner:
                     keep.append({**g, "hooks": inner})
-            elif _ours(g, app["id"]):
+            elif owned(g):
                 gone = True
             else:
                 keep.append(g)
@@ -988,7 +1045,8 @@ def codex_hooks_off() -> bool:
         return False
 
 
-def register_hooks(t: dict, dry: bool, apps: set[str] | None = None) -> list[str]:
+def register_hooks(t: dict, dry: bool, apps: set[str] | None = None, vault: Path | None = None,
+                   previous: Path | None = None) -> list[str]:
     """Add the turn-by-turn hooks to Codex and Cursor when they are installed, keeping every hook already there.
     Never touches a file it cannot parse; keeps a copy of a file it changes; re-running replaces only its own entries."""
     if os.environ.get("LMEMORY_NO_HOOKS") == "1":
@@ -1020,9 +1078,12 @@ def register_hooks(t: dict, dry: bool, apps: set[str] | None = None) -> list[str
         if app["id"] == "cursor":
             data.setdefault("version", 1)
         hooks = data.setdefault("hooks", {})
-        _drop_ours(hooks, app)
+        _drop_ours(hooks, app, vault, previous)
         for event, which, timeout in app["events"]:
-            cmd = " ".join(_arg(x) for x in (py, script, which, "--agent", app["id"]))
+            prefix = []
+            if vault is not None and not WINDOWS:
+                prefix = ["env", f"LMEMORY_VAULT={vault}", f"LMEMORY_STATE_DIR={state_path()}"]
+            cmd = " ".join(_arg(x) for x in (*prefix, py, script, which, "--agent", app["id"]))
             if app["id"] == "codex":
                 entry = {"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}
             else:
@@ -1038,7 +1099,7 @@ def register_hooks(t: dict, dry: bool, apps: set[str] | None = None) -> list[str
     return done
 
 
-def unregister_hooks(dry: bool) -> list[str]:
+def unregister_hooks(dry: bool, vault: Path | None = None) -> list[str]:
     """Take Lmemory's entries out of Codex's and Cursor's hooks files; keep everything else."""
     gone = []
     for app in HOOK_APPS:
@@ -1050,12 +1111,12 @@ def unregister_hooks(dry: bool) -> list[str]:
         except (OSError, ValueError):
             continue
         hooks = data.get("hooks") if isinstance(data, dict) else None
-        if not isinstance(hooks, dict) or not _drop_ours(json.loads(json.dumps(hooks)), app):
+        if not isinstance(hooks, dict) or not _drop_ours(json.loads(json.dumps(hooks)), app, vault):
             continue
         if dry:
             print(f"would: remove Lmemory's hooks from {cfg}")
             continue
-        _drop_ours(hooks, app)
+        _drop_ours(hooks, app, vault)
         _write_json(cfg, data)
         print(f"removed: Lmemory hooks ({app['name']})")
         gone.append(app["id"])
@@ -1120,51 +1181,127 @@ def uninstall_plugin(dry: bool) -> list[str]:
     return gone
 
 
-def register_mcp(t: dict, dry: bool, apps: set[str] | None = None, plugin: bool = True,
-                 vault: Path | None = None) -> list[str]:
-    """Register the MCP server with the agent CLIs that are installed (user scope). Re-running is harmless."""
+CLAUDE = {"id": "claude", "name": "Claude Code", "key": "mcpServers", "entry": _plain,
+          "dir": lambda: Path.home(), "file": lambda: Path.home() / ".claude.json"}
+
+
+def update_codex(server: list[str] | None, vault: Path, shared: bool, dry: bool, *, preview: bool = False, previous: Path | None = None) -> None:
+    cfg = codex_home() / "config.toml"
+    raw = cfg.read_text(encoding="utf-8") if cfg.is_file() else ""
+    if server is None and "lmemory" not in raw:
+        return
+    updated = host.codex_config(raw, server, vault, state_path(), shared, previous)
+    if preview or updated == raw:
+        return
+    if dry:
+        print(f"would: {'register' if server else 'remove'} Lmemory in {cfg}")
+        return
+    backup(cfg)
+    replace_config(cfg, updated.encode())
+
+
+def mcp_targets(apps: set[str] | None):
+    for app in (*MCP_APPS, CLAUDE):
+        if app is CLAUDE and not (shutil.which("claude") or app["file"]().exists()):
+            continue
+        if wanted(app["id"], apps) and app_config(app) is not None:
+            yield app
+
+
+def server_command(vault: Path) -> list[str]:
+    py = sys.executable if WINDOWS else (shutil.which("python3") or sys.executable)
+    return [py, str(skill_home() / "scripts/mcp_server.py"), "--vault", str(vault)]
+
+
+def preflight(vault: Path, apps: set[str] | None, shared: bool, *, switching: bool, hooks: bool,
+              previous: Path | None = None, node: bool = False) -> set[str]:
+    """Refuse an incompatible client before changing the default vault or any host file."""
+    required_hooks = set()
+    if switching and not (node and wanted("antigravity", apps)):
+        t3 = Path(os.environ.get("T3_DATA_DIR") or Path.home() / ".t3").expanduser()
+        for directory in [Path.home() / ".gemini/config", *(t3 / "userdata/providers/antigravity").glob("*/config")]:
+            for name in ("mcp_config.json", "hooks.json"):
+                file = directory / name
+                if file.is_file() and "lmemory" in file.read_text(encoding="utf-8"):
+                    raise ValueError(f"Switch via the multi-host installer including Antigravity: {file}")
+    if not node and os.environ.get("LMEMORY_NO_MCP") == "1":
+        if not switching:
+            return required_hooks
+        apps = set()
+    for app in mcp_targets(None if switching else apps):
+        cfg = app_config(app)
+        if not cfg.is_file():
+            continue
+        text = cfg.read_text(encoding="utf-8")
+        try:
+            data = json.loads(text) if text.strip() else {}
+        except ValueError:
+            if "lmemory" in text or switching:
+                raise
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get(app["key"], {}), dict):
+            raise ValueError(f"Incompatible MCP configuration at {cfg}")
+        old = data.get(app["key"], {}).get("lmemory")
+        if old is None:
+            continue
+        if not wanted(app["id"], apps) or (app["id"] == "claude-desktop" and claude_desktop_running()):
+            if switching:
+                raise ValueError(f"Cannot switch the vault while {cfg} is excluded or running")
+            continue
+        if node and cfg.resolve() != app["file"]().resolve():
+            raise ValueError(f"Include the custom configuration at {cfg} before switching")
+        host.validate(old, vault, state_path(), shared, previous)
+    cfg = codex_home() / "config.toml"
+    if wanted("codex", apps) and (cfg.is_file() or shutil.which("codex")):
+        update_codex([str(host.CLIENT)] if shared else server_command(vault), vault, shared, True, preview=True, previous=previous)
+    elif switching and cfg.is_file() and "lmemory" in cfg.read_text(encoding="utf-8"):
+        raise ValueError("Include Codex when switching its default vault")
+    if hooks or switching:
+        for app in HOOK_APPS:
+            cfg = hooks_config(app)
+            if cfg is None or not cfg.is_file():
+                continue
+            text = cfg.read_text(encoding="utf-8")
+            if switching and "lmemory" in text:
+                if not hooks or not wanted(app["id"], apps) or (node and cfg.resolve() != app["file"]().resolve()):
+                    raise ValueError(f"Cannot switch without updating hooks at {cfg}")
+                required_hooks.add(app["id"])
+            if hooks and wanted(app["id"], apps):
+                data = json.loads(text)
+                if (not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict)
+                        or any(not isinstance(data.get("hooks", {}).get(name, []), list) for name, *_ in app["events"])
+                        or (app["id"] == "codex" and set(data) - {"hooks", "description"})):
+                    raise ValueError(f"Incompatible hooks at {cfg}")
+                other = data.get("hooks", {})
+                _drop_ours(other, app, vault, previous)
+                if app["id"] in required_hooks:
+                    if "lmemory_capture.py" in str(other) or " agy-hook " in str(other) or " capture " in str(other):
+                        raise ValueError(f"Cannot verify all hook targets at {cfg}")
+    return required_hooks
+
+
+def register_mcp(t: dict, dry: bool, apps: set[str] | None, plugin: bool, vault: Path,
+                 bridge: list[str] | None, previous: Path | None = None) -> list[str]:
     if os.environ.get("LMEMORY_NO_MCP") == "1":
         return []
-    skill = Path(os.environ.get("LMEMORY_SKILL_HOME") or Path.home() / ".agents/skills/lmemory")
-    # python3 on PATH outlives a versioned interpreter path (a Homebrew upgrade moves python@3.x)
-    py = sys.executable if WINDOWS else (shutil.which("python3") or sys.executable)
-    server = [py, str(skill / "scripts" / "mcp_server.py")]
-    if vault is not None:
-        server.extend(["--vault", str(vault)])
+    server = server_command(vault)
     done = []
-    for cli, argv in (("claude", ["mcp", "add", "--scope", "user", "lmemory", "--"]),
-                      ("codex", ["mcp", "add", "lmemory", "--"])):
-        exe = shutil.which(cli)
-        if not exe or not wanted(cli, apps):
-            continue
-        if dry:
-            print("  " + " ".join([cli, *argv, *server]))
-            if cli == "claude" and plugin and os.environ.get("LMEMORY_NO_PLUGIN") != "1" \
-                    and (ROOT / ".claude-plugin" / "marketplace.json").is_file():
-                print(f"  claude plugin marketplace add {ROOT}   (writes extraKnownMarketplaces in ~/.claude/settings.json)")
-                print("  claude plugin install lmemory@lmemory   (enables its session hooks: SessionStart, "
-                      "UserPromptSubmit, Stop, SessionEnd)")
-            continue
-        if cli == "claude":
-            backup(Path.home() / ".claude.json")  # claude mcp add --scope user 写这里
-            probe([exe, "mcp", "remove", "--scope", "user", "lmemory"], timeout=60)
-        else:
-            backup(codex_home() / "config.toml")  # codex mcp add 写这里
-            probe([exe, "mcp", "remove", "lmemory"], timeout=60)
-        try:
-            ok = subprocess.run([exe, *argv, *server], capture_output=True, text=True, timeout=60).returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            ok = False
-        if ok:
-            done.append(cli)
-            print(t["mcp"].format(cli=cli))
-            if cli == "claude" and plugin and install_plugin(exe):
-                done.append("claude-plugin")
-                print(t["plugin_done"])
-    for app in MCP_APPS:  # 本机装了哪个就接哪个，和 claude / codex 一样不问
-        if wanted(app["id"], apps) and register_app(app, server, dry, t, vault):
+    if wanted("codex", apps) and (shutil.which("codex") or (codex_home() / "config.toml").is_file()):
+        update_codex(bridge or server, vault, bool(bridge), dry, previous=previous)
+        if not dry:
+            done.append("codex")
+            print(t["mcp"].format(cli="codex"))
+    for app in mcp_targets(apps):
+        if register_app(app, server, dry, t, vault, bridge=bridge, previous=previous):
             done.append(app["id"])
             print(t["mcp_desktop"] if app["id"] == "claude-desktop" else t["mcp_app"].format(app=app["name"], file=app_config(app)))
+    exe = shutil.which("claude")
+    if exe and plugin and wanted("claude", apps):
+        if dry:
+            print("  claude plugin install lmemory@lmemory")
+        elif "claude" in done and install_plugin(exe):
+            done.append("claude-plugin")
+            print(t["plugin_done"])
     return done
 
 
@@ -1268,6 +1405,8 @@ def set_lamp(vault: Path, on: bool) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="One-step install: vault + router + daily timer")
     ap.add_argument("--vault", default="")
+    ap.add_argument("--shared", action="store_true", default=os.environ.get("LMEMORY_SHARED") == "1",
+                    help="install or repair the macOS shared MCP service for Pi")
     ap.add_argument("--lang", choices=["zh", "en", "auto"], default="auto")
     ap.add_argument("--timer", action="store_true", help="install the nightly job without asking (you have read what it does)")
     ap.add_argument("--no-timer", action="store_true", help="do not install the nightly job, and do not ask")
@@ -1318,23 +1457,50 @@ def main() -> int:
         print(json.dumps(result))
         return 0
     if args.unregister_mcp:
+        sys.path.insert(0, str(ROOT / "extras/antigravity"))
+        from install_t3 import discover_t3_antigravity_configs, uninstall_from_config
+
+        from lmemory_home import vault_path
+        uninstall_vault = Path(args.vault or vault_path() or host.PI_VAULT).expanduser().resolve()
+        for cfg in [Path.home() / ".gemini/config", *discover_t3_antigravity_configs()]:
+            result = uninstall_from_config(cfg, dry_run=args.dry_run, vault=uninstall_vault, state=state_path())
+            for action in result["actions"]:
+                print(("would: " if args.dry_run else "removed: ") + action)
+        pi_skill = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser() / "skills/lmemory"
+        if pi_skill.is_symlink() and pi_skill.resolve() == skill_home().resolve():
+            if not args.dry_run:
+                pi_skill.unlink()
+            print(("would remove: " if args.dry_run else "removed: ") + str(pi_skill))
+        update_codex(None, uninstall_vault, False, args.dry_run)
         uninstall_plugin(args.dry_run)
-        unregister_apps(args.dry_run)
-        unregister_hooks(args.dry_run)
+        unregister_apps(args.dry_run, uninstall_vault)
+        unregister_hooks(args.dry_run, uninstall_vault)
+        if DESKTOP_DEFERRED:
+            return 1  # stop uninstall.sh before deleting a launcher that Desktop still references
+        if not args.dry_run and (host.CLIENT.exists() or host.PLIST.exists()) and not DESKTOP_DEFERRED:
+            subprocess.run([sys.executable, str(host.SERVICE), "uninstall"], check=True, timeout=90)
         return 0
     lang = system_lang() if args.lang == "auto" else args.lang
     t = MSG[lang]
+    if sys.version_info < (3, 9):
+        print(t["py_old"].format(v=platform.python_version()))
+        return 1
     if args.connect:
         app = next((a for a in MCP_APPS if a["id"] == args.connect), None)
         if app is None:
             print(f"unknown app {args.connect!r}: " + ", ".join(a["id"] for a in MCP_APPS))
             return 2
-        py = sys.executable if WINDOWS else (shutil.which("python3") or sys.executable)
-        vault = Path(args.vault).expanduser().resolve() if args.vault else None
-        server = [py, str(skill_home() / "scripts" / "mcp_server.py")]
-        if vault is not None:
-            server.extend(["--vault", str(vault)])
-        ok = register_app(app, server, args.dry_run, t, vault)
+        exe = "lmemory.exe" if WINDOWS else "lmemory"
+        engine = (_rust_lmemory_bin() or str(Path.home() / ".local/share/lmemory/bin" / exe)) if args.dry_run else install_native_engine()
+        if not engine:
+            return 1
+        raw_vault = args.vault or recorded_vault()
+        vault = Path(raw_vault).expanduser().resolve() if raw_vault else None
+        server = [engine, *(["--vault", str(vault)] if vault is not None else []), "mcp"]
+        target = vault or Path(recorded_vault() or (host.PI_VAULT if args.shared else "."))
+        preflight(target, {args.connect}, args.shared or host.requested(), switching=False, hooks=False)
+        client = host.bridge(target, engine, dry=args.dry_run, install=args.shared)
+        ok = register_app(app, server, args.dry_run, t, vault, bridge=client)
         if ok:
             print((t["mcp_desktop"] if app["id"] == "claude-desktop" else t["mcp_app"].format(app=app["name"], file=app_config(app)))
                   + "".join(f"\n  {p}" for p in CHANGED))
@@ -1350,10 +1516,25 @@ def main() -> int:
         if apps is not None and "cursor" not in apps:
             os.environ["LMEMORY_NO_CURSOR_RULES"] = "1"
         os.environ["LMEMORY_NO_PLUGIN"] = "1"
-    if sys.version_info < (3, 9):
-        print(t["py_old"].format(v=platform.python_version()))
+    from lmemory_home import vault_file
+    shared = args.shared or host.requested()
+    default = host.PI_VAULT if shared else default_vault(lang)
+    vault = Path(args.vault or os.environ.get("LMEMORY_VAULT") or os.environ.get("OBSIDIAN_VAULT") or recorded_vault() or default).expanduser().resolve()
+    recorded = vault_file().read_text(encoding="utf-8").strip() if vault_file().is_file() else ""
+    switching = bool(not args.minimal and recorded and Path(recorded).expanduser().resolve() != vault)
+    previous = Path(recorded).expanduser().resolve() if switching and args.vault else None
+    import_enabled = not args.no_import and os.environ.get("LMEMORY_NO_IMPORT") != "1"
+    consent = previous_consent() if import_enabled else None
+    capture_only = import_enabled and not (args.ask or args.import_sessions or args.import_distill) and consent is not False
+    hooks_enabled = import_enabled and os.environ.get("LMEMORY_NO_HOOKS") != "1"
+    can_hook = hooks_enabled and (capture_only or consent is True or (
+        not args.dry_run and (args.ask or args.import_sessions or args.import_distill)))
+    required_hooks = preflight(vault, apps, shared, switching=switching, hooks=can_hook, previous=previous)
+    client = host.bridge(vault, _rust_lmemory_bin() or "lmemory", dry=args.dry_run or args.shared, install=args.shared)
+    engine = "lmemory" if args.dry_run else install_native_engine()
+    if not engine:
         return 1
-    vault = Path(args.vault or os.environ.get("LMEMORY_VAULT") or os.environ.get("OBSIDIAN_VAULT") or recorded_vault() or default_vault(lang)).expanduser().resolve()
+    os.environ["LMEMORY_VAULT"] = os.environ["OBSIDIAN_VAULT"] = str(vault)
     os.environ.pop("LMEMORY_ZONES", None)  # 安装使用目标库自己的映射，查询才允许显式覆盖
     state = vault_state(vault)
     template = template_for(lang)
@@ -1363,6 +1544,8 @@ def main() -> int:
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 1
+    if shared and not args.dry_run:
+        client = host.bridge(vault, engine, install=args.shared)
     planned = layout_for(vault, lang)
     if args.dry_run and planned is not None and not (vault / zones.ZONES_FILE).is_file():
         # 预演时库还没建：打出来的路径按它将要用的名字（英文库是 90 System/…），不按默认的中文名
@@ -1380,8 +1563,8 @@ def main() -> int:
     if rc != 0:
         return rc
     if args.dry_run:
-        register_mcp(t, True, apps, not args.minimal, vault if args.minimal else None)
-        if not args.no_import:
+        register_mcp(t, True, apps, not args.minimal, vault, client, previous)
+        if can_hook:
             register_hooks(t, True, apps)
         print("  nightly job: " + ("yes (--timer)" if args.timer else "no (--no-timer)" if args.no_timer
                                    else "asks first (--ask)" if args.ask else "no (--ask to be asked)"))
@@ -1393,16 +1576,13 @@ def main() -> int:
                                         else "no (existing vault)"))
         return 0
     sys.path.insert(0, str(ROOT / "skill/lmemory/scripts"))
-    from lmemory_home import remember, vault_file
 
     if state == "new":
         CREATED.append(f"{vault}{os.sep} ({len(added)} files)")
     CREATED.append(f"{skill_home()}{os.sep}" + (" (replaced: upgrade)" if had_skill else ""))
     if os.environ.get("LMEMORY_NO_CURSOR_RULES") != "1":
         CREATED.extend(f"{f}" + (" (replaced)" if had else "") for f, had in zip(rule_files, had_rules))
-    if not args.minimal or not vault_file().is_file():
-        CREATED.append(str(remember(vault)))
-    mcp = register_mcp(t, False, apps, not args.minimal, vault if args.minimal else None)
+
     os.environ.pop("LMEMORY_NO_TIMER", None)
     timer, asked = decide_timer(args, vault, t)
     if not timer and not args.no_timer and legacy_timer():
@@ -1411,6 +1591,7 @@ def main() -> int:
     if timer:
         rc = install_windows(vault, False, True) if WINDOWS else install_posix(vault, False)
         if rc != 0:
+            rollback_hosts()
             return rc
         timer = timer_took(t)
     elif args.ask:
@@ -1421,18 +1602,18 @@ def main() -> int:
         keys = os.environ.get("LMEMORY_KEYS_ENV") or str(Path.home() / ".dsh-lmemory-keys.env")
         print(f"{t['model_ok']}: {lane}" if lane else t["model_none"].format(keys=keys))
     lane_kind = "" if not lane else ("key" if lane == "API key" else lane.split(" ")[0])
-    capture_only = not (args.no_import or os.environ.get("LMEMORY_NO_IMPORT") == "1" or args.ask or args.import_sessions
-                        or args.import_distill)
     do_import, do_distill, tell_later = decide_import(args, vault, t, lane_kind)
+    if required_hooks and not (do_import or capture_only or consent is True):
+        raise ValueError("Cannot switch the vault without updating existing capture hooks")
+    mcp = register_mcp(t, False, apps, not args.minimal, vault, client, previous)
     imported = {}
     hooked: list[str] = []
     if do_import:
-        extra = ["--consent"] + (["--all"] if args.all_history else []) + (
-            ["--distill", "--distill-max", str(DISTILL_AT_INSTALL)] if do_distill else [])
+        extra = ["--consent", *import_options(args, do_distill)]
         if do_distill:
             print(t["distilling"])
         imported = run_import(vault, *extra)
-        hooked = register_hooks(t, False, apps) if capture_consented() else []
+        hooked = register_hooks(t, False, apps, vault, previous) if capture_consented() else []
         n = imported.get("distilled") or 0
         if imported.get("pages"):
             print(t["import_done"].format(pages=imported.get("pages", 0), folder=zones.real(vault, "05 时间日志/会话摘录"),
@@ -1445,8 +1626,9 @@ def main() -> int:
                                      revoke=f'{py} "{IMPORT}" --revoke',
                                      ledger=zones.real(vault, "90 系统文件/自动化/记忆变更记录.md")))
     elif capture_only:
-        consent_from_now()
-        hooked = register_hooks(t, False, apps)
+        if not consent_from_now():
+            raise RuntimeError("Capture consent was revoked during setup")
+        hooked = register_hooks(t, False, apps, vault, previous)
         py = "python" if WINDOWS else "python3"
         live = (["Claude Code"] if "claude-plugin" in mcp else []) + [a["name"] for a in HOOK_APPS if a["id"] in hooked]
         how = ([t["capture_how_live"].format(apps=(" / " if lang == "en" else "、").join(live))] if live else []) + (
@@ -1457,9 +1639,15 @@ def main() -> int:
     elif tell_later:
         cmd = f"{'python' if WINDOWS else 'python3'} \"{IMPORT}\" --consent --vault \"{vault}\""
         print(t["import_off"].format(cmd=cmd))
-    if not args.minimal and not do_import and not capture_only and capture_consented():
-        hooked = register_hooks(t, False, apps)  # 升级：以前同意过导入，钩子照样接上（换成这一版的路径）
+    if not args.no_import and os.environ.get("LMEMORY_NO_IMPORT") != "1" and not do_import and not capture_only and capture_consented():
+        hooked = register_hooks(t, False, apps, vault, previous)  # 升级：以前同意过导入，钩子照样接上（换成这一版的路径）
+    if required_hooks.difference(hooked):
+        raise RuntimeError("Existing hooks were not updated. Restoring the previous registration.")
     cmem = {} if args.minimal else offer_claude_mem(args, vault, t, do_distill)
+    if not args.minimal or not vault_file().is_file():
+        replace_config(vault_file(), (str(vault) + "\n").encode())
+        CREATED.append(str(vault_file()))
+    HOST_WRITES.clear()
     if not args.minimal:
         set_lamp(vault, timer or remembering_timer())
     if args.minimal:
@@ -1485,11 +1673,16 @@ def main() -> int:
             print(t["obsidian_skip"].format(vault=vault))
     print(json.dumps({"vault": str(vault), "lang": lang, "state": state, "added": len(added), "model": lane or None,
                       "timer": timer, "imported": imported.get("pages", 0), "distilled": imported.get("distilled", 0),
-                      "claude_mem": cmem.get("sessions", 0),
+                      "claude_mem": cmem.get("observations", 0),
                       "mcp": mcp, "hooks": hooked, "claude_desktop_extension": DESKTOP_DEFERRED.get("mcpb")},
                      ensure_ascii=False))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        rollback_hosts()
+        print(f"Lmemory setup failed: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc

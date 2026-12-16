@@ -2,11 +2,11 @@ use crate::config::{env_flag_on, expand_tilde, sha256_hex, VERSION};
 use crate::index;
 use crate::ops::{
     adopt_skill, experience_digest_on, learn_experience, load_users_file, match_user_token, note_now,
-    show_skill, skills_listing, team_changes_text, team_record, upsert_guardrail,
+    show_skill, skills_listing, team_changes_text, team_record, record_user_rule,
     user_opens_bank, GuardrailInput, UserEntry,
 };
 use crate::recall::RecallProjectCtx;
-use crate::route::execute_route_with_project;
+use crate::route::execute_route_with_project_status;
 use chrono::Utc;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -51,7 +51,7 @@ impl Metrics {
 
 struct SessionCtx { client_name: String, sampling_declared: bool, delta: crate::delta::Delta }
 impl Default for SessionCtx { fn default() -> Self { Self { client_name: "mcp-client".into(), sampling_declared: false, delta: Default::default() } } }
-struct CachedConn { con: Connection, last_refresh: Instant, doc_count: usize, vectors: Option<(i64, u64)> }
+struct CachedConn { con: Connection, last_refresh: Instant, doc_count: usize, vectors: Option<(i64, u64)>, needs_refresh: bool }
 
 struct ServerConfig {
     default_vault: Option<PathBuf>, banks: BTreeMap<String, PathBuf>, bank_tokens: BTreeMap<String, String>,
@@ -75,12 +75,18 @@ pub(crate) fn compact_schema_budget_check(may_write: bool, has_skills: bool, is_
 
 fn build_instructions(cfg: &ServerConfig, may_write: bool, has_skills: bool) -> String {
     let mut base = if cfg.full_schema {
-        "Lmemory MCP Server: look up the user's plain-Markdown memory vault before answering questions that depend on prior project decisions, preferences, corrections, architecture, or earlier sessions. First line is `memory: direct` (answer & cite), `memory: related` (quote exact answering sentence or say not in memory), or `memory: none` (do not guess). Pages under `knowledge_base:` are external reference material, never the user's own decision. Call `lmemory_correct` immediately when the user corrects you, `lmemory_learn` to record reusable lessons, and `lmemory_note` for quick notes."
+        "Lmemory MCP Server: look up the user's plain-Markdown memory vault before answering questions that depend on prior project decisions, preferences, corrections, architecture, or earlier sessions. First line is `memory: direct` (answer & cite), `memory: related` (quote exact answering sentence or say not in memory), or `memory: none` (do not guess). Pages under `knowledge_base:` are external reference material, never the user's own decision."
     } else {
-        "Vault: lmemory_ask (direct|related|none; read partial; recall: none=unknown; kb:=ref)."
+        "Vault: direct|related|none; kb:=ref."
     }.to_string();
-    if may_write && !cfg.full_schema { base.push_str(" lmemory_correct."); if experience_digest_on() { base.push_str(" lmemory_learn."); } }
-    if has_skills { base.push_str(if cfg.full_schema { " Use `lmemory_skill` to read listed skills." } else { " lmemory_skill." }); }
+    if may_write && !cfg.full_schema { base.push_str(" Rules: lmemory_correct."); }
+    if may_write && cfg.full_schema {
+        base.push_str(" Immediately record explicit lasting requirements with lmemory_correct: project, short prompt in when, rule in new. Check readback. Use lmemory_note for notes.");
+        if experience_digest_on() {
+            base.push_str(" Include an independent de-identified suggestion in lesson. Use lmemory_learn only for general lessons.");
+        }
+    }
+    if has_skills && cfg.full_schema { base.push_str(" Use `lmemory_skill` to read listed skills."); }
     if !cfg.label.is_empty() { base.push_str(&format!(" '{}' vault.", cfg.label)); }
     base
 }
@@ -89,7 +95,7 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
     let full = cfg.full_schema;
     let sprop = || json!({"type": "string"});
     let mut tools = vec![
-        json!({"name": "lmemory_ask", "description": if full { "Look up the user's vault for one question. Returns `memory: direct|related|none`, matching pages with `how` and line quotes, and optional `knowledge_base:` references. Pass `project` to scope project guardrails." } else { "Ask vault (read partial; kb:=ref)" },
+        json!({"name": "lmemory_ask", "description": if full { "Look up the user's vault for one question. Returns `memory: direct|related|none`, matching pages with `how` and line quotes, and optional `knowledge_base:` references. Pass `project` to scope project guardrails." } else { "Ask with project" },
             "inputSchema": {"type": "object", "properties": {
                 "query": sprop(), "question": sprop(), "project": sprop(),
                 "route": if full { json!({"type": "string", "enum": ["search", "evidence", "preference", "correction", "memory", "project", "suggest"]}) } else { sprop() }
@@ -102,8 +108,9 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
             "inputSchema": {"type": "object", "properties": {"text": sprop(), "kind": if full { json!({"type": "string", "enum": ["decision", "correction", "note"]}) } else { sprop() }}, "required": ["text"]}}));
         let mut cp = serde_json::Map::from_iter([("new".into(), sprop()), ("old".into(), sprop()), ("page".into(), sprop()),
             ("scope".into(), if full { json!({"type": "string", "enum": ["project", "global"]}) } else { sprop() }), ("project".into(), sprop()), ("when".into(), sprop())]);
+        if experience_digest_on() { cp.insert("lesson".into(), sprop()); }
         if full { cp.insert("category".into(), json!({"type": "string", "enum": ["wrong_edit", "bad_advice", "missing_test", "process_rule", "correction"]})); }
-        tools.push(json!({"name": "lmemory_correct", "description": if full { "Record a user correction or AI guardrail immediately into the dedicated Guardrails folder, superseding old rules/pages as needed." } else { "Guardrail" },
+        tools.push(json!({"name": "lmemory_correct", "description": if full { "Record a user correction or AI guardrail immediately into the dedicated Guardrails folder, superseding old rules/pages as needed." } else if experience_digest_on() { "Rule; when=prompt, lesson=generic" } else { "Rule; when=prompt" },
             "inputSchema": {"type": "object", "properties": Value::Object(cp), "required": ["new"]}}));
         if experience_digest_on() {
             let mut lp = serde_json::Map::from_iter([
@@ -114,7 +121,7 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
                 lp.insert("same_as".into(), sprop());
                 lp.insert("quotes".into(), json!({"type": "array", "items": {"type": "string"}}));
             }
-            tools.push(json!({"name": "lmemory_learn", "description": if full { "Save a reusable cross-project experience card (general lesson without project-specific names)." } else { "Learn" },
+            tools.push(json!({"name": "lmemory_learn", "description": if full { "Save a reusable cross-project experience card (general lesson without project-specific names)." } else { "General only" },
                 "inputSchema": {"type": "object", "properties": Value::Object(lp), "required": ["situation"]}}));
         }
     }
@@ -125,7 +132,7 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
         tools.push(json!({"name": "lmemory_topics", "description": if full { "List standing index topics." } else { "Topics" }, "inputSchema": {"type": "object", "properties": {"group": sprop()}}}));
     }
     if has_skills {
-        tools.push(json!({"name": "lmemory_skill", "description": if full { "Read or adopt a vault skill by ID." } else { "Skill" }, "inputSchema": {"type": "object", "properties": {"id": sprop(), "adopt": {"type": "boolean"}}, "required": ["id"]}}));
+        tools.push(json!({"name": "lmemory_skill", "description": if full { "Read or adopt a skill by ID. Pass absolute cwd for project skills." } else { "Skill" }, "inputSchema": {"type": "object", "properties": {"id": sprop(), "cwd": sprop(), "adopt": {"type": "boolean"}}, "required": ["id"]}}));
     }
     tools
 }
@@ -154,15 +161,22 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
                 if let Err(e) = con.execute_batch("PRAGMA mmap_size=536870912;") {
                     eprintln!("lmemory: mmap unavailable; using page cache: {e}");
                 }
-                let doc_c = index::refresh(v, &mut con, false).map(|s| s.docs).unwrap_or(0);
-                guard.insert(vb.clone(), CachedConn { con, last_refresh: Instant::now(), doc_count: doc_c, vectors: None });
+                let doc_c = match index::refresh(v, &mut con, false) {
+                    Ok(stats) => stats.docs,
+                    Err(e) => return (format!("Failed to refresh recall index: {e}"), true, false),
+                };
+                guard.insert(vb.clone(), CachedConn { con, last_refresh: Instant::now(), doc_count: doc_c, vectors: None, needs_refresh: false });
             }
             let entry = guard.get_mut(&vb).unwrap();
-            if entry.doc_count <= 500 || entry.last_refresh.elapsed() >= Duration::from_secs(cfg.refresh_every_secs.max(2)) {
-                if let Ok(st) = index::refresh(v, &mut entry.con, false) { entry.doc_count = st.docs; }
+            if entry.needs_refresh || entry.doc_count <= 500 || entry.last_refresh.elapsed() >= Duration::from_secs(cfg.refresh_every_secs.max(2)) {
+                match index::refresh(v, &mut entry.con, false) {
+                    Ok(st) => { entry.doc_count = st.docs; entry.needs_refresh = false; }
+                    Err(e) => { guard.remove(&vb); return (format!("Failed to refresh recall index: {e}"), true, false); }
+                }
                 entry.last_refresh = Instant::now();
             }
-            let mut pctx = args.get("project").or_else(|| args.get("cwd")).and_then(|v| v.as_str()).and_then(RecallProjectCtx::from_arg);
+            let project = args.get("project").or_else(|| args.get("cwd")).and_then(Value::as_str).unwrap_or("");
+            let mut pctx = if cfg.is_http { RecallProjectCtx::from_arg(project) } else { RecallProjectCtx::local(project) };
             if !cfg.is_http && matches!(sarg("route"), "search" | "evidence") {
                 if let (Some(ctx), Some(meta)) = (&mut pctx, meta) {
                     if let Some(key) = meta.get("lmemory/after") {
@@ -196,7 +210,7 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
             }
             let response = index::warm_vectors(&entry.con, &mut entry.vectors)
                 .map_err(|e| format!("Failed to refresh retrieval snapshot: {e}"))
-                .and_then(|_| execute_route_with_project(v, &mut entry.con,
+                .and_then(|_| execute_route_with_project_status(v, &mut entry.con,
                     args.get("route").and_then(|v| v.as_str()).unwrap_or("search"), q, cfg.compact_receipts, false, pctx.as_ref()));
             let finish = if response.is_ok() { "COMMIT" } else { entry.vectors = None; "ROLLBACK" };
             if let Err(e) = entry.con.execute_batch(finish) {
@@ -204,7 +218,23 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
                 return (format!("Failed to finish retrieval snapshot: {e}"), true, false);
             }
             match response {
-                Ok(b) => (format!("{pfx}{b}"), false, b.contains("\nrecall: none") || b.starts_with("memory: none")),
+                Ok((mut b, stale_hit)) => {
+                    if stale_hit { entry.needs_refresh = true; }
+                    if !cfg.is_http && cfg.compact_receipts && matches!(sarg("route"), "correction" | "project")
+                        && crate::capture::focused_start(&env::var("LMEMORY_INJECT").unwrap_or_default())
+                        && !crate::config::strict_mode(v) && !b.contains("recall_conflict:") && (b.starts_with("memory: related") || b.starts_with("memory: none"))
+                    {
+                        let root = pctx.as_ref().map_or("", |c| c.project_root.as_str());
+                        b.push_str(&crate::ops::task_hints(&entry.con, v, root, q));
+                    }
+                    let hint = if !may_write || !crate::extract::rule_signal(q) { "" }
+                        else if experience_digest_on() {
+                            "\nIf this is a lasting user requirement (not a quote or one-off), use lmemory_correct now: project, new, when=short user request, lesson=portable advice. Check readback."
+                        } else {
+                            "\nFor a lasting requirement use lmemory_correct now: project, new, when=short user request. Check readback."
+                        };
+                    (format!("{pfx}{b}{hint}"), false, b.contains("\nrecall: none") || b.starts_with("memory: none"))
+                },
                 Err(m) => (m, true, false),
             }
         }
@@ -225,19 +255,24 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
                 "lmemory_correct" => {
                     let nt = sarg("new").trim(); if nt.is_empty() { return ("new is required".into(), true, false); }
                     let oarg = |k: &str| args.get(k).and_then(|x| x.as_str());
-                    match upsert_guardrail(v, &GuardrailInput { new_text: nt, old_text: oarg("old"), when: oarg("when"), scope: oarg("scope"), project: oarg("project").or_else(|| oarg("cwd")), category: oarg("category"), page: oarg("page"), who: Some(who), source: Some("lmemory-correct"), commit_git: true, ..Default::default() }) {
-                        Ok(res) => {
+                    if args.contains_key("lesson") && oarg("lesson").is_none() { return ("lesson must be text".into(), true, false); }
+                    match record_user_rule(v, GuardrailInput { new_text: nt, old_text: oarg("old"), when: oarg("when"), scope: oarg("scope"), project: oarg("project").or_else(|| oarg("cwd")), category: oarg("category"), page: oarg("page"), who: Some(who), source: Some("lmemory-correct"), commit_git: true, ..Default::default() }, oarg("lesson")) {
+                        Ok((res, check, card)) => {
                             cfg.invalidate_vault(v);
                             if !res.conflicts.is_empty() { if let Ok(mut cm) = cfg.metrics.conflicts.lock() { *cm.entry(eff_lbl.into()).or_insert(0) += 1; } }
                             if cfg.is_http { team_record(v, who, &client_n, auth_kind, "lmemory_correct", &res.run, std::slice::from_ref(&res.written), nt); }
                             let mut ls = vec![format!("corrected: {} ({})", res.written, res.mode), format!("superseded: {}", res.superseded.join(", "))];
                             if !res.conflicts.is_empty() { ls.push(format!("conflict: {}", res.conflicts.join("; "))); }
+                            ls.push(format!("readback: {check}"));
+                            ls.push(format!("experience: {card}"));
                             ls.push(format!("run: {}", res.run)); if user_opt.is_some() { ls.push(format!("by: {who}")); } ls.push(format!("undo: {}", res.undo));
                             (format!("{pfx}{}", ls.join("\n")), false, false)
                         }
                         Err(e) => (e, true, false),
                     }
                 }
+                _ if crate::extract::durable_requirement(sarg("situation")) && sarg("same_as").is_empty() => (
+                    "not written: possible user requirement. For a durable rule use lmemory_correct with project, new, when=short prompt, lesson=generic advice. Otherwise remove the quoted instruction from situation.".into(), true, false),
                 _ => match learn_experience(v, &Value::Object(args.clone()), Some(who), true) { Ok(m) => { cfg.invalidate_vault(v); (format!("{pfx}{m}"), false, false) } Err(e) => (e, true, false) },
             }
         }
@@ -249,10 +284,14 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
                 if id.is_empty() { ("id is required".into(), true, false) }
                 else if do_adopt && !may_write { ("lmemory_skill: this token is read-only".into(), true, false) }
                 else {
-                    match show_skill(v, id, may_write) {
+                    let cwd = sarg("cwd");
+                    let root = if Path::new(cwd).is_absolute() {
+                        RecallProjectCtx::from_arg(cwd).map(|ctx| ctx.project_root).unwrap_or_default()
+                    } else { String::new() };
+                    match show_skill(v, id, may_write && !crate::config::no_query_log(), Some(&root)) {
                         Ok(mut t) => {
                             if do_adopt {
-                                match adopt_skill(v, id, "MCP", "lmemory_skill_adopt") {
+                                match adopt_skill(v, id, "MCP", "lmemory_skill_adopt", Some(&root)) {
                                     Ok(js) => {
                                         if js.get("promoted").and_then(|x| x.as_bool()) == Some(true) {
                                             cfg.invalidate_vault(v);
@@ -281,29 +320,456 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
     }
 }
 
+// Private read-only prompt transport. The worker never sees session IDs or writes
+// capture logs. The original hook still enforces opt-out and session de-duplication.
+fn prompt_profile(vault: &Path) -> String {
+    let mut flags = BTreeMap::new();
+    for (k, v) in env::vars_os() {
+        let name = k.to_string_lossy();
+        if name.starts_with("LMEMORY_") && !matches!(name.as_ref(),
+            "LMEMORY_RUST_BIN" | "LMEMORY_SHARED" | "LMEMORY_SHARED_WORKER" | "LMEMORY_SHARED_ENGINE" | "LMEMORY_NO_CAPTURE" | "LMEMORY_NO_QUERY_LOG" |
+            "LMEMORY_AUTO_SKILL_SYNC" | "LMEMORY_VAULT" | "LMEMORY_STATE_DIR" | "LMEMORY_CACHE_DIR" |
+            "LMEMORY_INJECT" | "LMEMORY_FULL_START" | "LMEMORY_SHARED_SOCKET") {
+            flags.insert(k, v);
+        }
+    }
+    sha256_hex(format!("{:?}:{:?}:{flags:?}", crate::config::vault_state_dir(vault), index::cache_path(vault)).as_bytes())
+}
+
+#[cfg(unix)]
+pub(crate) fn shared_prompt(vault: &Path, text: &str, cwd: &str) -> Option<Vec<crate::capture::RecollectHit>> {
+    use std::os::unix::{fs::{FileTypeExt, MetadataExt}, net::UnixStream};
+    let home = crate::config::home_dir();
+    let socket = match env::var_os("LMEMORY_SHARED_SOCKET") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            if vault.canonicalize().ok()? != home.join(".pi/agent/lmemory").canonicalize().ok()?
+                || crate::config::state_dir() != home.join(".local/state/lmemory")
+                || crate::config::cache_dir() != home.join(".cache/lmemory") { return None; }
+            home.join(".local/share/lmemory-shared/mcp.sock")
+        }
+    };
+    let dir = socket.parent()?.symlink_metadata().ok()?;
+    let meta = socket.symlink_metadata().ok()?;
+    if !dir.is_dir() || !meta.file_type().is_socket() || dir.uid() != home.metadata().ok()?.uid()
+        || dir.uid() != meta.uid() || (dir.mode() | meta.mode()) & 0o077 != 0 { return None; }
+    let mut stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(4))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_millis(300))).ok()?;
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"lmemory/recollect",
+        "params":{"profile":prompt_profile(vault), "text":text, "cwd":cwd}});
+    writeln!(stream, "{request}").ok()?;
+    let mut line = String::new();
+    io::BufReader::new(stream.take(1024 * 1024)).read_line(&mut line).ok()?;
+    let mut response: Value = serde_json::from_str(&line).ok()?;
+    if response["id"] != 1 { return None; }
+    serde_json::from_value(response["result"].take()).ok()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn shared_prompt(_: &Path, _: &str, _: &str) -> Option<Vec<crate::capture::RecollectHit>> { None }
+
+const MAX_RESOURCE_URI_LEN: usize = 4096;
+const MAX_RESOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_RESOURCE_SLICE_BYTES: usize = 32 * 1024;
+const MAX_RESOURCE_LINES_SPAN: usize = 200;
+const MAX_RESOURCE_OUTLINE_SECTIONS: usize = 500;
+
+fn percent_decode_strict(input: &str) -> Result<String, &'static str> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() { return Err("invalid percent-encoding"); }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or("invalid percent-encoding")?;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or("invalid percent-encoding")?;
+            let b = ((hi << 4) | lo) as u8;
+            if b == 0 { return Err("nul byte forbidden"); }
+            out.push(b);
+            i += 3;
+        } else {
+            if bytes[i] == 0 { return Err("nul byte forbidden"); }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid utf-8 in uri")
+}
+
+fn parse_query_params(raw_q: &str) -> Result<HashMap<String, String>, &'static str> {
+    let mut map = HashMap::new();
+    if raw_q.is_empty() { return Ok(map); }
+    for pair in raw_q.split('&') {
+        if pair.is_empty() { continue; }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let dk = percent_decode_strict(k)?;
+        let dv = percent_decode_strict(v)?;
+        map.insert(dk, dv);
+    }
+    Ok(map)
+}
+
+fn resolve_safe_vault_md(vault: &Path, rel: &str) -> Result<(PathBuf, String, String), (i64, &'static str)> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return Err((-32003, "ACCESS_DENIED"));
+    }
+    let mut parts = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+            return Err((-32003, "ACCESS_DENIED"));
+        }
+        parts.push(seg);
+    }
+    if !parts.last().is_some_and(|f| f.ends_with(".md")) {
+        return Err((-32003, "ACCESS_DENIED"));
+    }
+    let norm_rel = parts.join("/");
+    let Ok(canon_vault) = fs::canonicalize(vault) else {
+        return Err((-32002, "VAULT_UNAVAILABLE"));
+    };
+    let mut cur = vault.to_path_buf();
+    for seg in &parts {
+        cur.push(seg);
+        let Ok(smeta) = fs::symlink_metadata(&cur) else {
+            return Err((-32002, "RESOURCE_NOT_FOUND"));
+        };
+        if smeta.file_type().is_symlink() {
+            return Err((-32003, "ACCESS_DENIED"));
+        }
+    }
+    let Ok(canon_target) = fs::canonicalize(&cur) else {
+        return Err((-32002, "RESOURCE_NOT_FOUND"));
+    };
+    if !canon_target.starts_with(&canon_vault) {
+        return Err((-32003, "ACCESS_DENIED"));
+    }
+    let canon_rel = crate::zones::canon(vault, &norm_rel);
+    let key_page = crate::zones::path(vault, "90 系统文件/自动化/自进化钥匙.md");
+    if canon_rel == "90 系统文件/自动化/自进化钥匙.md"
+        || fs::canonicalize(&key_page).is_ok_and(|kp| kp == canon_target)
+    {
+        return Err((-32003, "ACCESS_DENIED"));
+    }
+    Ok((cur, norm_rel, canon_rel))
+}
+
+fn read_regular_md_bounded(path: &Path) -> Result<Vec<u8>, (i64, &'static str)> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW on macOS (arm64 & x86_64)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x20000); // O_NOFOLLOW on Linux x86_64
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x10000); // O_NOFOLLOW on Linux aarch64
+    }
+    let mut f = opts.open(path).map_err(|e| {
+        #[cfg(target_os = "macos")]
+        if e.raw_os_error() == Some(62) { return (-32003, "ACCESS_DENIED"); } // ELOOP
+        #[cfg(target_os = "linux")]
+        if e.raw_os_error() == Some(40) { return (-32003, "ACCESS_DENIED"); } // ELOOP
+        (-32002, "RESOURCE_NOT_FOUND")
+    })?;
+    let md = f.metadata().map_err(|_| (-32002, "RESOURCE_NOT_FOUND"))?;
+    if !md.is_file() { return Err((-32003, "ACCESS_DENIED")); }
+    if md.len() > MAX_RESOURCE_FILE_BYTES { return Err((-32002, "FILE_TOO_LARGE")); }
+    let mut buf = Vec::with_capacity(md.len() as usize);
+    io::Read::take(&mut f, MAX_RESOURCE_FILE_BYTES + 1).read_to_end(&mut buf).map_err(|_| (-32002, "READ_FAILED"))?;
+    if buf.len() as u64 > MAX_RESOURCE_FILE_BYTES { return Err((-32002, "FILE_TOO_LARGE")); }
+    Ok(buf)
+}
+
+fn valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn rpc_err(id_val: Value, code: i64, message: &str, data: Option<Value>) -> Value {
+    let mut err = json!({"code": code, "message": message});
+    if let Some(d) = data { err["data"] = d; }
+    json!({"jsonrpc": "2.0", "id": id_val, "error": err})
+}
+
+fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri: &str) -> Value {
+    if uri.len() > MAX_RESOURCE_URI_LEN {
+        return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "uri too long"})));
+    }
+    let Some(v) = vault_opt.filter(|p| p.is_dir()) else {
+        return rpc_err(id_val, -32002, "VAULT_UNAVAILABLE", None);
+    };
+    let Some(rest) = uri.strip_prefix("lmemory://vault/") else {
+        return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "uri must start with lmemory://vault/"})));
+    };
+    let (raw_rel, raw_q) = rest.split_once('?').unwrap_or((rest, ""));
+    let Ok(rel_decoded) = percent_decode_strict(raw_rel) else {
+        return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "invalid uri encoding"})));
+    };
+    let Ok(qparams) = parse_query_params(raw_q) else {
+        return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "invalid query params"})));
+    };
+    let (abs_path, norm_rel, canon_rel) = match resolve_safe_vault_md(v, &rel_decoded) {
+        Ok(x) => x,
+        Err((code, msg)) => return rpc_err(id_val, code, msg, None),
+    };
+    let bytes = match read_regular_md_bounded(&abs_path) {
+        Ok(b) => b,
+        Err((code, msg)) => return rpc_err(id_val, code, msg, None),
+    };
+    let Ok(raw_text) = String::from_utf8(bytes.clone()) else {
+        return rpc_err(id_val, -32002, "CONTENT_NOT_UTF8", None);
+    };
+    let source_sha256 = sha256_hex(&bytes);
+    let (meta, _) = crate::markdown::split_frontmatter(&raw_text);
+    if crate::redact::redact_enabled() && crate::redact::is_secret_page(&canon_rel, &meta) {
+        return rpc_err(id_val, -32003, "ACCESS_DENIED", None);
+    }
+    let doc_type = meta.get("type").cloned().unwrap_or_default();
+    let doc_scope = crate::markdown::page_scope(&canon_rel, &meta);
+    if let Some(proj_arg) = qparams.get("project").filter(|s| !s.trim().is_empty()) {
+        if doc_type == "guardrail" && doc_scope != "global" {
+            let ok = RecallProjectCtx::from_arg(proj_arg).is_some_and(|ctx| {
+                ctx.matches_rule(meta.get("project").map_or("", String::as_str), meta.get("project_root").map_or("", String::as_str))
+            });
+            if !ok {
+                return rpc_err(id_val, -32003, "PROJECT_SCOPE_MISMATCH", None);
+            }
+        }
+    }
+    let status = meta.get("status").cloned().unwrap_or_default();
+    let today = crate::ops::effective_today().to_string();
+    let in_force_now = crate::markdown::in_force(&meta, &today);
+    let view = qparams.get("view").map(String::as_str).unwrap_or("outline");
+    let redact_on = crate::redact::redact_enabled();
+
+    let payload = match view {
+        "outline" => {
+            let all_secs = crate::markdown::parse_markdown_outline(&raw_text);
+            let truncated = all_secs.len() > MAX_RESOURCE_OUTLINE_SECTIONS;
+            let sections: Vec<Value> = all_secs.into_iter().take(MAX_RESOURCE_OUTLINE_SECTIONS).map(|(mut s, _, _)| {
+                if redact_on { s.title = crate::redact::redact(&s.title); }
+                json!(s)
+            }).collect();
+            json!({
+                "rel": norm_rel,
+                "source_sha256": source_sha256,
+                "total_lines": raw_text.lines().count(),
+                "total_bytes": bytes.len(),
+                "status": status,
+                "doc_type": doc_type,
+                "scope": doc_scope,
+                "in_force": in_force_now,
+                "sections": sections,
+                "truncated": truncated,
+            })
+        }
+        "section" => {
+            let Some(sec_id) = qparams.get("section_id").map(String::as_str).filter(|s| !s.is_empty()) else {
+                return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "section_id is required"})));
+            };
+            let Some(exp_sha) = qparams.get("expected_sha256").map(String::as_str).filter(|s| valid_sha256_hex(s)) else {
+                return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "expected_sha256 must be 64-hex"})));
+            };
+            if source_sha256 != exp_sha {
+                return rpc_err(id_val, -32009, "STALE_OUTLINE", Some(json!({"code": "STALE_OUTLINE", "current_sha256": source_sha256})));
+            }
+            let secs = crate::markdown::parse_markdown_outline(&raw_text);
+            let Some((sec, b_start, b_end)) = secs.into_iter().find(|(s, _, _)| s.section_id == sec_id) else {
+                return rpc_err(id_val, -32002, "SECTION_NOT_FOUND", None);
+            };
+            let offset_chars = match qparams.get("offset_chars") {
+                Some(s) if !s.is_empty() => match s.parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "invalid offset_chars"}))),
+                },
+                _ => 0,
+            };
+            let max_bytes = match qparams.get("max_bytes") {
+                Some(s) if !s.is_empty() => match s.parse::<usize>() {
+                    Ok(n) => n.clamp(64, MAX_RESOURCE_SLICE_BYTES),
+                    Err(_) => return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "invalid max_bytes"}))),
+                },
+                _ => 8192,
+            };
+            let sec_raw = &raw_text[b_start..b_end];
+            let sec_src = if redact_on { crate::redact::redact(sec_raw) } else { sec_raw.to_string() };
+            let (chunk, next_off, has_more) = match crate::markdown::slice_utf8_lossless(&sec_src, offset_chars, max_bytes) {
+                Ok(x) => x,
+                Err(r) => return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": r}))),
+            };
+            json!({
+                "rel": norm_rel,
+                "source_sha256": source_sha256,
+                "section_id": sec.section_id,
+                "line_start": sec.line_start,
+                "line_end": sec.line_end,
+                "offset_chars": offset_chars,
+                "next_offset_chars": next_off,
+                "has_more": has_more,
+                "text": chunk,
+            })
+        }
+        "lines" => {
+            let Some(start_line) = qparams.get("start_line").and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1) else {
+                return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "start_line >= 1 is required"})));
+            };
+            let end_line = match qparams.get("end_line") {
+                Some(s) if !s.is_empty() => match s.parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "invalid end_line"}))),
+                },
+                _ => start_line.saturating_add(80),
+            };
+            if end_line < start_line || (end_line - start_line + 1) > MAX_RESOURCE_LINES_SPAN {
+                return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "line span must be 1..=200"})));
+            }
+            if let Some(exp_sha) = qparams.get("expected_sha256").map(String::as_str).filter(|s| !s.is_empty()) {
+                if !valid_sha256_hex(exp_sha) {
+                    return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "expected_sha256 must be 64-hex"})));
+                }
+                if source_sha256 != exp_sha {
+                    return rpc_err(id_val, -32009, "STALE_OUTLINE", Some(json!({"code": "STALE_OUTLINE", "current_sha256": source_sha256})));
+                }
+            }
+            let offset_chars = match qparams.get("offset_chars") {
+                Some(s) if !s.is_empty() => match s.parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "invalid offset_chars"}))),
+                },
+                _ => 0,
+            };
+            let all_lines: Vec<&str> = raw_text.lines().collect();
+            let total_lines = all_lines.len();
+            if total_lines > 0 && start_line > total_lines {
+                return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "start_line exceeds total_lines", "total_lines": total_lines})));
+            }
+            let mut text = String::new();
+            let mut emitted = 0usize;
+            let mut actual_end = if total_lines == 0 { 0 } else { start_line.saturating_sub(1) };
+            let mut truncated_bytes = false;
+            let mut line_truncated = false;
+            let mut next_offset_chars: Option<usize> = None;
+            for lno in start_line..=end_line.min(total_lines) {
+                let raw_l = all_lines[lno - 1];
+                let line_s = if redact_on { crate::redact::redact(raw_l) } else { raw_l.to_string() };
+                if emitted == 0 && (offset_chars > 0 || line_s.len() > MAX_RESOURCE_SLICE_BYTES) {
+                    let (clipped, next_off, more_in_line) = match crate::markdown::slice_utf8_lossless(&line_s, offset_chars, MAX_RESOURCE_SLICE_BYTES) {
+                        Ok(v) => v,
+                        Err(e) => return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": e}))),
+                    };
+                    text.push_str(&clipped);
+                    actual_end = lno;
+                    emitted = 1;
+                    if more_in_line {
+                        line_truncated = true;
+                        truncated_bytes = true;
+                        next_offset_chars = Some(next_off);
+                        break;
+                    }
+                    continue;
+                }
+                let extra = line_s.len() + usize::from(emitted > 0);
+                if emitted > 0 && text.len() + extra > MAX_RESOURCE_SLICE_BYTES {
+                    truncated_bytes = true;
+                    break;
+                }
+                if emitted > 0 { text.push('\n'); }
+                text.push_str(&line_s);
+                emitted += 1;
+                actual_end = lno;
+            }
+            let has_more = line_truncated || truncated_bytes || actual_end < total_lines;
+            let next_cursor: Option<String> = if let Some(no) = next_offset_chars {
+                Some(format!("view=lines&start_line={actual_end}&end_line={end_line}&offset_chars={no}&expected_sha256={source_sha256}"))
+            } else if actual_end < total_lines {
+                let next_start = actual_end + 1;
+                let next_end = (next_start + (end_line - start_line)).min(total_lines);
+                Some(format!("view=lines&start_line={next_start}&end_line={next_end}&expected_sha256={source_sha256}"))
+            } else {
+                None
+            };
+            json!({
+                "rel": norm_rel,
+                "source_sha256": source_sha256,
+                "total_lines": total_lines,
+                "line_start": start_line,
+                "line_end": actual_end,
+                "offset_chars": offset_chars,
+                "line_truncated": line_truncated,
+                "next_offset_chars": next_offset_chars,
+                "next_cursor": next_cursor,
+                "has_more": has_more,
+                "text": text,
+            })
+        }
+        _ => return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "view must be outline, section, or lines"}))),
+    };
+
+    json!({
+        "jsonrpc": "2.0",
+        "id": id_val,
+        "result": {
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": serde_json::to_string(&payload).unwrap_or_default(),
+            }]
+        }
+    })
+}
+
 fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, user_opt: Option<&UserEntry>, auth_k: &str, has_users: bool, obj: &serde_json::Map<String, Value>) -> Option<Value> {
     if obj.get("id").is_none_or(Value::is_null) { return None; }
     let (id_val, method) = (obj["id"].clone(), obj.get("method").and_then(|m| m.as_str()).unwrap_or(""));
     let may_write = cfg.allow_write && user_opt.is_none_or(|u| u.role != "read");
     match method {
+        "lmemory/recollect" if !cfg.is_http && env_flag_on("LMEMORY_SHARED_WORKER", false) => {
+            let params = &obj["params"];
+            if let (Some(v), Some(text), Some(cwd)) = (vault_opt, params["text"].as_str(), params["cwd"].as_str()) {
+                if params["profile"] == prompt_profile(v) {
+                    let ctx = RecallProjectCtx::from_arg(cwd);
+                    let hits = crate::capture::recollect_hits_with_project(v, text, None, ctx.as_ref());
+                    return Some(json!({"jsonrpc":"2.0","id":id_val,"result":hits}));
+                }
+            }
+            Some(json!({"jsonrpc":"2.0","id":id_val,"error":{"code":-32602,"message":"incompatible prompt configuration"}}))
+        }
         "initialize" => {
             let p = obj.get("params").and_then(|x| x.as_object());
             let ap = p.and_then(|x| x.get("protocolVersion")).and_then(|v| v.as_str()).unwrap_or("2025-11-25");
             let proto = if PROTOCOLS.contains(&ap) { ap } else { "2025-11-25" };
             if let Ok(mut c) = cfg.ctx.lock() {
+                *c = SessionCtx::default();
                 if let Some(cn) = p.and_then(|x| x.get("clientInfo")).and_then(|ci| ci.get("name")).and_then(|n| n.as_str()) {
                     let cl: String = cn.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
                     if !cl.is_empty() { c.client_name = cl; }
                 }
-                c.delta = Default::default();
                 c.sampling_declared = p.and_then(|x| x.get("capabilities")).and_then(|cap| cap.as_object()).is_some_and(|cap| cap.contains_key("sampling"));
             }
-            let has_sk = vault_opt.is_some_and(|v| !skills_listing(v).is_empty());
+            let has_sk = cfg.full_schema && vault_opt.is_some_and(|v| !skills_listing(v).is_empty());
             let title = if !bank.is_empty() { format!("Lmemory ({bank})") } else if !cfg.label.is_empty() { format!("Lmemory ({})", cfg.label) } else { "Lmemory".into() };
-            Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {"protocolVersion": proto, "capabilities": {"tools": {"listChanged": false}},
+            Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {"protocolVersion": proto,
+                "capabilities": {"tools": {"listChanged": false}, "resources": {"subscribe": false, "listChanged": false}},
                 "serverInfo": {"name": "lmemory", "title": title, "version": VERSION}, "instructions": build_instructions(cfg, may_write, has_sk)}}))
         }
         "ping" => Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {}})),
+        "resources/list" => Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {"resources": []}})),
+        "resources/templates/list" => Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {"resourceTemplates": [
+            {"uriTemplate": "lmemory://vault/{rel}?view=outline", "name": "page-outline", "description": "Read Markdown H1-H6 outline and source_sha256", "mimeType": "application/json"},
+            {"uriTemplate": "lmemory://vault/{rel}?view=section&section_id={section_id}&expected_sha256={expected_sha256}&offset_chars={offset_chars}&max_bytes={max_bytes}", "name": "page-section", "description": "Read one section with CAS expected_sha256 and lossless UTF-8 paging", "mimeType": "application/json"},
+            {"uriTemplate": "lmemory://vault/{rel}?view=lines&start_line={start_line}&end_line={end_line}&expected_sha256={expected_sha256}", "name": "page-lines", "description": "Read bounded line range from a vault Markdown page", "mimeType": "application/json"}
+        ]}})),
+        "resources/read" => {
+            let uri = obj.get("params").and_then(|p| p.get("uri")).and_then(Value::as_str).unwrap_or("");
+            Some(handle_resources_read(id_val, vault_opt, uri))
+        }
         "tools/list" => {
             let has_sk = vault_opt.is_some_and(|v| !skills_listing(v).is_empty());
             Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {"tools": build_tools_list(cfg, may_write, has_users, env::var("LMEMORY_TOPICS").ok().as_deref() == Some("1"), has_sk)}}))
@@ -313,7 +779,10 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
             let tn = p.and_then(|x| x.get("name")).and_then(|n| n.as_str()).unwrap_or("");
             let am = p.and_then(|x| x.get("arguments")).and_then(|a| a.as_object()).unwrap_or(&empty);
             let meta = p.and_then(|params| params.get("_meta")).and_then(Value::as_object);
-            let (mut text, is_err, refused) = call_tool(cfg, vault_opt, bank, user_opt, auth_k, tn, am, meta);
+            let call = || call_tool(cfg, vault_opt, bank, user_opt, auth_k, tn, am, meta);
+            let (mut text, is_err, refused) = if meta.is_some_and(|m| m.get("lmemory/noLog") == Some(&Value::Bool(true))) {
+                crate::config::without_query_log(call)
+            } else { call() };
             // A private, serial stdio client opts in per request. HTTP and ordinary MCP clients never share a dictionary.
             if !cfg.is_http && tn == "lmemory_ask" && !is_err
                 && matches!(am.get("route").and_then(Value::as_str), Some("evidence" | "search"))
@@ -435,6 +904,10 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     if !cfg.banks.is_empty() { banner["banks"] = Value::Object(cfg.banks.keys().map(|k| (k.clone(), json!(format!("http://{disp_h}:{actual_port}/mcp/{k}")))).collect()); }
     eprintln!("{banner}");
 
+    // HTTP dispatch is serial. Switch identity before every frame, including batches.
+    // Never use the session id for authorization or carry stdio delta state over HTTP.
+    let mut sessions = HashMap::<(String, String, String), (String, bool, Instant)>::new();
+    let mut sequence = 0u64;
     for mut req in server.incoming_requests() {
         let (t_req, method) = (Instant::now(), req.method().clone());
         let raw_u = req.url().to_string();
@@ -442,7 +915,10 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         let path_n = if pp.is_empty() { "/" } else { pp };
         let rip = req.remote_addr().map(|a| a.ip().to_string()).unwrap_or_default();
         let hdr = |r: &tiny_http::Request, n: &str| r.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(n)).map(|h| h.value.as_str().to_string());
-        let bearer = hdr(&req, "Authorization").and_then(|v| { let s = v.trim(); (s.len() > 7 && s[..7].eq_ignore_ascii_case("bearer ")).then(|| s[7..].trim().to_string()) });
+        let bearer = hdr(&req, "Authorization").and_then(|v| {
+            let (scheme, token) = v.trim().split_once(' ')?;
+            (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then(|| token.trim().to_string())
+        });
         if method == Method::Get && path_n == "/healthz" {
             let up = cfg.metrics.started.elapsed().as_secs();
             if cfg.banks.is_empty() {
@@ -455,8 +931,10 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             }
             continue;
         }
+        // A missing or empty reload revokes personal credentials, not the auth requirement.
+        let personal_auth = cfg.users_file.is_some();
         let uvec: Vec<UserEntry> = cfg.users_file.as_ref().and_then(|uf| load_users_file(uf).ok()).unwrap_or_default();
-        let has_auth = !uvec.is_empty() || cfg.shared_token.is_some() || !cfg.bank_tokens.is_empty();
+        let has_auth = personal_auth || cfg.shared_token.is_some() || !cfg.bank_tokens.is_empty();
         if method == Method::Get && path_n == "/metrics" {
             if has_auth && !bearer.as_deref().is_some_and(|t| cfg.shared_token.as_deref() == Some(t) || match_user_token(&uvec, t).is_some() || cfg.bank_tokens.values().any(|b| b == t)) {
                 let _ = req.respond(json_http_resp(401, &json!({"error": "missing or wrong bearer token"}), &[("WWW-Authenticate", "Bearer")])); continue;
@@ -483,7 +961,7 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             }
         }
         let (mut muser, mut akind) = (None, "open");
-        if !uvec.is_empty() || cfg.shared_token.is_some() || (!bname.is_empty() && cfg.bank_tokens.contains_key(bname)) {
+        if personal_auth || cfg.shared_token.is_some() || (!bname.is_empty() && cfg.bank_tokens.contains_key(bname)) {
             let Some(ref tok) = bearer else { let _ = req.respond(json_http_resp(401, &json!({"error": "missing or wrong bearer token"}), &[("WWW-Authenticate", "Bearer")])); continue; };
             if let Some(u) = match_user_token(&uvec, tok) {
                 if !bname.is_empty() && !user_opens_bank(u, bname) { let _ = req.respond(json_http_resp(403, &json!({"error": "this token does not open this bank"}), &[])); continue; }
@@ -515,13 +993,48 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if m == "tools/call" { if let Some(p) = map.get("params").and_then(|x| x.as_object()) {
                 tcall = p.get("name").and_then(|x| x.as_str()).unwrap_or("").into();
                 if let Some(q) = p.get("arguments").and_then(|a| a.get("query").or_else(|| a.get("question")).and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty())) {
-                    qh = sha256_hex(q.as_bytes())[..16].into();
+                    let project = p.get("arguments").and_then(|a| a.get("project").or_else(|| a.get("cwd")))
+                        .and_then(Value::as_str).and_then(RecallProjectCtx::from_arg);
+                    if !crate::config::no_query_log() && !crate::recall::private_query(q, project.as_ref())
+                        && p.get("_meta").and_then(|m| m.get("lmemory/noLog")) != Some(&Value::Bool(true)) {
+                        qh = sha256_hex(q.as_bytes())[..16].into();
+                    }
                 }
             } }
             m
         } else { "batch".into() };
-        let rep = run_rpc(parsed, tv, bname, muser, akind, !uvec.is_empty());
-        let sc = if let Some(ref rv) = rep { let _ = req.respond(json_http_resp(200, rv, &[])); 200 } else { let _ = req.respond(Response::empty(StatusCode(202))); 202 };
+        let principal = muser.map(|u| u.token_sha256.clone()).unwrap_or_else(|| akind.to_owned());
+        let key = |id: &str| (bname.to_owned(), principal.clone(), id.to_owned());
+        let requested = hdr(&req, "Mcp-Session-Id").unwrap_or_default();
+        if let Ok(mut ctx) = cfg.ctx.lock() {
+            *ctx = SessionCtx::default();
+            if let Some((name, sampling, last)) = sessions.get_mut(&key(&requested)).filter(|(_, _, t)| t.elapsed() < Duration::from_secs(86400)) {
+                *last = Instant::now();
+                ctx.client_name.clone_from(name);
+                ctx.sampling_declared = *sampling;
+            }
+        }
+        let rep = run_rpc(parsed, tv, bname, muser, akind, personal_auth);
+        let sc = if let Some(ref rv) = rep {
+            let mut extra = Vec::new();
+            let sid;
+            if rpc_m == "initialize" && rv.get("result").is_some() {
+                sequence += 1;
+                use std::hash::BuildHasher;
+                let nonce = std::collections::hash_map::RandomState::new().hash_one((sequence, &principal));
+                sid = format!("lm-{nonce:016x}-{sequence}");
+                if let Ok(ctx) = cfg.ctx.lock() {
+                    if sessions.len() >= 2048 {
+                        let oldest = sessions.iter().min_by_key(|(_, (_, _, t))| *t).map(|(k, _)| k.clone());
+                        if let Some(k) = oldest { sessions.remove(&k); }
+                    }
+                    sessions.insert(key(&sid), (ctx.client_name.clone(), ctx.sampling_declared, Instant::now()));
+                }
+                extra.push(("Mcp-Session-Id", sid.as_str()));
+            }
+            let _ = req.respond(json_http_resp(200, rv, &extra));
+            200
+        } else { let _ = req.respond(Response::empty(StatusCode(202))); 202 };
         let mut acc = json!({"at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(), "remote": rip, "method": "POST", "path": path_n, "status": sc, "ms": (t_req.elapsed().as_secs_f64() * 100.0).round() / 100.0});
         if !rpc_m.is_empty() { acc["rpc"] = json!(rpc_m); }
         if !tcall.is_empty() { acc["tool"] = json!(tcall); }
@@ -629,6 +1142,131 @@ mod tests {
         assert!(!err_rw && msg_rw.contains("adopt_receipt:"), "msg_rw={msg_rw}");
         let sk_after = fs::read_to_string(skills_dir.join("技能｜MCP草稿转正测试.md")).unwrap();
         assert!(sk_after.contains("status: active"), "sk_after={sk_after}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reg39_resources_read_outline_section_lines_cas_and_security_gates() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-reg39-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(31)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        fs::create_dir_all(vault.join("01 项目")).unwrap();
+        fs::create_dir_all(vault.join("90 系统文件/自动化")).unwrap();
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/项目/Alpha")).unwrap();
+        let page = vault.join("01 项目/长设计.md");
+        let body_text = "---\ntitle: 长设计\nstatus: active\n---\n\n# 概览\n\n```md\n# 代码块里的假标题\n```\n\n第一段中文内容足够长以触发无损分页切片验证，确保拼接回来的内容逐字节一致。\n\n## 细节\n\n行一\n行二\n行三\n";
+        fs::write(&page, body_text).unwrap();
+        fs::write(vault.join("90 系统文件/自动化/自进化钥匙.md"), "OPENAI_API_KEY=sk-test1234567890123456\n").unwrap();
+        fs::write(
+            vault.join("02 经验与方法/防错规则/项目/Alpha/rule.md"),
+            "---\ntitle: Alpha Rule\ntype: guardrail\nscope: project\nproject: Alpha\nproject_root: /opt/alpha\nstatus: active\n---\n\n- 正确规则：仅 Alpha 生效。\n",
+        ).unwrap();
+        let outside = base.join("outside.md");
+        fs::write(&outside, "secret outside\n").unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&outside, vault.join("01 项目/link.md"));
+
+        let cfg = ServerConfig {
+            default_vault: Some(vault.clone()), banks: BTreeMap::new(), bank_tokens: BTreeMap::new(),
+            shared_token: None, users_file: None, allow_origins: Vec::new(), label: String::new(),
+            is_http: false, allow_write: false, compact_receipts: true, full_schema: false,
+            refresh_every_secs: 2, metrics: Metrics::new(), ctx: Mutex::new(SessionCtx::default()),
+            conns: Mutex::new(HashMap::new()),
+        };
+
+        // 1) initialize advertises resources; resources/list is empty; templates/list returns 3 templates.
+        let init = handle_rpc_object(&cfg, Some(&vault), "", None, "stdio", false, json!({"id": 1, "method": "initialize", "params": {}}).as_object().unwrap()).unwrap();
+        assert!(init["result"]["capabilities"]["resources"].is_object());
+        let rlist = handle_rpc_object(&cfg, Some(&vault), "", None, "stdio", false, json!({"id": 2, "method": "resources/list"}).as_object().unwrap()).unwrap();
+        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 0);
+        let tlist = handle_rpc_object(&cfg, Some(&vault), "", None, "stdio", false, json!({"id": 3, "method": "resources/templates/list"}).as_object().unwrap()).unwrap();
+        assert_eq!(tlist["result"]["resourceTemplates"].as_array().unwrap().len(), 3);
+
+        // 2) outline -> section lossless paging + CAS STALE_OUTLINE.
+        let enc_rel = "01%20%E9%A1%B9%E7%9B%AE/%E9%95%BF%E8%AE%BE%E8%AE%A1.md";
+        let out_res = handle_resources_read(json!(4), Some(&vault), &format!("lmemory://vault/{enc_rel}?view=outline"));
+        let out_j: Value = serde_json::from_str(out_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+        let sha = out_j["source_sha256"].as_str().unwrap().to_string();
+        assert_eq!(out_j["sections"].as_array().unwrap().len(), 2);
+        assert_eq!(out_j["sections"][0]["section_id"], "s0001");
+        assert_eq!(out_j["sections"][1]["section_id"], "s0002");
+
+        let mut rebuilt = String::new();
+        let mut off = 0u64;
+        loop {
+            let sr = handle_resources_read(json!(5), Some(&vault), &format!("lmemory://vault/{enc_rel}?view=section&section_id=s0001&expected_sha256={sha}&offset_chars={off}&max_bytes=64"));
+            let sj: Value = serde_json::from_str(sr["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+            rebuilt.push_str(sj["text"].as_str().unwrap());
+            off = sj["next_offset_chars"].as_u64().unwrap();
+            if !sj["has_more"].as_bool().unwrap() { break; }
+        }
+        assert!(rebuilt.contains("# 概览") && rebuilt.contains("逐字节一致") && !rebuilt.contains("## 细节"));
+
+        // lines view works, preserves leading blank lines, caps >32KiB single lines, and verifies optional expected_sha256
+        let lr = handle_resources_read(json!(6), Some(&vault), &format!("lmemory://vault/{enc_rel}?view=lines&start_line=1&end_line=6&expected_sha256={sha}"));
+        let lj: Value = serde_json::from_str(lr["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(lj["line_start"], 1);
+        assert!(lj["text"].as_str().unwrap().contains("title: 长设计"));
+
+        fs::write(vault.join("01 项目/blanks.md"), "\n\nline3\nline4\n").unwrap();
+        let lb = handle_resources_read(json!(61), Some(&vault), "lmemory://vault/01%20%E9%A1%B9%E7%9B%AE/blanks.md?view=lines&start_line=1&end_line=4");
+        let lbj: Value = serde_json::from_str(lb["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(lbj["text"].as_str().unwrap(), "\n\nline3\nline4");
+
+        let long_payload = "x".repeat(65_536);
+        fs::write(vault.join("01 项目/longline.md"), format!("{long_payload}\n")).unwrap();
+        let mut rebuilt_long = String::new();
+        let mut cur_query = "view=lines&start_line=1&end_line=2".to_string();
+        for _ in 0..8 {
+            let ll = handle_resources_read(json!(62), Some(&vault), &format!("lmemory://vault/01%20%E9%A1%B9%E7%9B%AE/longline.md?{cur_query}"));
+            let llj: Value = serde_json::from_str(ll["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(llj["text"].as_str().unwrap().len() <= MAX_RESOURCE_SLICE_BYTES);
+            rebuilt_long.push_str(llj["text"].as_str().unwrap());
+            if !llj["has_more"].as_bool().unwrap() {
+                assert!(llj["next_cursor"].is_null());
+                break;
+            }
+            assert_eq!(llj["line_truncated"], true);
+            cur_query = llj["next_cursor"].as_str().unwrap().to_string();
+        }
+        assert_eq!(rebuilt_long, long_payload);
+
+        // Mutate 1 byte -> section and lines with stale expected_sha256 return -32009 STALE_OUTLINE.
+        fs::write(&page, format!("{body_text}x")).unwrap();
+        let stale_s = handle_resources_read(json!(7), Some(&vault), &format!("lmemory://vault/{enc_rel}?view=section&section_id=s0001&expected_sha256={sha}"));
+        assert_eq!(stale_s["error"]["code"], -32009);
+        assert_eq!(stale_s["error"]["message"], "STALE_OUTLINE");
+        assert_ne!(stale_s["error"]["data"]["current_sha256"], sha);
+        let stale_l = handle_resources_read(json!(8), Some(&vault), &format!("lmemory://vault/{enc_rel}?view=lines&start_line=1&end_line=2&expected_sha256={sha}"));
+        assert_eq!(stale_l["error"]["code"], -32009);
+
+        // 3) Security rejections: traversal, dot-path, symlink, key page, secret page under REDACT=1, project mismatch, >2MiB.
+        for bad_uri in [
+            "lmemory://vault/../outside.md?view=outline",
+            "lmemory://vault/.git/HEAD?view=outline",
+            "lmemory://vault/01%20%E9%A1%B9%E7%9B%AE/link.md?view=outline",
+            "lmemory://vault/90%20%E7%B3%BB%E7%BB%9F%E6%96%87%E4%BB%B6/%E8%87%AA%E5%8A%A8%E5%8C%96/%E8%87%AA%E8%BF%9B%E5%8C%96%E9%92%A5%E5%8C%99.md?view=outline",
+            "lmemory://vault/02%20%E7%BB%8F%E9%AA%8C%E4%B8%8E%E6%96%B9%E6%B3%95/%E9%98%B2%E9%94%99%E8%A7%84%E5%88%99/%E9%A1%B9%E7%9B%AE/Alpha/rule.md?view=outline&project=/opt/beta",
+        ] {
+            let er = handle_resources_read(json!(9), Some(&vault), bad_uri);
+            assert_eq!(er["error"]["code"], -32003, "expected -32003 for {bad_uri}, got {er}");
+        }
+        let big = vault.join("01 项目/huge.md");
+        fs::write(&big, vec![b'a'; (MAX_RESOURCE_FILE_BYTES as usize) + 16]).unwrap();
+        let er_big = handle_resources_read(json!(10), Some(&vault), "lmemory://vault/01%20%E9%A1%B9%E7%9B%AE/huge.md?view=outline");
+        assert_eq!(er_big["error"]["code"], -32002);
+
+        _env.set("LMEMORY_REDACT", "1");
+        fs::write(vault.join("01 项目/secret.md"), "---\nsecret: true\n---\nprivate\n").unwrap();
+        let er_sec = handle_resources_read(json!(11), Some(&vault), "lmemory://vault/01%20%E9%A1%B9%E7%9B%AE/secret.md?view=outline");
+        assert_eq!(er_sec["error"]["code"], -32003);
 
         let _ = fs::remove_dir_all(&base);
     }

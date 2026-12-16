@@ -77,10 +77,13 @@ def _rpc(proc: subprocess.Popen, msg: dict) -> dict | None:
     return json.loads(line) if line.strip() else None
 
 
-def round_trip(server: Path, vault_arg: str, env: dict, declared: set[str] | None = None) -> list[str]:
-    """Start the bundled server the way the manifest says and ask it something over stdio; problems found."""
-    proc = subprocess.Popen([sys.executable, str(server), "--vault", vault_arg], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+def round_trip(command: list[str], env: dict, declared: set[str] | None = None) -> list[str]:
+    """Start the manifest's actual command and ask it something over stdio."""
+    try:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, encoding="utf-8", env=env)
+    except OSError as exc:
+        return [f"cannot launch {command[0]}: {exc}"]
     problems = []
     try:
         init = _rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -108,7 +111,7 @@ def round_trip(server: Path, vault_arg: str, env: dict, declared: set[str] | Non
     return problems
 
 
-def check(bundle: Path) -> list[str]:
+def check(bundle: Path, release_base: str = "") -> list[str]:
     """Structure checks against the MCPB manifest spec, then the server started from the unpacked bundle."""
     problems: list[str] = []
     try:
@@ -173,27 +176,27 @@ def check(bundle: Path) -> list[str]:
         z.extractall(work / "ext")
         vault = work / "vault"
         shutil.copytree(ROOT / "template", vault)
-        sk = vault / "02 经验与方法/技能"
-        sk.mkdir(parents=True, exist_ok=True)
-        (sk / "Skill - check the copy that is read.md").write_text(
-            "---\ntitle: \"Skill - check the copy that is read\"\ntype: lmemory-skill\nstatus: active\nskill_id: S01\n"
-            "use_when: \"a change has no effect\"\ncards: C01\ndrafted: 2026-10-01\n---\n\n# Skill - check the copy that is read\n\n"
-            "## Steps\n\n1. Find which copy is read.\n\n## Sources\n\n- the bundle check\n", encoding="utf-8")
-        env = {**os.environ, "HOME": str(work), "XDG_CONFIG_HOME": str(work / "cfg"), "LMEMORY_NO_QUERY_LOG": "1",
-               "LMEMORY_CACHE_DIR": str(work / "cache"), "LMEMORY_STATE_DIR": str(work / "state"),
-               "LMEMORY_VAULT_FILE": str(work / "recorded")}
-        for k in ("LMEMORY_VAULT", "OBSIDIAN_VAULT"):
-            env.pop(k, None)
-        if not env.get("LMEMORY_RUST_BIN"):
+        from install_smoke import clean_env
+
+        env = clean_env(work, LMEMORY_VAULT_FILE=str(work / "recorded"))
+        if release_base:
+            env["LMEMORY_RELEASE_BASE"] = release_base
+        elif os.environ.get("LMEMORY_RUST_BIN"):
+            env["LMEMORY_RUST_BIN"] = os.environ["LMEMORY_RUST_BIN"]
+        else:
             cand = ROOT / "target/release" / ("lmemory.exe" if os.name == "nt" else "lmemory")
             if cand.is_file():
                 env["LMEMORY_RUST_BIN"] = str(cand)
-        server_py = work / "ext" / entry
-        problems += [f"with a folder picked: {p}" for p in round_trip(server_py, str(vault), env,
+        platform_cfg = {**cfg, **cfg.get("platform_overrides", {}).get(sys.platform, {})}
+        def command(vault_arg: str) -> list[str]:
+            return [value.replace("${__dirname}", str(work / "ext")).replace("${user_config.memory_folder}", vault_arg)
+                    for value in [platform_cfg["command"], *platform_cfg["args"]]]
+
+        problems += [f"with a folder picked: {p}" for p in round_trip(command(str(vault)), env,
                                                                          {t.get("name") for t in m.get("tools") or []})]
         (work / "recorded").write_text(str(vault) + "\n", encoding="utf-8")
-        problems += [f"with nothing picked: {p}" for p in round_trip(server_py, "${user_config.memory_folder}", env)]
-        problems += [f"with an empty choice: {p}" for p in round_trip(server_py, "", env)]
+        problems += [f"with nothing picked: {p}" for p in round_trip(command("${user_config.memory_folder}"), env)]
+        problems += [f"with an empty choice: {p}" for p in round_trip(command(""), env)]
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return problems

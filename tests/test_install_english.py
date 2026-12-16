@@ -196,7 +196,12 @@ def test_minimal_upgrade_keeps_prior_capture_and_writer_configuration(tmp_path):
     assert consent.read_text(encoding="utf-8") == '{"consent": true}\n'
     assert keys.read_text(encoding="utf-8") == "# existing writer values\n"
     assert config_vault.read_text(encoding="utf-8") == str(original_vault) + "\n"
-    assert log.read_text(encoding="utf-8").splitlines()[-2:] == ["--vault", str(selected_vault)]
+    assert not log.exists()  # no destructive CLI remove/add
+    raw = config.read_text(encoding="utf-8")
+    assert raw.startswith("# existing configuration") and raw.count("[mcp_servers.lmemory]") == 1
+    args = json.loads(re.search(r"(?m)^args = (.*)$", raw).group(1))
+    assert args == [str(home / ".agents/skills/lmemory/scripts/mcp_server.py"), "--vault", str(selected_vault.resolve())]
+    assert json.loads(re.search(r"(?m)^LMEMORY_STATE_DIR = (.*)$", raw).group(1)) == str(state.resolve())
 
 
 @POSIX
@@ -478,14 +483,18 @@ def test_claude_desktop_running_is_left_alone_and_gets_an_extension_instead(tmp_
     res = subprocess.run(["/bin/sh", "-c", retry], env=env, capture_output=True,
                          text=True, timeout=120)
     data = json.loads(cfg.read_text(encoding="utf-8"))
-    assert res.returncode == 0 and "mcp_server.py" in json.dumps(data["mcpServers"]["lmemory"]), res.stdout
+    assert res.returncode == 0, res.stdout
+    server = data["mcpServers"]["lmemory"]
+    assert server["command"] == str(tmp_path / "home/.local/share/lmemory/bin/lmemory")
+    assert server["args"] == ["--vault", out["vault"], "mcp"]
+    assert server["env"]["LMEMORY_STATE_DIR"] == str(Path(env["LMEMORY_STATE_DIR"]).resolve())
     if minimal:
-        assert data["mcpServers"]["lmemory"]["args"][-2:] == ["--vault", out["vault"]]
         assert vault_file.read_text(encoding="utf-8") == str(old_default) + "\n"
     assert data["mcpServers"]["other"] == {"command": "x"} and (cfg.parent / (cfg.name + ".lmemory-bak")).is_file()
     env["LMEMORY_CLAUDE_DESKTOP_RUNNING"] = "1"  # uninstall while it runs: left alone, and told why
     res = subprocess.run([sys.executable, str(BOOT), "--unregister-mcp"], env=env, capture_output=True, text=True,
                          timeout=120)
+    assert res.returncode != 0 and Path(server["command"]).is_file()
     assert "lmemory" in json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"] and "Quit Claude Desktop" in res.stdout
 
 

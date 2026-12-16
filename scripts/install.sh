@@ -135,7 +135,7 @@ else
   VAULT=$OBSIDIAN_VAULT
   # 记下库的位置（和一行安装同一个文件）：hook、MCP 服务不继承 OBSIDIAN_VAULT 时靠它找到库；已有就不动
   VAULT_FILE="${LMEMORY_VAULT_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/lmemory/vault}"
-  if [ ! -s "$VAULT_FILE" ]; then
+  if [ ! -s "$VAULT_FILE" ] && [ "${LMEMORY_BOOTSTRAP:-}" != 1 ]; then
     mkdir -p "$(dirname "$VAULT_FILE")" && printf '%s\n' "$VAULT" > "$VAULT_FILE" \
       && printf '%s\n' "memory folder recorded for hooks and MCP: $VAULT_FILE"
   fi

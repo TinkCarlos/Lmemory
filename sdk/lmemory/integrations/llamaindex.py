@@ -35,10 +35,11 @@ class LmemoryRetriever(BaseRetriever):
         a = lmemory.ask(query_bundle.query_str, route=self._route, vault=self._vault)
         if a.refused or not a.page:
             return []
-        score = 1.0 if a.fields.get("canonical_match") == "true" else CONFIDENCE.get(a.confidence, 0.5)
+        locked = a.fields.get("canonical_match") == "true"
+        score = 1.0 if locked else CONFIDENCE.get(a.confidence, 0.5)
         node = TextNode(text=a.how or a.page, id_=a.page,
-                        metadata={"page": a.page, "source": "lmemory", "confidence": a.confidence or "locked",
-                                  "receipt": a.text})
+                        metadata={"page": a.page, "source": "lmemory", "state": a.state,
+                                  "confidence": "locked" if locked else a.confidence or "unknown", "receipt": a.text})
         node.excluded_llm_metadata_keys = ["receipt"]  # 收据给人看、给日志；不塞进模型的上下文
         node.excluded_embed_metadata_keys = ["receipt"]
         return [NodeWithScore(node=node, score=score)]

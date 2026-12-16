@@ -1,6 +1,6 @@
 use crate::config::{cache_dir, state_dir};
 use crate::embed;
-use crate::kb::{classify_page, kb_auto_on, load_kb_config};
+use crate::kb::{classify_page, kb_auto_on, read_kb_config};
 use crate::markdown::{
     extract_facts_from_page, extract_how, extract_wikilinks, first_heading, parse_page_passages,
     parse_page_turns, split_frontmatter, tier_of, ExtractedFact, ParsedPassage, ParsedTurn,
@@ -15,6 +15,7 @@ use serde::Serialize;
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -48,9 +49,7 @@ pub fn legacy_vault_sha12(vault: &Path) -> String {
 }
 
 pub fn cache_path(vault: &Path) -> PathBuf {
-    let dir = cache_dir();
-    let _ = fs::create_dir_all(&dir);
-    dir.join(format!("recall-{}.sqlite", vault_hash12(vault)))
+    cache_dir().join(format!("recall-{}.sqlite", vault_hash12(vault)))
 }
 
 fn sha1_hex16(s: &str) -> String {
@@ -127,6 +126,14 @@ pub fn connect(db_path: &Path) -> rusqlite::Result<Connection> {
     }
 }
 
+pub(crate) fn preview_snapshot(vault: &Path) -> rusqlite::Result<Connection> {
+    let mut con = Connection::open_in_memory()?;
+    con.execute_batch("PRAGMA temp_store = MEMORY;")?;
+    ensure_schema(&con)?;
+    refresh_with_embed(vault, &mut con, false, false)?;
+    Ok(con)
+}
+
 fn schema_version_matches(con: &Connection) -> rusqlite::Result<bool> {
     let has_meta: Option<String> = con
         .query_row("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'", [], |r| r.get(0))
@@ -140,7 +147,14 @@ fn schema_version_matches(con: &Connection) -> rusqlite::Result<bool> {
 
 /// Zero-FK SQLite schema (`recall-rust-v6`) with passages, subwords FTS5, and quantized embeddings.
 fn ensure_schema(con: &Connection) -> rusqlite::Result<()> {
+    const INPUTS: &str = "CREATE TABLE IF NOT EXISTS doc_inputs (
+        rel TEXT PRIMARY KEY, signature INTEGER NOT NULL, valid_from TEXT NOT NULL, invalid_at TEXT NOT NULL)";
     if schema_version_matches(con)? {
+        // Upgrade a pre-index v6 cache once. Normal opens remain read-only here.
+        if !con.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_names_rel')", [], |r| r.get::<_, bool>(0))? {
+            con.execute_batch("CREATE INDEX IF NOT EXISTS idx_names_rel ON names(rel)")?;
+        }
+        con.execute_batch(INPUTS)?;
         return Ok(());
     }
     con.execute_batch("BEGIN IMMEDIATE;")?;
@@ -149,7 +163,7 @@ fn ensure_schema(con: &Connection) -> rusqlite::Result<()> {
             return Ok(());
         }
         for tbl in [
-            "meta", "files", "docs_meta", "docs_fts", "turns", "turns_fts", "passages", "passages_fts",
+            "meta", "files", "doc_inputs", "docs_meta", "docs_fts", "turns", "turns_fts", "passages", "passages_fts",
             "embeddings", "term_stats", "doc_terms", "memory_facts", "edges", "names", "cocite", "origin",
         ] {
             con.execute_batch(&format!("DROP TABLE IF EXISTS {tbl};"))?;
@@ -206,9 +220,11 @@ fn ensure_schema(con: &Connection) -> rusqlite::Result<()> {
              CREATE INDEX idx_edges_kind_key ON edges(kind, key);
              CREATE TABLE names (key TEXT NOT NULL, rel TEXT NOT NULL);
              CREATE INDEX idx_names_key ON names(key);
+             CREATE INDEX idx_names_rel ON names(rel);
              CREATE TABLE cocite (a TEXT NOT NULL, b TEXT NOT NULL, w REAL NOT NULL, PRIMARY KEY (a, b));
              CREATE TABLE origin (rel TEXT PRIMARY KEY, dir TEXT NOT NULL, score REAL NOT NULL, why TEXT NOT NULL, hard TEXT NOT NULL);",
         )?;
+        con.execute_batch(INPUTS)?;
         con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('schema', ?1)", params![SCHEMA_VERSION])?;
         Ok(())
     })();
@@ -242,7 +258,7 @@ struct ParsedDoc {
     origin_score: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct AnswerCard {
     pub sha: String,
     pub q: String,
@@ -254,7 +270,9 @@ pub fn page_card_hashes(bytes: &[u8]) -> HashSet<String> {
     let mut out = HashSet::new();
     let mut h1 = Sha1::new();
     h1.update(bytes);
-    out.insert(hex::encode(h1.finalize())[..16].to_string());
+    let hash = hex::encode(h1.finalize());
+    out.insert(hash[..12].to_string());
+    out.insert(hash[..16].to_string());
     if let Ok(text) = std::str::from_utf8(bytes) {
         let (_, body) = split_frontmatter(text);
         out.insert(sha1_hex16(body.trim()));
@@ -264,7 +282,9 @@ pub fn page_card_hashes(bytes: &[u8]) -> HashSet<String> {
 
 pub fn load_answer_cards_map(vault: &Path) -> HashMap<String, Vec<AnswerCard>> {
     let mut map: HashMap<String, Vec<AnswerCard>> = HashMap::new();
-    let sys_dir = zones::path(vault, "90 系统文件");
+    if !crate::config::env_flag_on("LMEMORY_CARDS", true) { return map; }
+    let zones = ZoneTable::load(vault);
+    let sys_dir = vault.join(zones.real("90 系统文件"));
     if !sys_dir.is_dir() { return map; }
     for e in WalkDir::new(sys_dir).max_depth(2).into_iter().flatten() {
         let name = e.file_name().to_string_lossy();
@@ -282,7 +302,7 @@ pub fn load_answer_cards_map(vault: &Path) -> HashMap<String, Vec<AnswerCard>> {
                     let alts = v.get("alts").and_then(|x| x.as_array()).map(|arr| {
                         arr.iter().filter_map(|i| i.as_str().map(str::trim)).filter(|s| !s.is_empty()).map(String::from).collect()
                     }).unwrap_or_default();
-                    map.entry(zones::real(vault, rel)).or_default().push(AnswerCard {
+                    map.entry(zones.real(rel)).or_default().push(AnswerCard {
                         sha: sha.to_string(), q: q.to_string(), alts, a: a.to_string(),
                     });
                 }
@@ -297,7 +317,8 @@ fn load_trigger_overlays(vault: &Path) -> HashMap<String, Vec<String>> {
     for row in crate::canonical::load_rows(vault) {
         map.entry(row.rel).or_default().extend(row.aliases);
     }
-    let sys_dir = zones::path(vault, "90 系统文件");
+    let zones = ZoneTable::load(vault);
+    let sys_dir = vault.join(zones.real("90 系统文件"));
     if sys_dir.is_dir() {
         for e in WalkDir::new(sys_dir).into_iter().flatten() {
             let fname = e.file_name().to_string_lossy();
@@ -307,7 +328,7 @@ fn load_trigger_overlays(vault: &Path) -> HashMap<String, Vec<String>> {
             if let Ok(raw) = fs::read_to_string(e.path()) {
                 for line in raw.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
                     if let Some((r, words)) = line.split_once('|') {
-                        let entry = map.entry(zones::real(vault, r.trim())).or_default();
+                        let entry = map.entry(zones.real(r.trim())).or_default();
                         entry.extend(words.split(';').map(str::trim).filter(|w| !w.is_empty()).map(String::from));
                     }
                 }
@@ -339,11 +360,37 @@ fn scan_vault_files(vault: &Path) -> Vec<ScannedFile> {
     files
 }
 
+// An opt-out can change without touching any of the session's daily excerpts.
+fn opt_out_revision() -> std::io::Result<String> {
+    let state = state_dir();
+    let mut names = Vec::new();
+    for dir in [state.join("recalled"), state] {
+        let entries = match fs::read_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        for entry in entries {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".last.nocapture") || name.starts_with("nocapture-") {
+                names.push(name.into_owned());
+            }
+        }
+    }
+    names.sort();
+    Ok(crate::config::sha256_hex(names.join("\n").as_bytes()))
+}
+
+struct PageInputs {
+    rel: String, signature: i64, valid_from: String, invalid_at: String, opted_out: bool,
+}
+
 fn parse_one_file(
     sf: &ScannedFile, vault: &Path, ztable: &ZoneTable, kb_cfg: &crate::kb::KbConfig,
     auto_kb: bool, trig_overlays: &HashMap<String, Vec<String>>, cards_map: &HashMap<String, Vec<AnswerCard>>,
-) -> Option<ParsedDoc> {
-    let raw_bytes = fs::read(&sf.path).ok()?;
+    signature: i64, check_opt_out_only: bool, legacy: Option<&(String, String, String, String, String)>,
+) -> std::io::Result<(PageInputs, Option<ParsedDoc>)> {
+    let raw_bytes = fs::read(&sf.path)?;
     let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
     let (meta, body) = split_frontmatter(&raw_text);
     let canon_rel = ztable.canon(&sf.rel);
@@ -353,12 +400,16 @@ fn parse_one_file(
     let date = meta.get("date").cloned().unwrap_or_default();
     let project = meta.get("project").cloned().unwrap_or_default();
     let project_root = meta.get("project_root").cloned().unwrap_or_default();
-    let scope = meta.get("scope").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
-        if canon_rel.starts_with("02 经验与方法/防错规则/通用/") { "global".into() }
-        else if canon_rel.starts_with("02 经验与方法/防错规则/项目/") || !project_root.is_empty() { "project".into() }
-        else { String::new() }
-    });
+    let scope = crate::markdown::page_scope(&canon_rel, &meta);
     let session_id = meta.get("session").cloned().unwrap_or_default();
+    let opted_out = !session_id.is_empty() && crate::capture::session_opt_out_status(
+        meta.get("agent").map_or("", String::as_str), &session_id).map_err(std::io::Error::other)?;
+    let inputs = PageInputs {
+        rel: sf.rel.clone(), signature, opted_out,
+        valid_from: meta.get("valid_from").cloned().unwrap_or_default(),
+        invalid_at: meta.get("invalid_at").cloned().unwrap_or_default(),
+    };
+    if opted_out || check_opt_out_only { return Ok((inputs, None)); }
     let stem = Path::new(&sf.rel).file_stem().and_then(|s| s.to_str()).unwrap_or(&sf.rel);
     let title_raw = meta.get("title").filter(|s| !s.trim().is_empty()).cloned()
         .unwrap_or_else(|| { let h = first_heading(body); if h.is_empty() { stem.to_string() } else { h } });
@@ -380,7 +431,9 @@ fn parse_one_file(
         if let Some(cards) = cards_map.get(&sf.rel) {
             let hashes = page_card_hashes(&raw_bytes);
             for c in cards {
-                if hashes.contains(&c.sha) {
+                // Version-one questions are still useful search terms. An answer is
+                // never indexed, and must independently match the source at display.
+                if hashes.contains(&c.sha) && !c.q.trim().is_empty() {
                     trigger_parts.push(c.q.clone());
                     trigger_parts.extend(c.alts.iter().cloned());
                 }
@@ -389,6 +442,11 @@ fn parse_one_file(
     }
     let fts_title = fts_token_stream(&format!("{stem} {title_raw}"));
     let fts_triggers = fts_token_stream(&trigger_parts.join(" "));
+    // A v6 cache has no side-input stamps. Keep unchanged rows and vectors on first open.
+    if legacy.is_some_and(|(canon, old_kb, old_scope, triggers, old_how)|
+        *canon == canon_rel && *old_kb == kb_kind && *old_scope == scope
+        && *triggers == fts_triggers && *old_how == how)
+    { return Ok((inputs, None)); }
     let fts_body = if secret { String::new() } else { fts_token_stream(&redact(body)) };
 
     let mut all_terms: HashMap<String, bool> = HashMap::new();
@@ -443,15 +501,16 @@ fn parse_one_file(
     };
     let folder = sf.rel.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
 
-    Some(ParsedDoc {
+    Ok((inputs, Some(ParsedDoc {
         rel: sf.rel.clone(), canon_rel, mtime_ns: sf.mtime_ns, size: sf.size,
         tier, status, doc_type, scope, date, project, project_root, session_id,
         title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undistilled,
         fts_title, fts_triggers, fts_body, unique_terms, turns, passages, edges, name_keys, facts, folder, origin_score,
-    })
+    })))
 }
 
 fn delete_doc_by_rid(con: &Connection, rid: i64, rel: &str) -> rusqlite::Result<()> {
+    con.execute("DELETE FROM doc_inputs WHERE rel=?1", [rel])?;
     con.execute("DELETE FROM files WHERE rel = ?1", params![rel])?;
     con.execute("DELETE FROM docs_meta WHERE rid = ?1", params![rid])?;
     con.execute("DELETE FROM docs_fts WHERE rowid = ?1", params![rid])?;
@@ -498,28 +557,27 @@ fn recompute_causal_fact_supersedes(con: &Connection) -> rusqlite::Result<()> {
     )?;
     let rows: Vec<(i64, String, String, String, String, String, String, String, String, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?
-        .filter_map(Result::ok).collect();
+        .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
 
     let mut superseded = Vec::new();
-    for i in 0..rows.len() {
-        let (fid_new, ref proj_new, ref ent_new, ref slot_new, ref val_new, ref old_val_new, ref day_new, ref hm_new, ref scope_new, ref kind_new) = rows[i];
-        let (old_norm, new_norm) = (compact_norm(old_val_new), compact_norm(val_new));
-        for j in 0..i {
-            let (fid_old, ref proj_old, ref ent_old, ref slot_old, ref val_old, _, ref day_old, ref hm_old, ref scope_old, ref kind_old) = rows[j];
-            if kind_old != kind_new || scope_old != scope_new { continue; }
-            if scope_new != "global" {
-                if !proj_old.is_empty() && !proj_new.is_empty() {
-                    if !proj_old.eq_ignore_ascii_case(proj_new) { continue; }
-                } else if proj_old != proj_new || !ent_old.eq_ignore_ascii_case(ent_new) {
-                    continue;
-                }
-            }
-            let prev_val_norm = compact_norm(val_old);
-            let same_slot = !slot_new.is_empty() && slot_new == slot_old;
-            let arrow_replaces = !old_norm.is_empty() && old_norm.chars().count() >= 3 && prev_val_norm.contains(&old_norm);
-            if new_norm == prev_val_norm || arrow_replaces || (same_slot && (day_new, hm_new) > (day_old, hm_old)) {
-                superseded.push((fid_old, fid_new));
+    // A prompt, or a prefix synthesized from prose, is not a fact identity.
+    // Only a structured slot or a complete previous value can replace another decision.
+    let mut by_value = HashMap::new();
+    let mut by_slot = HashMap::new();
+    for (id,root,entity,slot,value,old,day,hm,scope,kind) in &rows {
+        if kind == "guardrail" { continue; }
+        let key = (root,entity,scope,kind);
+        let current = value.strip_prefix(&format!("原来 {old} → 改成 ")).unwrap_or(value);
+        let current = crate::markdown::evidence_key(current);
+        let previous = crate::markdown::evidence_key(old);
+        if !previous.is_empty() {
+            if let Some(prior) = by_value.remove(&(key,previous)) { superseded.push((prior,*id)); }
+        }
+        if let Some(prior) = by_value.insert((key,current),*id) { superseded.push((prior,*id)); }
+        if !slot.is_empty() && ![value,old].iter().any(|text| compact_norm(text).chars().take(24).eq(slot.chars())) {
+            if let Some((prior,d,t)) = by_slot.insert((key,slot),(*id,day,hm)) {
+                if (day,hm) > (d,t) { superseded.push((prior,*id)); }
             }
         }
     }
@@ -592,8 +650,26 @@ fn clear_embed_dirty_if_complete(con: &Connection, model: &str) {
     );
 }
 
+// A local index may contain private or superseded plaintext. Recreate the permitted
+// input from the current source, never authorize a cached passage by its ID alone.
+fn remote_passages(vault: &Path, rel: &str) -> HashSet<String> {
+    let Ok(root) = vault.canonicalize() else { return HashSet::new(); };
+    let path = root.join(rel);
+    if path.canonicalize().ok().as_ref() != Some(&path) { return HashSet::new(); }
+    let Ok(raw) = fs::read_to_string(&path) else { return HashSet::new(); };
+    let (meta, _) = split_frontmatter(&raw);
+    if !crate::markdown::model_source_allowed(&zones::canon(vault,rel), &meta, crate::import::load_import_state().allows_model())
+        || !crate::markdown::in_force(&meta, &crate::ops::effective_today().to_string())
+        || crate::kb::is_kb_rel(vault,rel)
+    { return HashSet::new(); }
+    let turns = parse_page_turns(&meta,&raw);
+    parse_page_passages(&meta,&raw,&turns).into_iter().filter(|p| !p.is_refusal)
+        .map(|p| if p.heading.is_empty() { p.text_raw } else { format!("{}: {}",p.heading,p.text_raw) })
+        .collect()
+}
+
 /// Incrementally embed any passage rows missing an up-to-date vector for the active embedding model.
-pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutated: bool) {
+fn sync_missing_embeddings(vault: &Path, con: &mut Connection, rebuild: bool, files_mutated: bool) {
     let model = embed::model_tag();
     if model.is_empty() { return; }
     let embed_dirty = con
@@ -610,11 +686,11 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
         if complete { return; }
     }
     let Ok(mut stmt) = con.prepare(
-        "SELECT p.passage_id, p.rid, p.heading, p.text_raw, e.content_hash, e.model
+        "SELECT p.passage_id, p.rid, p.heading, p.text_raw, e.content_hash, e.model, dm.rel
          FROM passages p
          JOIN docs_meta dm ON dm.rid = p.rid
          LEFT JOIN embeddings e ON e.unit_kind = 'passage' AND e.unit_id = p.passage_id
-         WHERE p.is_refusal = 0 AND dm.tier <> 'dead' AND (p.unit_kind <> 'answer' OR ?1)
+         WHERE p.is_refusal = 0 AND dm.tier <> 'dead' AND ((p.unit_kind <> 'answer' AND dm.kb_kind='') OR ?1)
          ORDER BY (p.unit_kind='answer'), CASE dm.tier WHEN 'rule' THEN 0 WHEN 'topic' THEN 1 WHEN 'project' THEN 2 WHEN 'inbox' THEN 3 WHEN 'log' THEN 4 ELSE 5 END ASC,
                   dm.date DESC, p.passage_id DESC",
     ) else { return; };
@@ -659,16 +735,19 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
         })();
         if let Err(e) = missing { eprintln!("lmemory: question indexing: {e}"); return; }
     }
-    if let Ok(rows) = stmt.query_map([!embed::remote_embedding_configured()], |r| {
+    let remote = embed::remote_embedding_configured();
+    let mut sources = HashMap::new();
+    if let Ok(rows) = stmt.query_map([!remote], |r| {
         Ok((
             r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_,String>(6)?,
         ))
     }) {
-        for (pid, rid, heading, text_raw, prev_h, prev_m) in rows.flatten() {
+        for (pid, rid, heading, text_raw, prev_h, prev_m, rel) in rows.flatten() {
             let full = if heading.is_empty() { text_raw } else { format!("{heading}: {text_raw}") };
             let chash = sha1_hex16(&full);
             if prev_h.as_deref() != Some(chash.as_str()) || prev_m.as_deref() != Some(model.as_str()) {
+                if remote { sources.insert(rid,rel); }
                 pending.push(("passage",pid, rid, chash, full));
             }
         }
@@ -701,7 +780,7 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
         if rebuild || pending.len() <= 256 { 0 }
         else if question_start <= 256 { question_start.max(128) } else { 128 }
     });
-    let truncated = budget > 0 && pending.len() > budget;
+    let truncated = !remote && budget > 0 && pending.len() > budget;
     if truncated {
         pending.truncate(budget);
     }
@@ -726,7 +805,20 @@ pub fn sync_missing_embeddings(con: &mut Connection, rebuild: bool, files_mutate
         eprintln!("[progress] embedding {count} passages ({model})...");
     }
     let mut completed_all = true;
-    for chunk in passages.chunks(64).chain(leads.chunks(64)).chain(queries.chunks(64)) {
+    let mut sent = 0;
+    for candidates in passages.chunks(64).chain(leads.chunks(64)).chain(queries.chunks(64)) {
+        if remote && budget != 0 && sent >= budget { completed_all = false; break; }
+        let allowed;
+        let chunk = if remote {
+            let mut checked = HashMap::new();
+            allowed = candidates.iter().filter(|(_,_,rid,_,text)| {
+                sources.get(rid).is_some_and(|rel| checked.entry(*rid)
+                    .or_insert_with(|| remote_passages(vault,rel)).contains(text))
+            }).take(if budget == 0 { usize::MAX } else { budget - sent }).cloned().collect::<Vec<_>>();
+            sent += allowed.len();
+            if allowed.is_empty() { continue; }
+            allowed.as_slice()
+        } else { candidates };
         let texts: Vec<String> = chunk.iter().map(|x| x.4.clone()).collect();
         let (tag, vectors) = if chunk[0].0 == "question" {
             (embed::QUESTION_MODEL, embed::question_vectors(&texts)
@@ -796,11 +888,18 @@ pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusql
 }
 
 pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: bool, sync_embed: bool) -> rusqlite::Result<RefreshStats> {
+    let opt_outs = opt_out_revision().map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     if force_rebuild {
         con.execute_batch("DELETE FROM meta WHERE k='schema';")?;
         ensure_schema(con)?;
     }
 
+    let opt_outs_changed = !con.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE k='session_opt_outs' AND v=?1)", [&opt_outs], |r| r.get::<_,bool>(0))?;
+    let session_pages = if opt_outs_changed {
+        con.prepare("SELECT rel FROM docs_meta WHERE session_id <> ''")?
+            .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?
+    } else { HashSet::new() };
     let scanned = scan_vault_files(vault);
     let mut existing: HashMap<String, (i64, i64, i64)> = HashMap::new();
     {
@@ -816,20 +915,45 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
         .map(|(rel, &(_, _, rid))| (rel.clone(), rid)).collect();
 
     let (mut added, mut changed, mut removed) = (0usize, 0usize, 0usize);
-    let to_parse: Vec<_> = scanned.iter().filter(|sf| {
-        existing.get(&sf.rel).is_none_or(|&(mt, sz, _)| mt != sf.mtime_ns || sz != sf.size)
+    let ztable = ZoneTable::load(vault);
+    let kb_cfg = read_kb_config(vault).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let auto_kb = kb_auto_on(vault);
+    let trig_overlays = load_trigger_overlays(vault);
+    let cards_map = load_answer_cards_map(vault);
+    let stamps = con.prepare("SELECT rel,signature FROM doc_inputs")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<HashMap<_,_>>>()?;
+    let mut legacy = HashMap::new();
+    if existing.len() > stamps.len() {
+        let mut st = con.prepare("SELECT d.rel,d.canon_rel,d.kb_kind,d.scope,f.triggers,d.how
+            FROM docs_meta d JOIN docs_fts f ON f.rowid=d.rid LEFT JOIN doc_inputs i ON i.rel=d.rel
+            WHERE i.rel IS NULL")?;
+        for row in st.query_map([], |r| Ok((r.get::<_,String>(0)?,(r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))))? {
+            let (rel, data) = row?;
+            legacy.insert(rel,data);
+        }
+    }
+    let mut shared = DefaultHasher::new();
+    (&ztable.lang,&ztable.pairs,auto_kb,crate::redact::redact_enabled()).hash(&mut shared);
+    let to_parse: Vec<_> = scanned.iter().filter_map(|sf| {
+        let rel = &sf.rel;
+        let mut hasher = shared.clone();
+        if cards_map.contains_key(rel) { "questions-v2".hash(&mut hasher); }
+        (crate::kb::is_declared(&kb_cfg,rel),crate::kb::is_marked_mine(&kb_cfg,rel),
+            trig_overlays.get(rel),cards_map.get(rel)).hash(&mut hasher);
+        let signature = hasher.finish() as i64;
+        let changed = existing.get(rel).is_none_or(|&(mt, sz, _)| mt != sf.mtime_ns || sz != sf.size);
+        let stale = changed || stamps.get(rel) != Some(&signature);
+        (stale || session_pages.contains(rel)).then_some((sf,signature,changed,!stale))
     }).collect();
 
     let migrate = !con.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k='answer_windows_v1')", [], |r| r.get::<_, bool>(0))?;
-    if migrate || !removed_list.is_empty() || !to_parse.is_empty() {
-        let ztable = ZoneTable::load(vault);
-        let kb_cfg = load_kb_config(vault);
-        let auto_kb = kb_auto_on(vault);
-        let trig_overlays = load_trigger_overlays(vault);
-        let cards_map = load_answer_cards_map(vault);
-        let parsed_docs: Vec<ParsedDoc> = to_parse.par_iter()
-            .filter_map(|sf| parse_one_file(sf, vault, &ztable, &kb_cfg, auto_kb, &trig_overlays, &cards_map))
-            .collect();
+    if migrate || opt_outs_changed || !removed_list.is_empty() || !to_parse.is_empty() {
+        let parsed_docs = to_parse.par_iter()
+            .map(|&(sf, signature, changed, check_only)| parse_one_file(sf, vault, &ztable, &kb_cfg, auto_kb, &trig_overlays,
+                &cards_map, signature, check_only, if changed { None } else { legacy.get(&sf.rel) }))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
 
         let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut next_rid = tx.query_row("SELECT COALESCE(MAX(rid), 0) FROM files", [], |r| r.get::<_, i64>(0))? + 1;
@@ -852,9 +976,26 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
         }
 
         let mut reuse = false;
-        for pd in &parsed_docs {
-            let current = indexed(&pd.rel)?;
-            if current.is_some_and(|(mt, sz, _)| (mt, sz) == (pd.mtime_ns, pd.size)) { continue; }
+        for (inputs, doc) in &parsed_docs {
+            let current = indexed(&inputs.rel)?;
+            let signature = tx.query_row("SELECT signature FROM doc_inputs WHERE rel=?1", [&inputs.rel],
+                |r| r.get::<_,i64>(0)).optional()?;
+            if current.as_ref() != existing.get(&inputs.rel) || signature.as_ref() != stamps.get(&inputs.rel) {
+                if inputs.opted_out { return Err(rusqlite::Error::InvalidQuery); }
+                continue;
+            }
+            if inputs.opted_out {
+                if let Some((_, _, rid)) = current {
+                    delete_doc_by_rid(&tx, rid, &inputs.rel)?;
+                    removed += 1;
+                }
+                continue;
+            }
+            if doc.is_none() && signature == Some(inputs.signature) { continue; }
+            let record_inputs = || tx.execute(
+                "INSERT OR REPLACE INTO doc_inputs(rel,signature,valid_from,invalid_at) VALUES (?1,?2,?3,?4)",
+                params![inputs.rel,inputs.signature,inputs.valid_from,inputs.invalid_at]);
+            let Some(pd) = doc else { record_inputs()?; continue; };
             let Ok(md) = fs::metadata(vault.join(&pd.rel)) else { continue };
             let mt = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i64);
             if mt != pd.mtime_ns || md.len() as i64 != pd.size { continue; }
@@ -881,6 +1022,7 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
                 let id = next_rid; next_rid += 1; id
             };
 
+            record_inputs()?;
             tx.execute("INSERT INTO files(rel, mtime_ns, size, rid) VALUES (?1, ?2, ?3, ?4)", params![pd.rel, pd.mtime_ns, pd.size, rid])?;
             tx.execute(
                 "INSERT INTO docs_meta(rid, rel, canon_rel, tier, status, doc_type, scope, date, project, project_root, session_id, title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undistilled)
@@ -953,18 +1095,25 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
                   AND t.is_refusal=0 AND t.is_digest=0 AND dm.tier<>'dead' AND dm.kb_kind='';
                 DROP TABLE temp.saved_vectors;")?;
         }
-        tx.execute("DELETE FROM term_stats", [])?;
-        tx.execute("INSERT INTO term_stats(term, df) SELECT term, COUNT(*) FROM doc_terms GROUP BY term", [])?;
-        recompute_causal_fact_supersedes(&tx)?;
-        tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('built_at', ?1)", params![Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()])?;
+        if !legacy.is_empty() || added + changed + removed > 0 || migrate {
+            tx.execute("DELETE FROM term_stats", [])?;
+            tx.execute("INSERT INTO term_stats(term, df) SELECT term, COUNT(*) FROM doc_terms GROUP BY term", [])?;
+            recompute_causal_fact_supersedes(&tx)?;
+            tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('built_at', ?1)", params![Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()])?;
+        }
         // A cancelled or lexical-only refresh must leave an explicit catch-up signal.
-        tx.execute("INSERT OR REPLACE INTO meta(k,v) VALUES ('embed_dirty','1')", [])?;
+        if added + changed + removed > 0 || migrate {
+            tx.execute("INSERT OR REPLACE INTO meta(k,v) VALUES ('embed_dirty','1')", [])?;
+        }
+        if opt_outs_changed {
+            tx.execute("INSERT OR REPLACE INTO meta(k,v) VALUES ('session_opt_outs',?1)", [&opt_outs])?;
+        }
         tx.commit()?;
     }
 
     let files_mutated = added + changed + removed > 0;
     if sync_embed {
-        sync_missing_embeddings(con, force_rebuild, files_mutated);
+        sync_missing_embeddings(vault, con, force_rebuild, files_mutated);
     }
     let _ = sync_cocite_jsonl(vault, con);
 

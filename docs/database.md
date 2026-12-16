@@ -1,6 +1,10 @@
 # Lmemory 数据库与状态存储文档
 
 ## 版本记录
+
+- `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已本地实施并定向验证（无表结构变更，沿用 `recall-rust-v6`，严格零外键、无需迁移，未提交/未部署）：落地 Top-N `files(rel)` 主键点查回盘、写入锁序与文件级 CAS 持久化边界 → 影响 `files`/`docs_meta`/`doc_inputs`/`meta` 只读使用与 `${LMEMORY_STATE_DIR}/locks/` → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
+- `20261215-immediate-rules` · 无需迁移。guardrail 的 when 记录日常问法；memory_facts 与 docs_meta 检查项目身份和状态，复核原页。经验卡为独立 provisional 建议，适用于字段只从通用内容取词；不进入事实召回。
+- `20261214-skill-scope` · 技能沿用 Markdown 存储和版本字段，无需迁移索引或移动项目文件。仅本地。
 - `20261213-recall-phase5-f` → `2026-12-13 19:31 +08:00` → 用户续办第五阶段并暂停跨语言专项。核对只读 v6 候选、会话状态和隔离快照。 工作区 `f90cfab14d0b`，见 REG-35，仅本地。
 - `20261213-recall-phase5-e` → `2026-12-13 18:58 +08:00` → 用户要求续办第五阶段，仅进程内的短历史与 v6 只读复核。工作区 `f90cfab14d0b`，见 REG-34，未发布。
 - `20261213-recall-phase5-d` → `2026-12-13 18:01 +08:00` → 用户要求续办第五阶段，复用原前缀索引，长问仅在查询侧补算。工作区 `f90cfab14d0b`，见 REG-33，未发布。
@@ -26,7 +30,7 @@
 1. **Markdown 唯一真相源**：用户记忆库（如 `~/Documents/第二大脑`）内的 `.md` 与 `.psv` 文件为唯一持久化权威源；SQLite 索引库位于记忆库外部 `${LMEMORY_CACHE_DIR:-~/.cache/lmemory}/`，随时可删除并从 Markdown 毫秒级全量重建。
 2. **禁止外键约束**：所有 SQLite 表严禁使用 `FOREIGN KEY` 约束；表间关联（如 `rid`、`rel`、`supersedes_id`）均使用普通整型/文本关联字段，在 Rust 索引事务内按确定性顺序增删更新以保证一致性。
 3. **本地明文存储（无脱敏默认策略）**：根据用户确认的产品规则，本地记忆库导入、索引与读取默认**不执行 `<redacted>` 掩码替换、不做机密页整页禁言屏蔽**，完整保留并展示本地原始信息（仅在显式设置 `LMEMORY_REDACT=1` 时启用脱敏兼容层）。
-4. **并发与事务保证**：SQLite `busy_timeout` 设为 `15000ms` 并附带最多 4 次退避重试；新建连接先只读检查 `PRAGMA journal_mode`（仅非 `wal` 时切换 WAL）并只读校验 `meta.schema == "recall-rust-v6"`（版本匹配时跳过全部建表/索引 DDL 写锁，避免并发 `refresh()` 时触发 `SQLITE_BUSY`）；增量刷新在单事务内对比 `(rel, mtime_ns, size)` 更新所有派生表（hooks 后台延迟嵌入通过 `meta('embed_dirty', '1')` 标记并在确认全量补齐后清除）；嵌入向量采用长度排序小批（`16` 条、单段截断 `480` 字符）+ 每 `64` 段独立事务提交，待嵌入数 `<=256`、`--rebuild` 或 `LMEMORY_EMBED_BUDGET=0` 时全量生成，超大库首次交互刷新默认 `128`（无文件变动且已有向量时跳过）；记忆库写入通过 `${LMEMORY_STATE_DIR}/locks/<vault_hash>.lock` 文件排他锁串行保护。
+4. **并发与事务保证**：SQLite `busy_timeout` 设为 `15000ms` 并附带最多 4 次退避重试；新建连接先只读检查 `PRAGMA journal_mode`（仅非 `wal` 时切换 WAL）并只读校验 `meta.schema == "recall-rust-v6"`（版本匹配时只在旧库缺少反查索引时补建一次 `idx_names_rel ON names(rel)`，其余连接跳过 DDL 写锁，避免并发 `refresh()` 时触发 `SQLITE_BUSY`）；增量刷新在单事务内对比 `(rel, mtime_ns, size)` 更新所有派生表（hooks 后台延迟嵌入通过 `meta('embed_dirty', '1')` 标记并在确认全量补齐后清除）；嵌入向量采用长度排序小批（`16` 条、单段截断 `480` 字符）+ 每 `64` 段独立事务提交，待嵌入数 `<=256`、`--rebuild` 或 `LMEMORY_EMBED_BUDGET=0` 时全量生成，超大库首次交互刷新默认 `128`（无文件变动且已有向量时跳过）；记忆库写入通过 `${LMEMORY_STATE_DIR}/locks/<vault_hash>.lock` 文件排他锁串行保护。
 
 ---
 
@@ -85,8 +89,24 @@ REG-35 不改表。当前主题仅在 DeltaSession 中保存上一明确主体�
   - `recalled.jsonl` & `recalled/*.json`：提问钩子下意识推送历史与会话内去重游标（设置 `LMEMORY_NO_QUERY_LOG=1`、`LMEMORY_NO_CAPTURE=1` 或 `ZEROGROK_CHILD_RUN=1` 时跳过追加 `recalled.jsonl`）。
   - `host-calls.jsonl` & `cli-circuit.json`：外部模型通道每日配额计数与连续失败熔断状态。
 - 记忆库内控制文件与持久化目录：`lmemory-zones.psv`、`lmemory-settings.psv`、`lmemory-kb.txt`、`90 系统文件/canonical_sources.psv`、`90 系统文件/自动化/记忆变更记录.md`、`90 系统文件/自动化/团队变更.jsonl`、`02 经验与方法/防错规则/{通用,项目/<项目名>}/`（独立防错规则页）、`02 经验与方法/技能/`（含 `managed: auto` 对话后自维护 Skill 页）。
+- 项目自动技能按非空 `project_root` 精确匹配。没有根目录的历史项目技能留在库里，可用 `skills show <id>` 查看。全局宿主只收到流程正文，来源和更新历史留在原页。
 - 状态目录与宿主同步清单补充：`guardrails-extract-<vault_hash12>.json` 记录离线防错规则提取游标；`agy-reflect-<hash16>.json` 记录 Antigravity `agy-hook stop` 反思节流状态；`locks/agy-import-<hash16>.lock` 为 Antigravity 后台导入单飞锁；各宿主同步目标目录（受 `LMEMORY_AUTO_SKILL_SYNC` / `LMEMORY_SKILL_SYNC_DIRS` 控制）以 `.lmemory-auto-skills.json` 隔离追踪自动同步的 `lmemory-auto-*` 子目录。
 - 模型与嵌入环境变量：
   - `LMEMORY_MODEL_DIR`：本地 ONNX 模型缓存目录（默认 `~/.cache/lmemory/models`），与 `LMEMORY_CACHE_DIR` 隔离存放，支持在隔离评测中复用已缓存的 `multilingual-e5-small`。
   - `LMEMORY_EMBED`：`0`/`false`/`off`/`no` 关闭嵌入并退回纯词法/subword/FTS5 离线模式（单元测试默认关闭）；其余值开启。
   - `LMEMORY_EMBED_BUDGET`：单次刷新嵌入段落数上限（默认 `--rebuild` 或待嵌入 `<=256` 时全量，超大库首次交互刷新默认 `128`；设 `0` 可显式全量），未改动库若已有向量则自动跳过以免阻塞重复查询。
+
+---
+
+## 4. Mote P0 轻量改造存储与持久化边界（`20261216-1812-mote-p0-lightweight`，已本地实现，无 Schema 迁移）
+
+来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md)（REQ-01 / REQ-03 / REQ-04，未提交/未部署）：
+
+1. **零表变更与零外键**：未修改 `src/index.rs` 与 `recall-rust-v6` 任何表/列/索引，`rg "FOREIGN KEY" src/index.rs` 为 0 命中，不触发存量缓存重建。
+2. **新增只读查询路径与执行计划依据**：
+   - Top-N 回盘核验仅对最终候选（`<=12` 顺延上限）按 `files.rel` 主键点查 `SELECT mtime_ns, size FROM files WHERE rel = ?1`（命中主键索引 `sqlite_autoindex_files_1`），仅磁盘 `(mtime_ns, size)` 漂移时才读单页重校验并同步刷新 `status`/`tier`/`how`/`title`/`source_url`（guardrail 漂移亦置 `stale_index_detected`），在 MCP `CachedConn` 置 `needs_refresh=true` 延后至下次请求增量刷新（不污染当前只读快照事务）。
+   - `doctor --json` 以 `SQLITE_OPEN_READ_ONLY` 只读打开健康缓存库检查 `meta(schema, embed_dirty, vector_profile)`、`PRAGMA quick_check(1)` 与 `docs_meta` 计数，缓存不存在或损坏时走内存 `index::preview_snapshot(v)` + `execute_route_lexical` 且绝不新建 `.sqlite` 文件或下载模型。
+   - `why::exclusions` 通过 `LEFT JOIN doc_inputs i ON i.rel = d.rel` 一次统计 `validity_window` 与 `project_context_unknown` 排除计数，零 N+1。
+3. **文件锁序与磁盘持久化边界（已本地落地）**：
+   - 全局锁严格遵循单向层次，禁止反向重入与在持 `vault_lock` 时调 LLM：`外层作业锁 (nightly-<vault_hash16> / import / auto-skill-sync)` → `vault_lock (<vault_hash16>)` → `内层日志锁 (team-<vault_hash16>)`；`cli_nightly`/`cli_daily_evolution` 在入口顶部（模型探测与健康页写入前）即获取非阻塞 `nightly-<v>`。
+   - `atomic_write` 已增加进程内 `AtomicU64` 序号 + `create_new(true)` + `sync_all()` + 父目录 `fsync`；新增 `cas_write_file`（拒写 symlink，macOS `renamex_np(RENAME_SWAP)` / Linux glibc `renameat2(RENAME_EXCHANGE)` 核验被换出旧字节 SHA-256，并发外部改动落盘 `0600` `.recovery` / `.recovery2` 保留且如实返回 `restored: bool`；Windows/不支持 FS 回退持锁二次核对 + `rename`）。

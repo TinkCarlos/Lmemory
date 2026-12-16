@@ -6,4 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "skill" / "lmemory"
 from _rust_shim import exec_rust
 
 if __name__ == "__main__":
-    raise SystemExit(exec_rust("import"))
+    argv = list(sys.argv[1:])
+    if "--intraday" not in argv:
+        argv = ["--intraday", *argv]
+    raise SystemExit(exec_rust("import", argv))

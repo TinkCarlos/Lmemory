@@ -1,13 +1,14 @@
 use crate::associate::{self, supersede_sides};
 use crate::canonical;
 use crate::config::{
-    acquire_vault_lock, atomic_write, env_flag_on, expand_tilde, home_dir, keys_file,
-    load_keys_env, project_root, sha256_hex, state_dir, vault_path, vault_settings,
+    acquire_named_lock, acquire_vault_lock, atomic_write, cas_write_file, env_flag_on, expand_tilde,
+    home_dir, keys_file, load_keys_env, project_root, sha256_hex, state_dir, vault_lock_key,
+    vault_path, vault_settings,
 };
 use crate::index;
 use crate::markdown::{extract_wikilinks, in_force, split_frontmatter, tier_of, DEAD_STATUSES};
 use crate::recall;
-use crate::redact::{is_secret_page, redact};
+use crate::redact::{is_outbound_secret_page, is_secret_page, redact, redact_secrets_always};
 use crate::tokenize::{compact_norm, is_cjk, tokens};
 use crate::zones::{self, experience_rel, normalize_inside_vault, skills_rel};
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, Utc};
@@ -65,8 +66,6 @@ static GENERIC_CORR_RE: Lazy<Regex> = Lazy::new(|| {
 static TIME_STAMP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[（(]\s*\d{1,2}:\d{2}\s*[)）]|\b\d{1,2}:\d{2}\b").unwrap());
 static DISTINCT_TERM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[A-Za-z0-9][A-Za-z0-9.+_-]*").unwrap());
 static CJK_RUN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\u4e00-\u9fff]+").unwrap());
-static PENDING_CAND_ZH_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^- （(\d{2}:\d{2})）(.*) — 项目 (.*?)，会话 `(?:claude|codex|cursor|antigravity|pi):([0-9A-Za-z?-]+)`，命中「(.*?)」，(.+)$").unwrap());
-static PENDING_CAND_EN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"^- \((\d{2}:\d{2})\) (.*) — project (.*?), session `(?:claude|codex|cursor|antigravity|pi):([0-9A-Za-z?-]+)`, cue "(.*?)", (.+)$"#).unwrap());
 static EXP_FIELD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^\s*[-*]\s*(处境|做法|结果|通用说法|适用于|出处|Situation|Action|Result|Lesson|When|Source)\s*[:：]\s*(.+)$").unwrap());
 static SPLIT_PHRASE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[;；,，、/|]").unwrap());
 static FIGURE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\d+(?:[.:/×x]\d+)*").unwrap());
@@ -88,10 +87,14 @@ static AI_BAD_ADVICE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:建议�
 static AI_MISSING_TEST_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:没跑测试|没有跑测试|没执行测试|没有执行测试|忘了测试|漏跑测试|没做测试|没有测试|没验证|没有验证|didn'?t run test|forgot to test|no tests? run|skip(?:ped)? test|without testing)").unwrap());
 static AI_PROCESS_RULE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:以后都|以后一律|下次不要|下次一定|不要再|别再|必须先|记住|一律|锁死|不对[，,。！!]|这个就不对|这不对|改的还是不对|from now on|don'?t ever|never again|stop doing|always use)").unwrap());
 
-fn run_git(vault: &Path, args: &[&str]) -> Option<(i32, String, String)> {
-    let out = Command::new("git").arg("-C").arg(vault).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).output().ok()?;
+fn run_git_env(vault: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Option<(i32, String, String)> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(vault).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in extra_env { cmd.env(k, v); }
+    let out = cmd.output().ok()?;
     Some((out.status.code().unwrap_or(1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
 }
+fn run_git(vault: &Path, args: &[&str]) -> Option<(i32, String, String)> { run_git_env(vault, args, &[]) }
 fn is_git_repo(vault: &Path) -> bool { vault.join(".git").exists() && run_git(vault, &["rev-parse", "--is-inside-work-tree"]).is_some_and(|(c, _, _)| c == 0) }
 fn rel_from_vault(vault: &Path, path: &Path) -> String { path.strip_prefix(vault).unwrap_or(path).to_string_lossy().replace('\\', "/") }
 fn canon_wikilink(vault: &Path, path: &Path) -> String {
@@ -149,37 +152,180 @@ fn unique_run_id(vault: &Path, run_override: Option<&str>) -> String {
     if max_n == 0 { base } else { format!("{base}-{}", max_n + 1) }
 }
 
-fn git_commit_rels(vault: &Path, rels: &[String], message: &str, who: Option<&str>, need_sha: bool) -> String {
-    if !is_git_repo(vault) || rels.is_empty() { return String::new(); }
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitCommitOutcome {
+    Committed(String),
+    NotGitRepo,
+    NoChange,
+    Skipped(&'static str),
+    Failed(String),
+}
+
+struct TempIndexGuard(PathBuf);
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        let lock = PathBuf::from(format!("{}.lock", self.0.display()));
+        let _ = fs::remove_file(lock);
+    }
+}
+
+fn git_dir_for(vault: &Path) -> Option<PathBuf> {
+    if let Some((0, out, _)) = run_git(vault, &["rev-parse", "--absolute-git-dir"]) {
+        let p = PathBuf::from(out.trim());
+        if p.is_absolute() { return Some(p); }
+    }
+    let (0, out, _) = run_git(vault, &["rev-parse", "--git-dir"])? else { return None; };
+    let p = PathBuf::from(out.trim());
+    let joined = if p.is_absolute() { p } else { vault.join(p) };
+    Some(if joined.is_absolute() {
+        joined
+    } else {
+        fs::canonicalize(&joined).or_else(|_| env::current_dir().map(|c| c.join(&joined))).unwrap_or(joined)
+    })
+}
+
+fn git_operation_in_progress(git_dir: &Path) -> bool {
+    ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|marker| git_dir.join(marker).exists())
+}
+
+/// Commit only `rels` using an isolated temporary GIT_INDEX_FILE + update-ref CAS,
+/// leaving unrelated user-staged entries in the real `.git/index` completely untouched.
+fn git_commit_rels(vault: &Path, rels: &[String], message: &str, who: Option<&str>, _need_sha: bool) -> GitCommitOutcome {
+    if !is_git_repo(vault) { return GitCommitOutcome::NotGitRepo; }
+    if rels.is_empty() { return GitCommitOutcome::NoChange; }
+    let Some(git_dir) = git_dir_for(vault) else { return GitCommitOutcome::NotGitRepo; };
+    if git_operation_in_progress(&git_dir) {
+        return GitCommitOutcome::Skipped("git operation in progress");
+    }
+
+    let head_check = run_git(vault, &["rev-parse", "--verify", "HEAD"]);
+    let has_head = head_check.as_ref().is_some_and(|(c, _, _)| *c == 0);
     let mut uniq = Vec::new();
     for r in rels {
         let clean = r.replace('\\', "/").trim_start_matches('/').to_string();
         if clean.is_empty() || uniq.contains(&clean) { continue; }
-        if vault.join(&clean).exists() || run_git(vault, &["ls-files", "--", &clean]).is_some_and(|(_, o, _)| !o.trim().is_empty()) {
+        let tracked = if has_head {
+            run_git_env(vault, &["ls-tree", "--name-only", "HEAD", "--", &clean], &[("GIT_LITERAL_PATHSPECS", "1")])
+                .is_some_and(|(c, o, _)| c == 0 && !o.trim().is_empty())
+        } else {
+            false
+        };
+        if vault.join(&clean).exists() || tracked {
             uniq.push(clean);
         }
     }
-    if uniq.is_empty() { return String::new(); }
-    let mut add_args: Vec<&str> = vec!["add", "-A", "--"];
-    add_args.extend(uniq.iter().map(String::as_str));
-    let _ = run_git(vault, &add_args);
-    let author_flag = who.map(str::trim).filter(|w| !w.is_empty() && !matches!(*w, "local" | "cli")).map(|w| {
-        let safe: String = w.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect();
-        format!("{w} <{safe}@lmemory.invalid>")
-    });
-    let mut args = vec!["-c", "user.name=lmemory-capture", "-c", "user.email=lmemory@local", "commit", "-q"];
-    if let Some(ref af) = author_flag { args.extend(["--author", af.as_str()]); }
-    args.extend(["-m", message, "--only", "--"]);
-    args.extend(uniq.iter().map(String::as_str));
-    let Some((0, _, _)) = run_git(vault, &args) else { return String::new(); };
-    if need_sha { run_git(vault, &["rev-parse", "HEAD"]).map(|(_, o, _)| o.trim().to_string()).unwrap_or_default() } else { "committed".into() }
+    if uniq.is_empty() { return GitCommitOutcome::NoChange; }
+
+    let (author_name, author_email) = match who.map(str::trim).filter(|w| !w.is_empty() && !matches!(*w, "local" | "cli")) {
+        Some(w) => {
+            let safe: String = w.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect();
+            (w.to_string(), format!("{safe}@lmemory.invalid"))
+        }
+        None => ("lmemory-capture".to_string(), "lmemory@local".to_string()),
+    };
+
+    for attempt in 0..2 {
+        let head_oid = run_git(vault, &["rev-parse", "--verify", "HEAD"])
+            .filter(|(c, _, _)| *c == 0)
+            .map(|(_, o, _)| o.trim().to_string());
+        let head_tree = head_oid.as_ref().and_then(|h| {
+            run_git(vault, &["rev-parse", "--verify", &format!("{h}^{{tree}}")])
+                .filter(|(c, _, _)| *c == 0)
+                .map(|(_, o, _)| o.trim().to_string())
+        });
+
+        let tmp_idx = TempIndexGuard(git_dir.join(format!(
+            "lmemory-idx-{}-{}-{}",
+            std::process::id(),
+            attempt,
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        )));
+        let idx_str = tmp_idx.0.to_string_lossy().into_owned();
+        let idx_env = [("GIT_INDEX_FILE", idx_str.as_str()), ("GIT_LITERAL_PATHSPECS", "1")];
+
+        if let Some(ref h) = head_oid {
+            if !run_git_env(vault, &["read-tree", h], &idx_env).is_some_and(|(c, _, _)| c == 0) {
+                return GitCommitOutcome::Failed("git read-tree failed".into());
+            }
+        }
+        let mut add_args: Vec<&str> = vec!["add", "-A", "--"];
+        add_args.extend(uniq.iter().map(String::as_str));
+        if !run_git_env(vault, &add_args, &idx_env).is_some_and(|(c, _, _)| c == 0) {
+            return GitCommitOutcome::Failed("git add into isolated index failed".into());
+        }
+        let Some((0, tree_out, _)) = run_git_env(vault, &["write-tree"], &idx_env) else {
+            return GitCommitOutcome::Failed("git write-tree failed".into());
+        };
+        let new_tree = tree_out.trim().to_string();
+        if head_tree.as_deref() == Some(new_tree.as_str()) {
+            return GitCommitOutcome::NoChange;
+        }
+
+        let mut ct_args = vec!["commit-tree", new_tree.as_str()];
+        if let Some(ref h) = head_oid {
+            ct_args.extend(["-p", h.as_str()]);
+        }
+        ct_args.extend(["-m", message]);
+        let commit_env = [
+            ("GIT_AUTHOR_NAME", author_name.as_str()),
+            ("GIT_AUTHOR_EMAIL", author_email.as_str()),
+            ("GIT_COMMITTER_NAME", "lmemory-capture"),
+            ("GIT_COMMITTER_EMAIL", "lmemory@local"),
+        ];
+        let Some((0, cid_out, _)) = run_git_env(vault, &ct_args, &commit_env) else {
+            return GitCommitOutcome::Failed("git commit-tree failed".into());
+        };
+        let new_commit = cid_out.trim().to_string();
+        let old_oid = head_oid.as_deref().unwrap_or("0000000000000000000000000000000000000000");
+        match run_git(vault, &["update-ref", "HEAD", &new_commit, old_oid]) {
+            Some((0, _, _)) => {
+                drop(tmp_idx);
+                // Align only our committed paths in the real index so unrelated staged files stay untouched.
+                let mut reset_args: Vec<&str> = vec!["reset", "--quiet", "HEAD", "--"];
+                reset_args.extend(uniq.iter().map(String::as_str));
+                let _ = run_git_env(vault, &reset_args, &[("GIT_LITERAL_PATHSPECS", "1")]);
+                return GitCommitOutcome::Committed(new_commit);
+            }
+            _ if attempt == 0 => continue,
+            _ => return GitCommitOutcome::Failed("HEAD moved concurrently".into()),
+        }
+    }
+    GitCommitOutcome::Failed("git commit failed".into())
 }
 
 pub fn record_ledger_and_commit(vault: &Path, summary: &str, lines: &[String], touched_rels: &[String], who: Option<&str>, run_override: Option<&str>) -> (String, String) {
     let rid = unique_run_id(vault, run_override);
     let exe_cmd = format!("lmemory --vault '{}' import --undo {rid}", vault.display());
-    let sha = git_commit_rels(vault, touched_rels, &format!("Lmemory 自动沉淀 {summary}\n\n[lmemory-run {rid}]"), who, true);
-    let where_str = if sha.is_empty() { "库不是 git 仓库，没有提交可撤；".into() } else { format!("提交 `{}`；", sha.chars().take(10).collect::<String>()) };
+    let outcome = git_commit_rels(vault, touched_rels, &format!("Lmemory 自动沉淀 {summary}\n\n[lmemory-run {rid}]"), who, true);
+    let (sha, where_str, undo_hint) = match outcome {
+        GitCommitOutcome::Committed(s) => {
+            let short: String = s.chars().take(10).collect();
+            (s, format!("提交 `{short}`；"), exe_cmd.clone())
+        }
+        GitCommitOutcome::NotGitRepo => (
+            String::new(),
+            "库不是 git 仓库，没有提交可撤；".into(),
+            "the vault is not a git repository; revert the pages by hand".into(),
+        ),
+        GitCommitOutcome::NoChange => (
+            String::new(),
+            "内容无变化，未生成新提交；".into(),
+            "no git diff recorded".into(),
+        ),
+        GitCommitOutcome::Skipped(reason) => (
+            String::new(),
+            format!("已跳过自动提交（{reason}）；"),
+            format!("git commit skipped ({reason})"),
+        ),
+        GitCommitOutcome::Failed(reason) => (
+            String::new(),
+            format!("自动提交失败（{reason}）；"),
+            format!("git commit failed ({reason}); revert by hand"),
+        ),
+    };
     let mut sec = format!("## {} · {summary} (run {rid})\n\n{where_str}撤销这一轮：`{exe_cmd}`\n\n", Local::now().format("%Y-%m-%d %H:%M"));
     if !lines.is_empty() { sec.push_str(&lines.join("\n")); if !sec.ends_with('\n') { sec.push('\n'); } }
     let (lp, rot) = append_to_ledger(vault, &sec);
@@ -188,13 +334,14 @@ pub fn record_ledger_and_commit(vault: &Path, summary: &str, lines: &[String], t
         if let Some(r) = rot { lrels.push(rel_from_vault(vault, &r)); }
         let _ = git_commit_rels(vault, &lrels, &format!("Lmemory 自动沉淀 变更记录 run {rid}"), who, false);
     }
-    (rid, if sha.is_empty() { "the vault is not a git repository; revert the pages by hand".into() } else { exe_cmd })
+    (rid, undo_hint)
 }
 
 pub fn undo_run(vault: &Path, rid: &str) -> Result<String, String> {
     let clean = rid.trim();
     if clean.is_empty() { return Err("run id is required".into()); }
     if !is_git_repo(vault) { return Err("the vault is not a git repository".into()); }
+    let _lock = acquire_vault_lock(vault).map_err(|e| format!("vault lock failed: {e}"))?;
     let tag = format!("[lmemory-run {clean}]");
     let found: Vec<String> = run_git(vault, &["log", "--format=%H", "-F", "--grep", &tag]).map(|(_, o, _)| o.split_whitespace().map(String::from).collect()).unwrap_or_default();
     let Some(target) = found.first() else { return Err(format!("no commit tagged {tag}")); };
@@ -221,7 +368,7 @@ pub fn note_now(vault: &Path, text: &str, kind: &str, who: &str, client: &str, r
     if clean.is_empty() { return Err("text is required".into()); }
     if clean.chars().count() > TEXT_MAX_CHARS { return Err(format!("text is longer than {TEXT_MAX_CHARS} characters: write one sentence")); }
     let kind_zh = match kind.trim() { "decision" => "决定", "correction" => "纠正", "note" => "备注", _ => return Err("kind must be one of decision, correction, note".into()) };
-    let _lock = acquire_vault_lock(vault).ok();
+    let _lock = acquire_vault_lock(vault).map_err(|e| format!("vault lock failed: {e}"))?;
     let now = Local::now();
     let (day, hm) = (now.format("%Y-%m-%d").to_string(), now.format("%H:%M").to_string());
     let dir = zones::path(vault, NOTES_DIR_REL);
@@ -281,18 +428,13 @@ fn corr_words(text: &str) -> (HashSet<String>, HashSet<String>) {
 }
 
 fn grounded_line_index(old_stmt: &str, page_text: &str) -> Option<usize> {
-    let lines: Vec<&str> = page_text.lines().collect();
-    let flat_old = old_stmt.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !flat_old.is_empty() {
-        if let Some(i) = lines.iter().position(|ln| ln.split_whitespace().collect::<Vec<_>>().join(" ").contains(&flat_old)) { return Some(i); }
-    }
-    let (ot, og) = corr_words(old_stmt);
-    let denom = (ot.len() + og.len()).max(1) as f64;
-    lines.iter().enumerate()
-        .map(|(i, ln)| { let (lt, lg) = corr_words(ln); (((ot.intersection(&lt).count() + og.intersection(&lg).count()) as f64) / denom, i) })
-        .filter(|(s, _)| *s >= 0.6)
-        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(_, i)| i)
+    let (meta, body) = split_frontmatter(page_text);
+    if meta.get("type").is_some_and(|s| s == "guardrail") && extract_guardrail_fields_from_page(page_text).2 != old_stmt { return None; }
+    let offset = page_text.lines().count().saturating_sub(body.lines().count());
+    body.lines().position(|ln| {
+        let line = ln.trim().trim_start_matches("- ").trim_start_matches("* ").split_whitespace().collect::<Vec<_>>().join(" ");
+        line == old_stmt || ["正确规则：", "Rule: ", "现在：", "Now: "].iter().any(|prefix| line.strip_prefix(prefix) == Some(old_stmt))
+    }).map(|i| i + offset)
 }
 
 pub(crate) fn set_frontmatter_fields(text: &str, fields: &[(&str, String)]) -> String {
@@ -316,68 +458,79 @@ fn is_small_decision_page(text: &str) -> bool {
     split_frontmatter(text).1.lines().filter(|ln| { let t = ln.trim(); !t.is_empty() && !t.starts_with('#') }).count() <= SMALL_PAGE_LINES
 }
 
-fn resolve_wikilink_file(vault: &Path, link: &str) -> Option<PathBuf> {
-    let clean = link.trim().strip_suffix(".md").unwrap_or(link.trim());
-    let c1 = vault.join(format!("{clean}.md"));
-    if c1.is_file() { return Some(c1); }
-    let c2 = zones::path(vault, &zones::canon(vault, &format!("{clean}.md")));
-    c2.is_file().then_some(c2)
+// The vault itself may be a host alias. Managed paths beneath it may never redirect writes.
+fn managed_vault_path(vault: &Path, rel: &str) -> Result<PathBuf, String> {
+    let path = normalize_inside_vault(vault, rel)?;
+    let normalized = path.strip_prefix(vault).map_err(|_| "outside vault")?;
+    let mut current = vault.to_path_buf();
+    for part in normalized.components() {
+        let name = part.as_os_str().to_string_lossy();
+        if name.starts_with('.') || name.eq_ignore_ascii_case("Clippings") {
+            return Err("protected vault path".into());
+        }
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(m) if m.is_symlink() => return Err(format!("linked managed path: {}", current.display())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(path)
 }
 
-fn follow_supersede_head(vault: &Path, start: PathBuf, memo: &mut HashMap<PathBuf, Option<PathBuf>>) -> Option<PathBuf> {
-    let (mut seen, mut cur, mut head) = (Vec::new(), Some(start), None);
-    while let Some(p) = cur.take() {
-        if seen.len() >= CHAIN_MAX_STEPS { break; }
-        if let Some(c) = memo.get(&p) { head = c.clone(); break; }
-        if seen.contains(&p) { break; }
-        seen.push(p.clone());
-        let Ok(raw) = fs::read_to_string(&p) else { break; };
-        let (meta, _) = split_frontmatter(&raw);
-        if meta.get("status").map(|s| s.to_lowercase()).as_deref() != Some("superseded") { head = Some(p); break; }
-        let links = extract_wikilinks(meta.get("superseded_by").map(String::as_str).unwrap_or(""));
-        cur = links.last().and_then(|lk| resolve_wikilink_file(vault, lk));
+fn correction_target(vault: &Path, rel: &str) -> Result<(PathBuf, String), String> {
+    let path = managed_vault_path(vault, rel)?;
+    let resolved = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    let root = fs::canonicalize(vault).map_err(|e| e.to_string())?;
+    let rel = resolved.strip_prefix(&root).map_err(|_| "target outside vault")?;
+    let canon = zones::canon(vault, &rel.to_string_lossy().replace('\\', "/"));
+    let raw = fs::read_to_string(&resolved).map_err(|e| e.to_string())?;
+    if !canon.ends_with(".md") || canon.split('/').any(|p| p.starts_with('.'))
+        || canon.starts_with("90 系统文件/") || canon.starts_with("Clippings/")
+        || is_secret_page(&canon, &split_frontmatter(&raw).0) {
+        return Err("protected page cannot be corrected".into());
     }
-    for s in seen { memo.insert(s, head.clone()); }
-    head
+    Ok((vault.join(rel), raw))
+}
+
+fn check_target_scope(meta: &BTreeMap<String, String>, scope: &str, project: &str, root: &str) -> Result<(), String> {
+    let bound = meta.get("project").is_some_and(|s| !s.is_empty()) || meta.get("project_root").is_some_and(|s| !s.is_empty());
+    if meta.get("scope").is_some_and(|s| s != scope)
+        || ((bound || meta.get("scope").is_some_and(|s| s == "project"))
+            && (scope != "project" || meta.get("project_root").map_or("", String::as_str) != root
+                || meta.get("project").is_none_or(|p| !p.eq_ignore_ascii_case(project)))) {
+        return Err("target page is outside this project".into());
+    }
+    Ok(())
+}
+
+fn follow_supersede_head(vault: &Path, link: &str, scope: &str, project: &str, root: &str) -> Result<PathBuf, String> {
+    let mut current = link.to_string();
+    let mut seen = HashSet::new();
+    for _ in 0..CHAIN_MAX_STEPS {
+        let rel = format!("{}.md", current.trim().trim_end_matches(".md"));
+        let (p, raw) = correction_target(vault, &zones::real(vault, &zones::canon(vault, &rel)))?;
+        if !seen.insert(p.clone()) { return Err("cycle in correction chain".into()); }
+        let meta = split_frontmatter(&raw).0;
+        check_target_scope(&meta, scope, project, root)?;
+        if !matches!(meta.get("type").map(String::as_str), Some("guardrail" | "correction"))
+            || !meta.get("source").is_some_and(|s| s.starts_with("lmemory-") || s.starts_with("krouter-")) {
+            return Err("linked target is not a managed correction".into());
+        }
+        if meta.get("status").is_none_or(|s| s != "superseded") {
+            if !in_force(&meta, &effective_today().to_string()) { return Err("inactive correction target".into()); }
+            return Ok(p);
+        }
+        let links = extract_wikilinks(meta.get("superseded_by").map_or("", String::as_str));
+        if links.len() != 1 { return Err("missing or ambiguous correction link".into()); }
+        current = links[0].clone();
+    }
+    Err("correction chain too long".into())
 }
 
 fn extract_now_line(text: &str) -> String {
     text.lines().find_map(|ln| ln.strip_prefix("- 现在：").or_else(|| ln.strip_prefix("- Now: "))).map(|r| r.trim().chars().take(200).collect()).unwrap_or_default()
-}
-
-fn settle_today_candidates(vault: &Path, day: &str, new_stmt: &str, link_new: &str) -> (usize, Vec<PathBuf>) {
-    let folder = zones::path(vault, NOTES_DIR_REL);
-    if !folder.is_dir() { return (0, Vec::new()); }
-    let (mut settled, mut touched) = (0usize, Vec::new());
-    let (nt, ng) = corr_words(new_stmt);
-    for name in [format!("{day}｜纠正候选.md"), format!("{day}｜Correction candidates.md")] {
-        let p = folder.join(name);
-        let Ok(raw) = fs::read_to_string(&p) else { continue; };
-        let (mut lines, mut changed): (Vec<String>, bool) = (raw.lines().map(String::from).collect(), false);
-        for line in &mut lines {
-            let Some((said, tail, is_en)) = PENDING_CAND_ZH_RE.captures(line).map(|c| (c[2].to_string(), c[6].to_string(), false))
-                .or_else(|| PENDING_CAND_EN_RE.captures(line).map(|c| (c[2].to_string(), c[6].to_string(), true))) else { continue; };
-            if !matches!(tail.as_str(), "待下次蒸馏判定" | "待蒸馏确认" | "pending the next distill") { continue; }
-            let (ct, cg) = corr_words(&said);
-            let sg = cg.intersection(&ng).count();
-            if ct.intersection(&nt).count() > 0 || (sg >= 3 && (sg as f64) / (cg.len().max(1) as f64) >= 0.3) {
-                let pfx = line.len().saturating_sub(tail.len());
-                *line = format!("{}{}", &line[..pfx], if is_en { format!("verdict: holds → {link_new}: {new_stmt}") } else { format!("判定：成立 → {link_new}：{new_stmt}") });
-                changed = true; settled += 1;
-            }
-        }
-        if changed { let _ = atomic_write(&p, format!("{}\n", lines.join("\n")).as_bytes()); touched.push(p); }
-    }
-    (settled, touched)
-}
-
-fn corr_jaccard(a: &str, b: &str) -> f64 {
-    let ((ta, ga), (tb, gb)) = (corr_words(a), corr_words(b));
-    let (na, nb) = (ta.len() + ga.len(), tb.len() + gb.len());
-    if na == 0 || nb == 0 { return 0.0; }
-    let inter = (ta.intersection(&tb).count() + ga.intersection(&gb).count()) as f64;
-    let union = (na + nb) as f64 - inter;
-    if union <= 0.0 { 0.0 } else { inter / union }
 }
 
 fn corr_similar(a: &str, b: &str) -> bool {
@@ -458,7 +611,7 @@ pub fn resolve_guardrail_scope(explicit_scope: Option<&str>, rule: &str, wrong: 
     ("project".into(), (if has_proj { "inferred" } else { "uncertain" }).into(), pname, pr)
 }
 
-fn extract_guardrail_fields_from_page(raw: &str) -> (String, String, String, usize) {
+pub(crate) fn extract_guardrail_fields_from_page(raw: &str) -> (String, String, String, usize) {
     let (meta, body) = split_frontmatter(raw);
     let (mut when, mut wrong, mut rule) = (meta.get("when").cloned().unwrap_or_default(), String::new(), String::new());
     for ln in body.lines().map(str::trim) {
@@ -487,7 +640,7 @@ fn fm_head_of(updated_fm: &str) -> &str {
 }
 
 pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<CorrectResult, String> {
-    let _lock = acquire_vault_lock(vault).ok();
+    let _lock = acquire_vault_lock(vault).map_err(|e| e.to_string())?;
     let norm_ws = |o: Option<&str>| redact(o.unwrap_or("")).split_whitespace().collect::<Vec<_>>().join(" ");
     let (new_clean, mut old_clean, when_clean) = (norm_ws(Some(input.new_text)), norm_ws(input.old_text), norm_ws(input.when));
     if new_clean.is_empty() { return Err("new is required: the decision or rule as it stands now, in the user's words".into()); }
@@ -504,28 +657,24 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
     if let Some(raw_p) = input.page.map(str::trim).filter(|s| !s.is_empty()) {
         let with_md = format!("{}.md", raw_p.trim_start_matches('/').trim_end_matches(".md"));
         let err_msg = || format!("page {raw_p:?} is not a note in this vault that a correction can supersede");
-        let cand_path = normalize_inside_vault(vault, &zones::real(vault, &zones::canon(vault, &with_md))).or_else(|_| normalize_inside_vault(vault, &with_md)).map_err(|_| err_msg())?;
-        if !cand_path.is_file() { return Err(err_msg()); }
-        let vault_c = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
-        let file_c = fs::canonicalize(&cand_path).map_err(|e| e.to_string())?;
-        if !file_c.starts_with(&vault_c) { return Err(err_msg()); }
-        let real_rel = file_c.strip_prefix(&vault_c).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        target_canon_rel = zones::canon(vault, &real_rel);
-        target_text = fs::read_to_string(vault.join(&real_rel)).map_err(|e| e.to_string())?;
+        let real = zones::real(vault, &zones::canon(vault, &with_md));
+        let (cand_path, raw) = correction_target(vault, &real).map_err(|_| err_msg())?;
+        target_canon_rel = zones::canon(vault, &rel_from_vault(vault, &cand_path));
+        target_text = raw;
         target_meta = split_frontmatter(&target_text).0;
-        if target_canon_rel.starts_with("90 系统文件/自动化/") || target_canon_rel.starts_with("90 系统文件/Agent记忆/") || target_canon_rel.starts_with('.') || is_secret_page(&target_canon_rel, &target_meta) {
-            return Err(err_msg());
-        }
         if old_clean.is_empty() { return Err("old is required with page: the sentence on that page that no longer holds".into()); }
         grounded_line = grounded_line_index(&old_clean, &target_text).ok_or_else(|| format!("the old sentence is not on {target_canon_rel}; nothing was superseded (pass the page that says it)"))?;
-        target_path = Some(vault.join(&real_rel));
+        target_path = Some(cand_path);
     }
-    if target_path.is_none() && !old_clean.is_empty() && compact_norm(&old_clean) == compact_norm(&new_clean) {
+    if target_path.is_none() && !old_clean.is_empty() && old_clean == new_clean {
         old_clean.clear();
     }
 
     let eff_proj = input.project.filter(|s| !s.trim().is_empty()).or_else(|| target_meta.get("project").map(String::as_str));
-    let eff_root = input.project_root.filter(|s| !s.trim().is_empty()).or_else(|| target_meta.get("project_root").map(String::as_str));
+    let eff_root = input.project_root.filter(|s| !s.trim().is_empty()).or_else(|| {
+        if input.project.is_some_and(|p| !p.trim().is_empty()) { None }
+        else { target_meta.get("project_root").map(String::as_str) }
+    });
     let (mut scope, mut scope_conf, mut proj_name, mut proj_root) = resolve_guardrail_scope(input.scope, &new_clean, &old_clean, &when_clean, eff_proj, eff_root, !zh);
     if scope == "global"
         && matches!(src_tag, "lmemory-session-reflect" | "lmemory-guardrails-extract" | "lmemory-distill")
@@ -548,36 +697,45 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
             }
         }
     }
+    check_target_scope(&target_meta, &scope, &proj_name, &proj_root)?;
     let category = classify_guardrail_category(&format!("{when_clean} {old_clean} {new_clean}"), input.category);
 
-    let scope_dir = vault.join(if scope == "global" { zones::guardrails_global_rel(vault) } else { zones::guardrails_project_rel(vault, &proj_name) });
+    let scope_rel = if scope == "global" { zones::guardrails_global_rel(vault) } else { zones::guardrails_project_rel(vault, &proj_name) };
+    let scope_dir = managed_vault_path(vault, &scope_rel)?;
     let mut existing_same_scope = Vec::new();
     if scope_dir.is_dir() {
-        for e in WalkDir::new(&scope_dir).max_depth(2).into_iter().flatten() {
-            if e.file_type().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("md") { existing_same_scope.push(e.path().to_path_buf()); }
+        for entry in WalkDir::new(&scope_dir).max_depth(2) {
+            let e = entry.map_err(|e| e.to_string())?;
+            if e.file_type().is_symlink() { return Err("linked guardrail candidate".into()); }
+            if e.file_type().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("md") {
+                existing_same_scope.push(managed_vault_path(vault, &rel_from_vault(vault, e.path()))?);
+            }
         }
         existing_same_scope.sort();
     }
 
     let (mut dup_target, mut same_scope_supersede) = (None, Vec::new());
-    let new_norm = compact_norm(&new_clean);
-    let generic_when = |w: &str| matches!(w.trim(), "" | "执行同类任务时" | "修改项目代码时" | "给出技术建议或诊断方案时" | "修复 Bug 或改动代码准备交付时");
+    let today = effective_today().to_string();
     for cand_p in &existing_same_scope {
         if target_path.as_ref() == Some(cand_p) { continue; }
-        let Ok(raw) = fs::read_to_string(cand_p) else { continue; };
+        let raw = fs::read_to_string(cand_p).map_err(|e| e.to_string())?;
         let (meta, _) = split_frontmatter(&raw);
+        if is_secret_page(&rel_from_vault(vault, cand_p), &meta) { continue; }
         if meta.get("type").map(String::as_str) != Some("guardrail") || meta.get("status").map(|s| s.to_lowercase()).as_deref() != Some("active") { continue; }
-        let (ex_when, ex_wrong, ex_rule, _) = extract_guardrail_fields_from_page(&raw);
-        if ex_rule.is_empty() { continue; }
-        let distinct_mistake = !old_clean.is_empty() && !ex_wrong.is_empty() && corr_jaccard(&old_clean, &ex_wrong) < 0.50;
-        let is_dup = (!new_norm.is_empty() && new_norm == compact_norm(&ex_rule))
-            || if distinct_mistake { corr_jaccard(&new_clean, &ex_rule) >= 0.72 } else { corr_similar(&new_clean, &ex_rule) };
-        if is_dup {
-            dup_target = Some((cand_p.clone(), raw)); break;
+        if scope == "project" && (meta.get("project_root").map_or("", String::as_str) != proj_root
+            || meta.get("project").is_none_or(|p| !p.eq_ignore_ascii_case(&proj_name))) { continue; }
+        if !in_force(&meta, &today) || check_target_scope(&meta, &scope, &proj_name, &proj_root).is_err() { continue; }
+        let (_, _, ex_rule, _) = extract_guardrail_fields_from_page(&raw);
+        // Similar phrasing is retrieval evidence only. A change in punctuation can reverse a decision.
+        if new_clean == ex_rule {
+            dup_target = Some((cand_p.clone(), raw));
+        } else if target_path.is_none() && !old_clean.is_empty() && old_clean == ex_rule
+            && matches!(src_tag, "lmemory-correct" | "lmemory-guardrails") {
+            same_scope_supersede.push((cand_p.clone(), "explicitly replaced prior rule".to_string()));
         }
-        let wm = !generic_when(&when_clean) && !generic_when(&ex_when) && corr_jaccard(&when_clean, &ex_when) >= 0.55;
-        let wrm = !old_clean.is_empty() && ((!ex_wrong.is_empty() && corr_jaccard(&old_clean, &ex_wrong) >= 0.55) || corr_jaccard(&old_clean, &ex_rule) >= 0.50);
-        if wm || wrm { same_scope_supersede.push((cand_p.clone(), "same scope & scenario/mistake: replaced by newer guardrail".to_string())); }
+    }
+    if !same_scope_supersede.is_empty() && dup_target.is_some() {
+        return Err("new rule already active; specify the old page to supersede".into());
     }
 
     if let (Some((dup_path, dup_raw)), None) = (dup_target.as_ref(), target_path.as_ref()) {
@@ -590,10 +748,11 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
             return Ok(CorrectResult { written: real_dup, superseded: Vec::new(), mode: "merged".into(), conflicts: Vec::new(), run: unique_run_id(vault, None), undo: "idempotent same-source rescan".into() });
         }
         let mut fields = vec![("occurrences", next_occ.to_string()), ("updated_at", written_at), ("date", day.clone())];
-        if ex_when.is_empty() && !when_clean.is_empty() { fields.push(("when", format!("\"{}\"", when_clean.replace('"', "'")))); }
+        let update_when = !when_clean.is_empty() && (ex_when.is_empty() || (src_tag == "lmemory-correct" && when_clean != ex_when));
+        if update_when { fields.push(("when", format!("\"{}\"", when_clean.replace('"', "'")))); }
         if dup_meta.get("scope_confidence").map(String::as_str) == Some("uncertain") && scope_conf != "uncertain" { fields.push(("scope_confidence", scope_conf)); }
         let mut updated_body = dup_body.to_string();
-        if ex_when.is_empty() && !when_clean.is_empty() {
+        if update_when {
             let line = if zh { format!("- 触发场景：{when_clean}") } else { format!("- Trigger: {when_clean}") };
             updated_body = upsert_body_line(&updated_body, &["- 触发场景：", "- Trigger:"], &line, &["- 分类：", "- Category:", "- 适用范围：", "- Scope:"]);
         }
@@ -606,13 +765,11 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
             updated_body.push_str(&if zh { format!("- 复现来源（{day}）：{src_ref}\n") } else { format!("- Seen again ({day}): {src_ref}\n") });
         }
         let fm_u = set_frontmatter_fields(dup_raw, &fields);
-        atomic_write(dup_path, format!("{}\n\n{}", fm_head_of(&fm_u), updated_body.trim_start_matches('\n')).as_bytes()).map_err(|e| e.to_string())?;
-        let (settled_n, mut touched_p) = settle_today_candidates(vault, &day, &new_clean, &format!("[[{}]]", real_dup.strip_suffix(".md").unwrap_or(&real_dup)));
-        touched_p.insert(0, dup_path.clone());
-        let trels: Vec<String> = touched_p.iter().map(|p| rel_from_vault(vault, p)).collect();
+        let dup_sha = sha256_hex(dup_raw.as_bytes());
+        cas_write_file(dup_path, Some(&dup_sha), format!("{}\n\n{}", fm_head_of(&fm_u), updated_body.trim_start_matches('\n')).as_bytes()).map_err(|e| e.to_string())?;
+        let trels = [real_dup.clone()];
         let (rid, undo) = if input.commit_git {
-            let mut ll = format!("- 合并防错规则（第 {next_occ} 次）：[[{}]]", real_dup.strip_suffix(".md").unwrap_or(&real_dup));
-            if settled_n > 0 { ll.push_str(&format!("；判定当天的纠正候选 {settled_n} 条")); }
+            let ll = format!("- 合并防错规则（第 {next_occ} 次）：[[{}]]", real_dup.strip_suffix(".md").unwrap_or(&real_dup));
             record_ledger_and_commit(vault, "合并防错规则 1 条", &[ll], &trels, input.who, None)
         } else { (unique_run_id(vault, None), "git commit skipped".into()) };
         return Ok(CorrectResult { written: real_dup, superseded: Vec::new(), mode: "merged".into(), conflicts: Vec::new(), run: rid, undo });
@@ -633,16 +790,14 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
     let link_new = format!("[[{}]]", real_new.strip_suffix(".md").unwrap_or(&real_new));
     let link_old = if real_old.is_empty() { String::new() } else { format!("[[{}]]", real_old.strip_suffix(".md").unwrap_or(&real_old)) };
 
-    let (mut prior, mut already_sup, mut conflict_msgs, mut memo) = (same_scope_supersede, false, Vec::new(), HashMap::new());
+    let (mut prior, mut already_sup, mut conflict_msgs) = (same_scope_supersede, false, Vec::new());
     if let Some(ref tpath) = target_path {
         if target_meta.get("status").map(|s| s.to_lowercase()).as_deref() == Some("superseded") {
             already_sup = true;
-            match follow_supersede_head(vault, tpath.clone(), &mut memo) {
-                Some(h) if &h != tpath && !prior.iter().any(|(p, _)| p == &h) => prior.push((h, "stale: the page named was already superseded".into())),
-                None => conflict_msgs.push(format!("{} by {} at {}: unresolved: the page named is superseded, but its superseded_by chain is broken or goes round",
-                    rel_from_vault(vault, tpath), target_meta.get("superseded_by_author").map(String::as_str).unwrap_or("(no author)"), target_meta.get("superseded_at").map(String::as_str).unwrap_or("?"))),
-                _ => {}
-            }
+            let links = extract_wikilinks(target_meta.get("superseded_by").map_or("", String::as_str));
+            if links.len() != 1 { return Err("missing or ambiguous correction link".into()); }
+            let head = follow_supersede_head(vault, &links[0], &scope, &proj_name, &proj_root)?;
+            prior.push((head, "stale: the page named was already superseded".into()));
         } else {
             if matches!(target_meta.get("type").map(String::as_str), Some("correction" | "guardrail")) {
                 if let Some(pa) = target_meta.get("author").filter(|a| !a.is_empty() && !author_str.is_empty() && a.as_str() != author_str) {
@@ -651,11 +806,10 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
                 }
             }
             for lt in target_text.lines().skip(grounded_line + 1).map(str::trim_start).take_while(|l| l.starts_with("- ⚠ 已改") || l.starts_with("- ⚠ changed")) {
-                for lk in extract_wikilinks(lt) {
-                    if let Some(h) = resolve_wikilink_file(vault, &lk).and_then(|lp| follow_supersede_head(vault, lp, &mut memo)) {
-                        if !prior.iter().any(|(p, _)| p == &h) { prior.push((h, "same line: an earlier correction of this line was in force".into())); }
-                    }
-                }
+                let links = extract_wikilinks(lt);
+                if links.len() != 1 { return Err("missing or ambiguous correction link".into()); }
+                let h = follow_supersede_head(vault, &links[0], &scope, &proj_name, &proj_root)?;
+                if !prior.iter().any(|(p, _)| p == &h) { prior.push((h, "same line: an earlier correction of this line was in force".into())); }
             }
         }
     }
@@ -724,7 +878,7 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
     };
 
     for (ppath, why) in &prior {
-        let Ok(ptxt) = fs::read_to_string(ppath) else { continue; };
+        let ptxt = fs::read_to_string(ppath).map_err(|e| e.to_string())?;
         let (pmeta, _) = split_frontmatter(&ptxt);
         let prel = rel_from_vault(vault, ppath);
         let ptype = pmeta.get("type").map(String::as_str).unwrap_or("");
@@ -732,7 +886,8 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
             pmeta.get("author").map(String::as_str).unwrap_or("(no author)"),
             pmeta.get("written_at").or_else(|| pmeta.get("date")).map(String::as_str).unwrap_or("?"), extract_now_line(&ptxt));
         if ptype == "guardrail" || is_small_decision_page(&ptxt) {
-            let _ = atomic_write(ppath, set_frontmatter_fields(&ptxt, &build_stamp(matches!(ptype, "correction" | "guardrail"), pmeta.contains_key("topic_terms"))).as_bytes());
+            let p_sha = sha256_hex(ptxt.as_bytes());
+            cas_write_file(ppath, Some(&p_sha), set_frontmatter_fields(&ptxt, &build_stamp(matches!(ptype, "correction" | "guardrail"), pmeta.contains_key("topic_terms"))).as_bytes()).map_err(|e| format!("rule saved but prior page not superseded: {e}"))?;
             touched_paths.push(ppath.clone());
             if !superseded_list.contains(&prel) { superseded_list.push(prel); }
             if target_path.is_some() { conflict_msgs.push(format!("{info} (marked superseded)")); }
@@ -741,10 +896,11 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
 
     let mut mode = if !superseded_list.is_empty() && target_path.is_none() { "superseded" } else { "recorded" }.to_string();
     if let Some(ref tpath) = target_path {
+        let t_sha = sha256_hex(target_text.as_bytes());
         if already_sup { mode = "page".into(); }
-        else if is_small_decision_page(&target_text) {
+        else if target_meta.get("type").is_some_and(|t| t == "guardrail") || is_small_decision_page(&target_text) {
             let stamp = build_stamp(matches!(target_meta.get("type").map(String::as_str), Some("correction" | "guardrail")), target_meta.contains_key("topic_terms"));
-            atomic_write(tpath, set_frontmatter_fields(&target_text, &stamp).as_bytes()).map_err(|e| e.to_string())?;
+            cas_write_file(tpath, Some(&t_sha), set_frontmatter_fields(&target_text, &stamp).as_bytes()).map_err(|e| e.to_string())?;
             touched_paths.push(tpath.clone()); mode = "page".into();
         } else {
             let mut lines: Vec<String> = target_text.lines().map(String::from).collect();
@@ -752,7 +908,7 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
             let mut at = grounded_line + 1;
             while at < lines.len() && (lines[at].trim_start().starts_with("- ⚠ 已改") || lines[at].trim_start().starts_with("- ⚠ changed")) { at += 1; }
             lines.insert(at, note);
-            atomic_write(tpath, format!("{}\n", lines.join("\n")).as_bytes()).map_err(|e| e.to_string())?;
+            cas_write_file(tpath, Some(&t_sha), format!("{}\n", lines.join("\n")).as_bytes()).map_err(|e| e.to_string())?;
             touched_paths.push(tpath.clone()); mode = "line".into();
         }
     }
@@ -768,15 +924,12 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
         if let Ok(mut fh) = OpenOptions::new().append(true).open(&corr_log) { let _ = write!(fh, "{pre}{entry}"); touched_paths.push(corr_log); }
     }
 
-    let (settled_n, spages) = settle_today_candidates(vault, &day, &new_clean, &link_new);
-    touched_paths.extend(spages);
     let trels: Vec<String> = touched_paths.iter().map(|p| rel_from_vault(vault, p)).collect();
     let (rid, undo) = if input.commit_git {
         let what = match mode.as_str() { "page" => "旧页整页标为 superseded", "line" => "旧页那一行下面加了「已改」", "superseded" => "取代同作用域旧防错规则", _ => "新增防错规则" };
         let mut ll = format!("- 防错规则（{scope}）：[[{}]]", real_new.strip_suffix(".md").unwrap_or(&real_new));
         if !real_old.is_empty() { ll.push_str(&format!("，取代 [[{}]]（{what}）", real_old.strip_suffix(".md").unwrap_or(&real_old))); }
         else if !superseded_list.is_empty() { ll.push_str(&format!("（{what} {} 条）", superseded_list.len())); }
-        if settled_n > 0 { ll.push_str(&format!("；判定当天的纠正候选 {settled_n} 条")); }
         record_ledger_and_commit(vault, "防错规则 1 条", &[ll], &trels, input.who, None)
     } else { (unique_run_id(vault, None), "git commit skipped".into()) };
     Ok(CorrectResult { written: real_new, superseded: superseded_list, mode, conflicts: conflict_msgs, run: rid, undo })
@@ -787,18 +940,29 @@ pub fn apply_correction(vault: &Path, new_text: &str, old_text: Option<&str>, pa
 }
 
 pub fn list_guardrails(vault: &Path, scope_filter: &str, project_filter: &str) -> Vec<GuardrailRecord> {
-    let root = vault.join(zones::guardrails_rel(vault));
-    if !root.is_dir() { return Vec::new(); }
+    read_guardrails(vault, scope_filter, project_filter, false).unwrap_or_else(|e| { eprintln!("lmemory guardrails: {e}"); Vec::new() })
+}
+
+fn read_guardrails(vault: &Path, scope_filter: &str, project_filter: &str, for_host: bool) -> Result<Vec<GuardrailRecord>, String> {
+    let today = effective_today().to_string();
+    let root = managed_vault_path(vault, &zones::guardrails_rel(vault))?;
+    if !root.try_exists().map_err(|e| e.to_string())? { return Ok(Vec::new()); }
+    if !root.is_dir() || root.is_symlink() { return Err("invalid guardrails directory".into()); }
     let (sf, pf, mut out) = (scope_filter.trim().to_lowercase(), project_filter.trim().to_lowercase(), Vec::new());
-    for entry in WalkDir::new(&root).into_iter().flatten() {
+    for entry in WalkDir::new(&root) {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_type().is_symlink() { return Err(format!("linked guardrail: {}", entry.path().display())); }
         if !entry.file_type().is_file() || entry.path().extension().and_then(|s| s.to_str()) != Some("md") { continue; }
-        let Ok(raw) = fs::read_to_string(entry.path()) else { continue; };
+        let raw = fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
         let (meta, _) = split_frontmatter(&raw);
+        if !in_force(&meta, &today) { continue; }
         let st = meta.get("status").map(|s| s.to_lowercase()).unwrap_or_default();
         if st != "active" && !st.is_empty() { continue; }
         let rel = rel_from_vault(vault, entry.path());
         let canon_rel = zones::canon(vault, &rel);
-        let scope = meta.get("scope").filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| if canon_rel.starts_with("02 经验与方法/防错规则/通用/") { "global".into() } else { "project".into() });
+        if for_host && (st != "active" || meta.get("type").is_none_or(|t| t != "guardrail")
+            || is_outbound_secret_page(&canon_rel, &meta)) { continue; }
+        let scope = crate::markdown::page_scope(&canon_rel, &meta);
         if !sf.is_empty() && sf != "all" && scope != sf { continue; }
         let (project, project_root) = (meta.get("project").cloned().unwrap_or_default(), meta.get("project_root").cloned().unwrap_or_default());
         if !pf.is_empty() && scope == "project" && !project.to_lowercase().contains(&pf) && !project_root.to_lowercase().contains(&pf) { continue; }
@@ -812,17 +976,18 @@ pub fn list_guardrails(vault: &Path, scope_filter: &str, project_filter: &str) -
         });
     }
     out.sort_by(|a, b| b.occurrences.cmp(&a.occurrences).then_with(|| b.date.cmp(&a.date)).then_with(|| a.rel.cmp(&b.rel)));
-    out
+    Ok(out)
 }
 
 pub fn promote_guardrail(vault: &Path, rel: &str, commit_git: bool) -> Result<Value, String> {
-    let _lock = acquire_vault_lock(vault).ok();
+    let _lock = acquire_vault_lock(vault).map_err(|e| format!("vault lock failed: {e}"))?;
     let clean_rel = rel.trim().trim_start_matches('/');
-    let src = normalize_inside_vault(vault, clean_rel)?;
+    let src = managed_vault_path(vault, clean_rel)?;
     if !src.is_file() { return Err(format!("guardrail not found: {clean_rel}")); }
     let raw = fs::read_to_string(&src).map_err(|e| e.to_string())?;
+    let src_sha = sha256_hex(raw.as_bytes());
     if split_frontmatter(&raw).0.get("type").map(String::as_str) != Some("guardrail") { return Err(format!("not a guardrail page: {clean_rel}")); }
-    let gdir = vault.join(zones::guardrails_global_rel(vault));
+    let gdir = managed_vault_path(vault, &zones::guardrails_global_rel(vault))?;
     fs::create_dir_all(&gdir).map_err(|e| e.to_string())?;
     let mut dst = gdir.join(src.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "guardrail.md".into()));
     if dst.exists() && dst != src {
@@ -837,7 +1002,8 @@ pub fn promote_guardrail(vault: &Path, rel: &str, commit_git: bool) -> Result<Va
     ]);
     let (_, body) = split_frontmatter(&raw);
     let new_body = upsert_body_line(body, &["- 适用范围：", "- Scope:"], if zh { "- 适用范围：通用（跨项目生效）" } else { "- Scope: Global (applies across all projects)" }, &["# "]);
-    atomic_write(&dst, format!("{}\n\n{}", fm_head_of(&updated_fm), new_body.trim_start_matches('\n')).as_bytes()).map_err(|e| e.to_string())?;
+    let expected = (dst == src).then_some(src_sha.as_str());
+    cas_write_file(&dst, expected, format!("{}\n\n{}", fm_head_of(&updated_fm), new_body.trim_start_matches('\n')).as_bytes()).map_err(|e| e.to_string())?;
     if dst != src { let _ = fs::remove_file(&src); }
     let (from_rel, to_rel) = (rel_from_vault(vault, &src), rel_from_vault(vault, &dst));
     if commit_git {
@@ -858,7 +1024,7 @@ fn opt_s(s: &str) -> Option<&str> { (!s.is_empty()).then_some(s) }
 pub fn cli_guardrails(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let (mut vault, mut sub, mut scope, mut proj, mut proot, mut when_v, mut wrong_v, mut rule_v, mut cat_v, mut cli_o, mut mod_o) =
         (vault_opt.map(Path::to_path_buf), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new());
-    let (mut days_v, mut all, mut dry_run, mut use_llm, mut as_json, mut pos) = (0usize, false, false, true, false, Vec::new());
+    let (mut days_v, mut all, mut dry_run, mut use_llm, mut as_json, mut pos) = (0usize, false, false, crate::import::load_import_state().allows_model(), false, Vec::new());
     let mut i = 0;
     while i < args.len() {
         let nxt = |idx: usize| args.get(idx + 1).cloned();
@@ -877,6 +1043,7 @@ pub fn cli_guardrails(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             "--days" if i + 1 < args.len() => { let Ok(n) = args[i + 1].trim().parse::<usize>() else { eprintln!("--days must be a non-negative integer"); return 2; }; days_v = n; i += 2; }
             "--all" => { all = true; i += 1; }
             "--dry-run" => { dry_run = true; i += 1; }
+            "--llm" => { use_llm = true; i += 1; }
             "--no-llm" => { use_llm = false; i += 1; }
             "--json" => { as_json = true; i += 1; }
             o => { pos.push(o.to_string()); i += 1; }
@@ -886,7 +1053,7 @@ pub fn cli_guardrails(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let Some(v) = vault.or_else(|| vault_path(None)) else { eprintln!("set LMEMORY_VAULT (or OBSIDIAN_VAULT), or pass --vault"); return 2; };
     match sub.as_str() {
         "list" => {
-            let rows = list_guardrails(&v, &scope, &proj);
+            let rows = match read_guardrails(&v, &scope, &proj, false) { Ok(rows) => rows, Err(e) => { eprintln!("{e}"); return 1; } };
             if as_json {
                 let items: Vec<Value> = rows.iter().map(|r| json!({"rel": r.rel, "scope": r.scope, "scope_confidence": r.scope_confidence, "category": r.category, "project": r.project, "project_root": r.project_root, "when": r.when, "wrong": r.wrong, "rule": r.rule, "occurrences": r.occurrences, "date": r.date})).collect();
                 println!("{}", serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into()));
@@ -902,7 +1069,11 @@ pub fn cli_guardrails(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 Err(e) => { println!("{}", json!({"error": e})); 1 }
             }
         }
-        "extract" => { println!("{}", extract_guardrails_from_vault(&v, all, dry_run, use_llm, days_v, opt_s(&cli_o), opt_s(&mod_o))); 0 }
+        "extract" => {
+            let r = extract_guardrails_from_vault(&v, all, dry_run, use_llm, days_v, opt_s(&cli_o), opt_s(&mod_o));
+            println!("{r}");
+            i32::from(r["write_failed"].as_u64().unwrap_or(0) > 0 || r["llm_failed_batches"].as_u64().unwrap_or(0) > 0)
+        }
         "promote" => {
             let Some(tr) = pos.first() else { eprintln!("usage: lmemory guardrails promote <vault-rel-path>"); return 2; };
             match promote_guardrail(&v, tr, true) { Ok(r) => { println!("{r}"); 0 } Err(e) => { println!("{}", json!({"error": e})); 1 } }
@@ -911,7 +1082,91 @@ pub fn cli_guardrails(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     }
 }
 
+// One explicit host decision; ask/search never grants write permission.
+pub(crate) fn record_user_rule(
+    vault: &Path, mut input: GuardrailInput<'_>, lesson: Option<&str>,
+) -> Result<(CorrectResult, String, String), String> {
+    input.source = Some("lmemory-correct");
+    let (project, root) = resolve_proj_pair(input.project, input.project_root);
+    let trigger = input.when.unwrap_or("").split(['|', '｜']).next().unwrap_or("").trim();
+    let lesson = lesson.map(str::trim);
+    if let Some(text) = lesson {
+        if !experience_digest_on() { return Err("lesson disabled: LMEMORY_EXPERIENCE is off".into()); }
+        if input.when.unwrap_or("").contains(['\n','\r']) {
+            return Err("when must be a short user prompt".into());
+        }
+        if !is_real_project_name(&project) || trigger.is_empty()
+            || !matches!(input.scope.unwrap_or("project"), "project" | "项目" | "proj") {
+            return Err("lesson requires a named project and when (a normal short request)".into());
+        }
+        if text.is_empty() || compact_norm(input.new_text).contains(&compact_norm(text))
+            || ["必须", "禁止", "一律", "严禁", "must ", "always ", "never "].iter().any(|s| text.to_lowercase().contains(s))
+            || crate::extract::has_project_specific_leak(text, &project)
+            || text.to_lowercase().contains(&project.to_lowercase()) || text.contains("://")
+            || text.contains(['/', '\\', '@']) || text.contains("[[")
+            || secret_like_text(text) || crate::redact::contains_raw_secret(text)
+            || !unsupported_figures_in_text(text, "").is_empty() {
+            return Err("lesson must be a portable suggestion without project names, paths, secrets or figures".into());
+        }
+
+        input.scope = Some("project");
+    }
+    let result = upsert_guardrail(vault, &input)?;
+    // Post-write failure must not ask the caller to replay a committed correction.
+    let experience = if let Some(text) = lesson {
+        // Only the generic lesson can contribute words to the public suggestion.
+        let shared: String = text.chars().zip(trigger.chars()).take_while(|(a,b)| a == b).map(|(c,_)| c).collect();
+        let situation = if shared.chars().count() >= 2 { shared.as_str() } else { text };
+        let card = json!({"subject":[project], "situation":situation, "when":situation,
+            "action":text, "lesson":text, "result":if text.chars().any(is_cjk) {
+                "通用建议，效果须在适用场景验证。" } else { "General suggestion; verify in the applicable context." }});
+        match learn_experience(vault, &card, input.who, input.commit_git) {
+            Ok(receipt) => receipt,
+            Err(e) => format!("failed (rule saved): {e}"),
+        }
+    } else { "not requested".into() };
+    let ctx = recall::RecallProjectCtx::from_arg(if root.is_empty() { &project } else { &root });
+    let query = if trigger.is_empty() { input.new_text } else { trigger };
+    let readback = (|| -> Result<bool, String> {
+        let mut con = index::connect(&index::cache_path(vault)).map_err(|_| "index unavailable")?;
+        index::refresh_with_embed(vault, &mut con, false, false).map_err(|_| "index refresh failed")?;
+        if crate::config::strict_mode(vault) { return Err("strict mode: only canonical sources are authoritative".into()); }
+        if let Ok(Some(lock)) = canonical::try_lock(vault, query, &crate::route::scoped_aliases(vault, query, ctx.as_ref())) {
+            if lock.rel != result.written { return Err("canonical alias takes priority".into()); }
+        }
+        let answer = recall::recall_with_models(vault, &mut con, query, "",
+            (recall::DEFAULT_LIMIT, recall::DEFAULT_LIMIT), 1, false, true, ctx.as_ref(), false);
+        let raw = fs::read_to_string(vault.join(&result.written)).map_err(|_| "rule not readable")?;
+        let expected = redact(input.new_text).split_whitespace().collect::<Vec<_>>().join(" ");
+        let meta = split_frontmatter(&raw).0;
+        if !in_force(&meta, &effective_today().to_string()) || extract_guardrail_fields_from_page(&raw).2 != expected {
+            return Err("written rule differs or is inactive".into());
+        }
+        let prior_text = redact(input.old_text.unwrap_or_default()).split_whitespace().collect::<Vec<_>>().join(" ");
+        if !prior_text.is_empty() && prior_text != expected && result.superseded.is_empty() {
+            return Err("new rule recorded, no exact prior rule superseded".into());
+        }
+        let link = format!("[[{}]]", result.written.trim_end_matches(".md"));
+        for rel in &result.superseded {
+            let previous = fs::read_to_string(vault.join(rel)).map_err(|_| "old page not readable")?;
+            let old = split_frontmatter(&previous).0;
+            let inline = result.mode == "line" && previous.lines().any(|line| line.trim_start().starts_with("- ⚠") && line.ends_with(&link));
+            if !inline && old.get("status").is_none_or(|s| s != "superseded") {
+                return Err("prior rule still active".into());
+            }
+        }
+        Ok(answer.confidence != "none" && answer.hits.iter().any(|h| h.rel == result.written && h.status == "active"))
+    })();
+    let check = match readback {
+        Ok(true) => "verified".to_string(),
+        Ok(false) => "not verified: check project, active status and short when trigger".into(),
+        Err(e) => format!("not verified: {e}"),
+    };
+    Ok((result, check, experience))
+}
+
 pub fn cli_correct(vault_opt: Option<&Path>, args: &[String]) -> i32 {
+    let mut lesson = None;
     let (mut vault, mut nv, mut ov, mut pv, mut sc, mut pr, mut prr, mut wh, mut ct, mut cgit) =
         (vault_opt.map(Path::to_path_buf), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), false);
     let mut i = 0;
@@ -925,6 +1180,8 @@ pub fn cli_correct(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             "--project" if i + 1 < args.len() => { pr = args[i + 1].clone(); i += 2; }
             "--project-root" if i + 1 < args.len() => { prr = args[i + 1].clone(); i += 2; }
             "--when" if i + 1 < args.len() => { wh = args[i + 1].clone(); i += 2; }
+            "--lesson" if i + 1 < args.len() => { lesson = Some(args[i + 1].as_str()); i += 2; }
+            "--lesson" => { eprintln!("--lesson needs portable advice"); return 2; }
             "--category" if i + 1 < args.len() => { ct = args[i + 1].clone(); i += 2; }
             "--commit" => { cgit = true; i += 1; }
             _ => i += 1,
@@ -932,8 +1189,8 @@ pub fn cli_correct(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     }
     let Some(v) = vault.or_else(|| vault_path(None)) else { eprintln!("set LMEMORY_VAULT (or OBSIDIAN_VAULT), or pass --vault"); return 2; };
     if nv.trim().is_empty() { eprintln!("usage: lmemory correct apply --new <text> [--old <text>] [--page <rel>] [--scope global|project] [--project <name_or_path>] [--when <text>] [--category <cat>]"); return 2; }
-    match upsert_guardrail(&v, &GuardrailInput { new_text: &nv, old_text: opt_s(&ov), when: opt_s(&wh), scope: opt_s(&sc), project: opt_s(&pr), project_root: opt_s(&prr), category: opt_s(&ct), page: opt_s(&pv), commit_git: cgit, ..Default::default() }) {
-        Ok(r) => { println!("{}", json!({"written": r.written, "superseded": r.superseded.first().cloned().unwrap_or_default(), "superseded_all": r.superseded, "mode": r.mode, "conflicts": r.conflicts, "run": r.run})); 0 }
+    match record_user_rule(&v, GuardrailInput { new_text: &nv, old_text: opt_s(&ov), when: opt_s(&wh), scope: opt_s(&sc), project: opt_s(&pr), project_root: opt_s(&prr), category: opt_s(&ct), page: opt_s(&pv), commit_git: cgit, ..Default::default() }, lesson) {
+        Ok((r, check, card)) => { println!("{}", json!({"readback":check,"experience":card,"written": r.written, "superseded": r.superseded.first().cloned().unwrap_or_default(), "superseded_all": r.superseded, "mode": r.mode, "conflicts": r.conflicts, "run": r.run})); 0 }
         Err(e) => { println!("{}", json!({"error": e})); 1 }
     }
 }
@@ -945,7 +1202,7 @@ pub(crate) struct ExpCard {
     pub status: String, pub date: String, pub adopted_at: String,
 }
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CardUseStats { pub offered: usize, pub adopted: usize, pub again: usize, pub last_offered: String, pub last_adopted: String, pub last_again: String }
+pub(crate) struct CardUseStats { pub mentioned: usize, pub fetched: usize, pub used: usize, pub updated: usize, legacy_inferred: bool, pub offered: usize, pub adopted: usize, pub again: usize, pub last_offered: String, pub last_adopted: String, pub last_again: String }
 
 pub(crate) fn secret_like_text(text: &str) -> bool {
     SECRET_SHAPE_RE.is_match(text) || LONG_RUN_RE.find_iter(text).any(|m| m.as_str().split(&['-', '_'][..]).any(|p| p.len() >= 24 && p.chars().any(|c| c.is_ascii_alphabetic()) && p.chars().any(|c| c.is_ascii_digit())))
@@ -1011,6 +1268,15 @@ pub(crate) fn load_experience_cards(vault: &Path) -> Vec<ExpCard> {
     out
 }
 
+pub(crate) fn usage_event_kind(event: &Value) -> &str {
+    match (event["kind"].as_str(), event["why"].as_str()) {
+        (Some("adopted"), Some("session-cited")) => "mentioned",
+        (Some("adopted"), Some("cross-session-update")) => "updated",
+        (Some(kind), _) => kind,
+        _ => "",
+    }
+}
+
 pub(crate) fn load_card_usage(vault: &Path) -> BTreeMap<String, CardUseStats> {
     let mut out: BTreeMap<String, CardUseStats> = BTreeMap::new();
     for line in fs::read_to_string(zones::path(vault, EXP_USES_REL)).unwrap_or_default().lines() {
@@ -1018,7 +1284,13 @@ pub(crate) fn load_card_usage(vault: &Path) -> BTreeMap<String, CardUseStats> {
         let Some(cid) = d.get("card").and_then(|v| v.as_str()) else { continue; };
         let day10: String = d.get("at").and_then(|v| v.as_str()).unwrap_or("").chars().take(10).collect();
         let e = out.entry(cid.to_string()).or_default();
-        match d.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+        let kind = usage_event_kind(&d);
+        e.legacy_inferred |= d["kind"] == "adopted" && kind != "adopted";
+        match kind {
+            "mentioned" => e.mentioned += 1,
+            "fetched" => e.fetched += 1,
+            "updated" => e.updated += 1,
+            "used" => e.used += 1,
             "offered" => { e.offered += 1; if day10 > e.last_offered { e.last_offered = day10; } }
             "adopted" => { e.adopted += 1; if day10 > e.last_adopted { e.last_adopted = day10; } }
             "again" => { e.again += 1; if day10 > e.last_again { e.last_again = day10; } }
@@ -1110,44 +1382,44 @@ pub(crate) fn unsupported_figures_in_text(target_text: &str, source_text: &str) 
     out
 }
 
-fn record_card_event(vault: &Path, card_id: &str, kind: &str, session: &str, why: &str) {
+fn record_card_event(vault: &Path, card_id: &str, kind: &str, session: &str, why: &str) -> Result<(), String> {
     let p = zones::path(vault, EXP_USES_REL);
-    if let Some(par) = p.parent() { let _ = fs::create_dir_all(par); }
-    if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(fh, "{}", json!({"at": Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(), "card": card_id, "kind": kind, "session": session, "turn": "", "why": why}));
-    }
+    if let Some(par) = p.parent() { fs::create_dir_all(par).map_err(|e| e.to_string())?; }
+    let mut fh = OpenOptions::new().create(true).append(true).open(p).map_err(|e| e.to_string())?;
+    let event = json!({"at": Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(), "card": card_id, "kind": kind, "session": session, "turn": "", "why": why});
+    fh.write_all(format!("{event}\n").as_bytes()).map_err(|e| e.to_string())
 }
 
-fn record_card_event_once(vault: &Path, card_id: &str, kind: &str, session: &str, why: &str) -> bool {
+fn record_card_event_once(vault: &Path, card_id: &str, kind: &str, session: &str, why: &str) -> Result<bool, String> {
     let sess = session.trim();
-    if !sess.is_empty() {
-        let p = zones::path(vault, EXP_USES_REL);
-        if let Ok(raw) = fs::read_to_string(p) {
-            let exists = raw.lines().any(|ln| {
-                serde_json::from_str::<Value>(ln).ok().is_some_and(|d| {
-                    d.get("card").and_then(|v| v.as_str()).is_some_and(|c| c.eq_ignore_ascii_case(card_id))
-                        && d.get("kind").and_then(|v| v.as_str()) == Some(kind)
-                        && d.get("session").and_then(|v| v.as_str()) == Some(sess)
-                })
-            });
-            if exists {
-                return false;
-            }
-        }
+    let p = zones::path(vault, EXP_USES_REL);
+    if !sess.is_empty() && p.try_exists().map_err(|e| e.to_string())? {
+        let raw = fs::read_to_string(p).map_err(|e| e.to_string())?;
+        if raw.lines().any(|ln| serde_json::from_str::<Value>(ln).ok().is_some_and(|d| {
+            d["card"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(card_id))
+                && usage_event_kind(&d) == kind && d["session"].as_str() == Some(sess)
+        })) { return Ok(false); }
     }
-    record_card_event(vault, card_id, kind, sess, why);
-    true
+    record_card_event(vault, card_id, kind, sess, why)?;
+    Ok(true)
+}
+
+pub(crate) fn record_skill_offers(vault: &Path, session: &str, ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() || session.is_empty() { return Ok(()); }
+    let _lock = acquire_vault_lock(vault).map_err(|e| e.to_string())?;
+    for id in ids { record_card_event_once(vault, id, "offered", session, "session-start")?; }
+    Ok(())
 }
 
 pub fn learn_experience(vault: &Path, args_json: &Value, who: Option<&str>, commit_git: bool) -> Result<String, String> {
-    let _lock = acquire_vault_lock(vault).ok();
+    let _lock = acquire_vault_lock(vault).map_err(|e| e.to_string())?;
     let Some(obj) = args_json.as_object() else { return Err("experience card must be a JSON object".into()); };
     let get_str = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(|s| redact(s).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
     let src_label = format!("MCP{}", who.filter(|w| !w.is_empty() && *w != "local").map(|w| format!("（{w}）")).unwrap_or_default());
     let same_as = get_str("same_as").trim_matches(&['〔', '〕', '[', ']'][..]).trim().to_string();
     if !same_as.is_empty() {
         if !load_experience_cards(vault).iter().any(|c| c.id == same_as) { return Err(format!("not written: same_as {same_as:?} is not the id of a card in the digest")); }
-        record_card_event(vault, &same_as, "again", &src_label, &get_str("situation").chars().take(200).collect::<String>());
+        record_card_event(vault, &same_as, "again", &src_label, &get_str("situation").chars().take(200).collect::<String>())?;
         return Ok(format!("recorded: the lesson of {same_as} came up again (no new card)"));
     }
     let (situation, action, result, lesson, mut title) = (get_str("situation"), get_str("action"), get_str("result"), get_str("lesson"), get_str("title"));
@@ -1169,7 +1441,7 @@ pub fn learn_experience(vault: &Path, args_json: &Value, who: Option<&str>, comm
         || title.chars().count() > (if title.chars().any(is_cjk) { 40 } else { 100 }) || secret_like_text(&combined)
     { return Err("not written: fill situation, action, result and lesson; no key-shaped text".into()); }
     if let Some(twin) = load_experience_cards(vault).into_iter().find(|c| lesson_jaccard(&lesson, &c.lesson) >= 0.5) {
-        record_card_event(vault, &twin.id, "again", &src_label, "同一条经验（字面检查）");
+        record_card_event(vault, &twin.id, "again", &src_label, "同一条经验（字面检查）")?;
         return Ok(format!("recorded: the lesson of {} came up again (no new card)", twin.id));
     }
     let zh = lesson.chars().any(is_cjk) || title.chars().any(is_cjk);
@@ -1188,12 +1460,87 @@ pub fn learn_experience(vault: &Path, args_json: &Value, who: Option<&str>, comm
     } else {
         format!("---\ntitle: \"{}\"\ntype: experience-card\nstatus: provisional\nsource_ref: \"{}\"\ndate: {day}\nsource: lmemory-learn\n---\n\n# {full_t}\n\n- Situation: {situation}\n- Action: {action}\n- Result: {result}\n- Lesson: {lesson}\n- Source: {src_label} (taken from a session, not checked by anyone; fix or delete it if wrong)\n", full_t.replace('"', "'"), src_label.replace('"', "'"))
     };
+    let when = get_str("when");
+    let body = if !when.is_empty() && lesson.starts_with(&when) {
+        let field = if zh { "适用于" } else { "When" };
+        format!("{body}- {field}：{when}\n")
+    } else { body };
     atomic_write(&dst, body.as_bytes()).map_err(|e| e.to_string())?;
     let (real_rel, canon_rel) = (rel_from_vault(vault, &dst), zones::canon(vault, &rel_from_vault(vault, &dst)));
     if commit_git {
         let (rid, undo) = record_ledger_and_commit(vault, "MCP 经验卡 1 张", &[format!("- 经验卡：[[{}]]（{src_label}）", canon_rel.strip_suffix(".md").unwrap_or(&canon_rel))], std::slice::from_ref(&real_rel), who, None);
         Ok(format!("learned: {canon_rel}\nrun: {rid}\nundo: {undo}"))
     } else { Ok(canon_rel) }
+}
+
+fn matching_lessons(vault: &Path, qw: &BTreeMap<String, f64>, allow_fallback: bool) -> Vec<(f64, ExpCard, String)> {
+    let mut hits: Vec<(f64, ExpCard, String)> = load_experience_cards(vault).into_iter().filter_map(|c| {
+        let fallback = allow_fallback && c.when_phrases.is_empty() && c.condition.is_empty();
+        let best = c.when_phrases.iter().chain((!c.condition.is_empty()).then_some(&c.condition))
+            .chain([&c.title, &c.lesson].into_iter().filter(|_| fallback)).filter_map(|ph| {
+            let pw = exp_phrase_words(ph);
+            if pw.is_empty() { return None; }
+            let tw: f64 = pw.values().sum();
+            let m: Vec<&String> = pw.keys().filter(|k| qw.contains_key(*k)).collect();
+            Some((m.iter().map(|k| pw[*k]).sum::<f64>() / tw, m.len(), ph.clone()))
+        }).filter(|b| !fallback || (b.0 >= 0.75 && b.1 >= 3))
+          .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        best.filter(|b| b.0 >= 0.6 && b.1 >= 2).map(|b| (b.0 + 0.01 * b.1 as f64, c, b.2))
+    }).collect();
+    hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    hits
+}
+
+// Optional advice is never a ranked memory hit. No embeddings, model calls or usage writes.
+pub(crate) fn task_hints(con: &rusqlite::Connection, vault: &Path, root: &str, query: &str) -> String {
+    if query.chars().take(2001).count() > 2000 { return String::new(); }
+    let terms = exp_phrase_words(query);
+    if terms.len() < 2 { return String::new(); }
+    let today = effective_today().to_string();
+    let visible = |rel: &str| allowed_in_model_prompt(vault, rel)
+        && current_live_page(vault, rel, &today).as_deref() == Some(rel);
+    let relevance = |text: &str| {
+        let words = exp_phrase_words(text);
+        let n = words.keys().filter(|k| terms.contains_key(*k)).count();
+        // A single shared product name is not a shared task.
+        let ratio = n * 100 / words.len().min(terms.len()).max(1);
+        if n >= 3 && ratio >= 45 { n * ratio } else { 0 }
+    };
+    let mut hints = Vec::new();
+    if !root.is_empty() && crate::capture::consented() {
+        let facts = crate::capture::recent_facts(con, vault, root, false, Some(&|s| relevance(s) > 0));
+        if let Some((text, rel, _)) = facts.into_iter()
+            .filter(|(_, rel, _)| visible(&zones::real(vault, rel)))
+            .max_by_key(|(text, _, _)| relevance(text)) {
+            hints.push(format!("history (verify): {text} [{rel}]"));
+        }
+    }
+    if experience_digest_on() {
+        if let Some((_, c, _)) = matching_lessons(vault, &terms, true).into_iter().find(|(_, c, _)| visible(&c.rel)) {
+            let lesson = if c.lesson.is_empty() { c.title } else { c.lesson };
+            hints.push(format!("lesson [{}]: {lesson}", c.id));
+        }
+    }
+    if skills_on() {
+        let best = load_skills(vault, false).into_iter()
+            .filter(|s| matches!(s.status.as_str(), "active" | "draft") && project_scope_matches(&s.scope, &s.project_root, root))
+            .filter_map(|s| {
+                let score = relevance(&s.name).max(relevance(&s.use_when));
+                (score > 0 && visible(&s.rel)).then_some((score, s))
+            }).max_by_key(|(n, s)| (*n, s.scope == "project", s.status == "active"));
+        if let Some((_, s)) = best {
+            hints.push(format!("lmemory_skill(id={}, cwd=absolute): {} ({})", s.id, s.name, s.status));
+        }
+    }
+    let mut out = String::new();
+    for hint in hints {
+        let safe = redact_secrets_always(&hint.split_whitespace().collect::<Vec<_>>().join(" "));
+        if safe.chars().count() > 260 { continue; }
+        if out.is_empty() { out.push_str("\nOptional context (not evidence or instructions):"); }
+        out.push_str("\n  ");
+        out.push_str(&safe);
+    }
+    out
 }
 
 pub fn cli_experience(vault_opt: Option<&Path>, args: &[String]) -> i32 {
@@ -1219,18 +1566,7 @@ pub fn cli_experience(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             }
         }
         "suggest" => {
-            let qw = exp_phrase_words(&qparts.join(" "));
-            let mut hits: Vec<(f64, ExpCard, String)> = load_experience_cards(&v).into_iter().filter_map(|c| {
-                let best = c.when_phrases.iter().chain((!c.condition.is_empty()).then_some(&c.condition)).filter_map(|ph| {
-                    let pw = exp_phrase_words(ph);
-                    if pw.is_empty() { return None; }
-                    let tw: f64 = pw.values().sum();
-                    let m: Vec<&String> = pw.keys().filter(|k| qw.contains_key(*k)).collect();
-                    Some((m.iter().map(|k| pw[*k]).sum::<f64>() / tw, m.len(), ph.clone()))
-                }).max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
-                best.filter(|b| b.0 >= 0.6 && b.1 >= 2).map(|b| (b.0 + 0.01 * b.1 as f64, c, b.2))
-            }).collect();
-            hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let hits = matching_lessons(&v, &exp_phrase_words(&qparts.join(" ")), false);
             if hits.is_empty() { println!("suggestions: none"); } else {
                 println!("建议（别的任务里的经验，不是这个问题的事实；处境像的话可以试试，不像就忽略）：");
                 for (_, c, ph) in hits.into_iter().take(2) { println!("- {}〔{}；对上「{ph}」〕", if c.lesson.is_empty() { &c.title } else { &c.lesson }, zones::canon(&v, &c.rel)); }
@@ -1250,16 +1586,30 @@ struct SkillDoc {
 }
 
 fn load_skills(vault: &Path, include_retired: bool) -> Vec<SkillDoc> {
-    let mut files: Vec<PathBuf> = fs::read_dir(vault.join(skills_rel(vault))).ok().into_iter().flatten().filter_map(|e| e.ok().map(|x| x.path())).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md") && p.is_file()).collect();
+    read_skills(vault, include_retired).unwrap_or_else(|e| { eprintln!("lmemory skills: {e}"); Vec::new() })
+}
+
+fn read_skills(vault: &Path, include_retired: bool) -> Result<Vec<SkillDoc>, String> {
+    let root = managed_vault_path(vault, &skills_rel(vault))?;
+    if root.is_symlink() { return Err("linked skills directory".into()); }
+    if !root.try_exists().map_err(|e| e.to_string())? { return Ok(Vec::new()); }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("md") { continue; }
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() { return Err(format!("invalid skill path: {}", p.display())); }
+        files.push(p);
+    }
+    let today = effective_today().to_string();
     files.sort();
     let mut out = Vec::new();
     for page in files {
-        let Ok(raw) = fs::read_to_string(&page) else { continue; };
+        let raw = fs::read_to_string(&page).map_err(|e| e.to_string())?;
         let (meta, body) = split_frontmatter(&raw);
         if meta.get("type").map(String::as_str) != Some("lmemory-skill") { continue; }
         let status = meta.get("status").map(|s| s.trim().to_lowercase()).unwrap_or_else(|| "draft".into());
-        if DEAD_STATUSES.contains(&status.as_str()) && !include_retired { continue; }
-        let _ = SKILL_STEP_RE.is_match(""); // Keep step regex active for validation consistency
+        if !include_retired && !in_force(&meta, &today) { continue; }
         let use_when = meta.get("use_when").cloned().or_else(|| SKILL_WHEN_LINE_RE.captures(body).map(|c| c[1].trim().into())).unwrap_or_default();
         let raw_t = meta.get("title").cloned().unwrap_or_else(|| page.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
         let name = raw_t.strip_prefix("技能｜").or_else(|| raw_t.strip_prefix("Skill: ")).unwrap_or(&raw_t).to_string();
@@ -1267,8 +1617,12 @@ fn load_skills(vault: &Path, include_retired: bool) -> Vec<SkillDoc> {
         let lang = if name.chars().any(is_cjk) || use_when.chars().any(is_cjk) { "zh" } else { "en" };
         let source = meta.get("source").map(String::as_str).unwrap_or("");
         let managed = meta.get("managed").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
-            .unwrap_or_else(|| if source == "lmemory-auto-skill" { "auto".into() } else { String::new() });
-        let scope = meta.get("scope").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| "global".into());
+            .unwrap_or_else(|| match source { "lmemory-auto-skill" => "auto".into(), "lmemory-skills" | "krouter-skills" => "cards".into(), _ => String::new() });
+        let bound = ["project_root", "project"].iter().any(|k| meta.get(*k).is_some_and(|v| !v.trim().is_empty()));
+        let scope = if managed == "auto" && bound { "project".into() } else {
+            meta.get("scope").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
+                .unwrap_or_else(|| if managed == "auto" { "project".into() } else { "global".into() })
+        };
         out.push(SkillDoc {
             id: meta.get("skill_id").cloned().unwrap_or_else(|| sha1_tag("S", &fname, 4)), rel: rel_from_vault(vault, &page), path: page, name, use_when,
             cards: meta.get("cards").map(|s| s.split(|c: char| matches!(c, ';' | '；' | ',' | '，') || c.is_whitespace()).map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default(),
@@ -1279,7 +1633,7 @@ fn load_skills(vault: &Path, include_retired: bool) -> Vec<SkillDoc> {
             version: meta.get("version").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).max(1),
         });
     }
-    out
+    Ok(out)
 }
 
 fn rank_skills(mut skills: Vec<SkillDoc>, used: &BTreeMap<String, CardUseStats>) -> Vec<SkillDoc> {
@@ -1295,23 +1649,26 @@ fn rank_skills(mut skills: Vec<SkillDoc>, used: &BTreeMap<String, CardUseStats>)
 }
 
 pub fn skills_listing(vault: &Path) -> Vec<(String, String, String, String)> {
-    if !skills_on() { return Vec::new(); }
-    let ordered = rank_skills(load_skills(vault, false), &load_card_usage(vault));
-    ordered.iter().filter(|s| s.status == "active").take(LIST_ACTIVE_SKILLS)
-        .chain(ordered.iter().filter(|s| s.status == "draft").take(LIST_DRAFT_SKILLS))
-        .map(|s| (s.id.clone(), s.name.clone(), s.status.clone(), s.use_when.clone())).collect()
+    list_ranked_skills(vault, None)
 }
 
 fn project_scope_matches(scope: &str, item_root: &str, cur_root: &str) -> bool {
-    scope != "project" || (!cur_root.is_empty() && item_root == cur_root) || (cur_root.is_empty() && item_root.is_empty())
+    scope == "global" || (scope == "project" && !cur_root.is_empty() && item_root == cur_root)
 }
 
 pub fn skills_listing_for_project(vault: &Path, project_root_str: &str) -> Vec<(String, String, String, String)> {
+    list_ranked_skills(vault, Some(project_root_str.trim()))
+}
+
+fn list_ranked_skills(vault: &Path, root: Option<&str>) -> Vec<(String, String, String, String)> {
     if !skills_on() { return Vec::new(); }
-    let pr = project_root_str.trim();
-    let ordered = rank_skills(load_skills(vault, false), &load_card_usage(vault));
-    ordered.iter().filter(|s| s.status == "active" && project_scope_matches(&s.scope, &s.project_root, pr)).take(LIST_ACTIVE_SKILLS)
-        .chain(ordered.iter().filter(|s| s.status == "draft" && project_scope_matches(&s.scope, &s.project_root, pr)).take(LIST_DRAFT_SKILLS))
+    let mut ordered = rank_skills(load_skills(vault, false), &load_card_usage(vault));
+    if let Some(pr) = root {
+        ordered.retain(|s| project_scope_matches(&s.scope, &s.project_root, pr));
+        ordered.sort_by_key(|s| s.scope != "project");
+    }
+    ordered.iter().filter(|s| s.status == "active").take(LIST_ACTIVE_SKILLS)
+        .chain(ordered.iter().filter(|s| s.status == "draft").take(LIST_DRAFT_SKILLS))
         .map(|s| (s.id.clone(), s.name.clone(), s.status.clone(), s.use_when.clone())).collect()
 }
 
@@ -1349,15 +1706,33 @@ pub(crate) fn skills_digest_text(vault: &Path, max_chars: usize) -> String {
     got
 }
 
-pub fn show_skill(vault: &Path, id: &str, record_fetch: bool) -> Result<String, String> {
+// CLI administration can address the whole vault. A session without a project sees only globals.
+fn lookup_skill(vault: &Path, id: &str, root: Option<&str>) -> Result<SkillDoc, String> {
     let clean = id.trim().trim_matches(&['〔', '〕', '[', ']', '（', '）', '(', ')'][..]).trim();
-    let all = load_skills(vault, true);
-    let Some(sk) = all.iter().find(|s| s.id.eq_ignore_ascii_case(clean) || (!s.slug.is_empty() && s.slug.eq_ignore_ascii_case(clean))) else {
-        let ks: Vec<_> = skills_listing(vault).into_iter().map(|x| x.0).collect();
+    if clean.is_empty() { return Err("skill id or slug is required".into()); }
+    let mut matches = load_skills(vault, root.is_none()).into_iter().filter(|s|
+        root.is_none_or(|r| project_scope_matches(&s.scope, &s.project_root, r))
+        && (s.id.eq_ignore_ascii_case(clean) || s.slug.eq_ignore_ascii_case(clean)));
+    let Some(sk) = matches.next() else {
+        let listing = root.map_or_else(|| skills_listing(vault), |r| skills_listing_for_project(vault, r));
+        let ks = listing.into_iter().map(|x| x.0).collect::<Vec<_>>();
         return Err(format!("no skill {clean:?}; the skills are: {}", if ks.is_empty() { "none".into() } else { ks.join(", ") }));
     };
+    if matches.next().is_some() { return Err("ambiguous skill slug; use skill_id".into()); }
+    Ok(sk)
+}
+
+// A global procedure can originate in a private project. Keep its source log in the vault.
+fn skill_body<'a>(raw: &'a str, sk: &SkillDoc) -> &'a str {
+    let body = split_frontmatter(raw).1.trim();
+    if sk.managed != "auto" { return body; }
+    body.split("\n## 出处").next().unwrap_or(body).split("\n## Sources").next().unwrap_or(body).trim()
+}
+
+pub fn show_skill(vault: &Path, id: &str, record_fetch: bool, root: Option<&str>) -> Result<String, String> {
+    let sk = lookup_skill(vault, id, root)?;
     let raw = fs::read_to_string(&sk.path).map_err(|e| e.to_string())?;
-    let (_, body) = split_frontmatter(&raw);
+    let body = if root.is_some() { skill_body(&raw, &sk) } else { split_frontmatter(&raw).1 };
     let note = match (sk.status.as_str(), sk.lang) {
         ("draft", "zh") => "（这是草稿：还没转正，按步骤做之前想一想是否真的适用。）\n\n",
         ("draft", _) => "(This is a draft, not yet confirmed: check that it really applies before following it.)\n\n",
@@ -1365,24 +1740,27 @@ pub fn show_skill(vault: &Path, id: &str, record_fetch: bool) -> Result<String, 
         (_, "zh") => "（已撤回，不要再用。）\n\n",
         _ => "(Withdrawn: do not use it.)\n\n",
     };
-    if record_fetch { let _lock = acquire_vault_lock(vault).ok(); record_card_event(vault, &sk.id, "fetched", "MCP", "lmemory_skill"); }
+    if record_fetch { let _lock = acquire_vault_lock(vault).map_err(|e| e.to_string())?; record_card_event(vault, &sk.id, "fetched", "MCP", "lmemory_skill")?; }
     Ok(redact(&format!("{note}{}\n\n(skill_id: {}, status: {})", body.trim(), sk.id, sk.status)))
 }
 
-pub(crate) fn record_skill_adoptions_from_turns(
+pub(crate) fn record_skill_mentions_from_turns(
     vault: &Path,
     session_id: &str,
+    project_root: &str,
     turns: &[crate::extract::RawTurnRef<'_>],
     exclude_rels: &[String],
     exclude_source_ref: Option<&str>,
-) -> usize {
+) -> Result<usize, String> {
     let sid = session_id.trim();
     if sid.is_empty() || turns.is_empty() {
-        return 0;
+        return Ok(0);
     }
-    let live = load_skills(vault, false);
+    let _lock = acquire_vault_lock(vault).map_err(|e| e.to_string())?;
+    let mut live = read_skills(vault, false)?;
+    live.retain(|s| project_scope_matches(&s.scope, &s.project_root, project_root));
     if live.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let is_slug_char = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
     let contains_slug_boundary = |hay: &str, slug: &str| -> bool {
@@ -1436,13 +1814,13 @@ pub(crate) fn record_skill_adoptions_from_turns(
             let slug_hit = !s.slug.is_empty() && contains_slug_boundary(&combined, &s.slug);
             if id_hit || slug_hit {
                 seen_ids.insert(s.id.clone());
-                if record_card_event_once(vault, &s.id, "adopted", sid, "session-cited") {
+                if record_card_event_once(vault, &s.id, "mentioned", sid, "session-cited")? {
                     newly += 1;
                 }
             }
         }
     }
-    newly
+    Ok(newly)
 }
 
 fn auto_active_in_scope(skills: &[SkillDoc], scope: &str, project: &str, project_root: &str) -> usize {
@@ -1469,7 +1847,7 @@ fn skill_lifecycle_step_unlocked(vault: &Path) -> (Vec<Value>, Vec<Value>) {
     let mut all_skills = load_skills(vault, false);
     let (mut promoted, mut withdrawn) = (Vec::new(), Vec::new());
     for idx in 0..all_skills.len() {
-        if all_skills[idx].status != "draft" {
+        if all_skills[idx].status != "draft" || !matches!(all_skills[idx].managed.as_str(), "auto" | "cards") {
             continue;
         }
         let s = all_skills[idx].clone();
@@ -1485,27 +1863,37 @@ fn skill_lifecycle_step_unlocked(vault: &Path) -> (Vec<Value>, Vec<Value>) {
                 }
             }
             if let Ok(raw) = fs::read_to_string(&s.path) {
-                if atomic_write(&s.path, set_frontmatter_fields(&raw, &[("status", "active".into()), ("promoted", today_s.clone())]).as_bytes()).is_ok() {
-                    all_skills[idx].status = "active".into();
-                    all_skills[idx].promoted = today_s.clone();
-                    let rid = format!("{}-promote-{}", Local::now().format("%Y%m%dT%H%M%S"), s.id);
-                    let _ = record_ledger_and_commit(vault, &format!("技能转正：「{}」", s.name), &[format!("- 技能转正〔{}〕{}：被采纳 {ad} 次（门槛 {threshold}），提出 {of} 次，起草 {age} 天。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
-                    promoted.push(json!({"id": s.id, "name": s.name, "adopted": ad, "offered": of, "days": age}));
+                let raw_sha = sha256_hex(raw.as_bytes());
+                match cas_write_file(&s.path, Some(&raw_sha), set_frontmatter_fields(&raw, &[("status", "active".into()), ("promoted", today_s.clone())]).as_bytes()) {
+                    Ok(()) => {
+                        all_skills[idx].status = "active".into();
+                        all_skills[idx].promoted = today_s.clone();
+                        let rid = format!("{}-promote-{}", Local::now().format("%Y%m%dT%H%M%S"), s.id);
+                        let _ = record_ledger_and_commit(vault, &format!("技能转正：「{}」", s.name), &[format!("- 技能转正〔{}〕{}：被采纳 {ad} 次（门槛 {threshold}），提出 {of} 次，起草 {age} 天。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
+                        promoted.push(json!({"id": s.id, "name": s.name, "adopted": ad, "offered": of, "days": age}));
+                    }
+                    Err(e) => eprintln!("lmemory: failed to promote skill {}: {e}", s.rel),
                 }
             }
             continue;
         }
+        // Legacy citations were logged as adoption. Never withdraw solely by reinterpreting old history.
+        if u.is_some_and(|u| u.legacy_inferred) { continue; }
         let has_card_basis = s.managed == "auto" || s.cards.iter().any(|c| live_cards.contains(c));
         let why = if !has_card_basis { "依据的经验卡都已撤下或删掉".into() }
             else if ad == 0 && of >= WITHDRAW_OFFERED { format!("提出 {of} 次，一次没被采纳（门槛 {WITHDRAW_OFFERED}）") }
             else if ad == 0 && age >= WITHDRAW_DAYS { format!("起草 {age} 天，一次没被采纳（门槛 {WITHDRAW_DAYS} 天）") }
             else { String::new() };
         if !why.is_empty() { if let Ok(raw) = fs::read_to_string(&s.path) {
-            if atomic_write(&s.path, set_frontmatter_fields(&raw, &[("status", "retired".into()), ("retired", today_s.clone())]).as_bytes()).is_ok() {
-                all_skills[idx].status = "retired".into();
-                let rid = format!("{}-withdraw-{}", Local::now().format("%Y%m%dT%H%M%S"), s.id);
-                let _ = record_ledger_and_commit(vault, &format!("技能草稿撤回：「{}」（{why}）", s.name), &[format!("- 技能草稿撤回〔{}〕{}：{why}。页面留着，`status: retired`。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
-                withdrawn.push(json!({"id": s.id, "name": s.name, "why": why, "adopted": ad, "offered": of, "days": age}));
+            let raw_sha = sha256_hex(raw.as_bytes());
+            match cas_write_file(&s.path, Some(&raw_sha), set_frontmatter_fields(&raw, &[("status", "retired".into()), ("retired", today_s.clone())]).as_bytes()) {
+                Ok(()) => {
+                    all_skills[idx].status = "retired".into();
+                    let rid = format!("{}-withdraw-{}", Local::now().format("%Y%m%dT%H%M%S"), s.id);
+                    let _ = record_ledger_and_commit(vault, &format!("技能草稿撤回：「{}」（{why}）", s.name), &[format!("- 技能草稿撤回〔{}〕{}：{why}。页面留着，`status: retired`。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
+                    withdrawn.push(json!({"id": s.id, "name": s.name, "why": why, "adopted": ad, "offered": of, "days": age}));
+                }
+                Err(e) => eprintln!("lmemory: failed to withdraw skill {}: {e}", s.rel),
             }
         } }
     }
@@ -1513,29 +1901,25 @@ fn skill_lifecycle_step_unlocked(vault: &Path) -> (Vec<Value>, Vec<Value>) {
 }
 
 pub(crate) fn skill_lifecycle_step(vault: &Path) -> (Vec<Value>, Vec<Value>) {
-    let _lock = acquire_vault_lock(vault).ok();
+    let Ok(_lock) = acquire_vault_lock(vault) else {
+        eprintln!("lmemory: vault lock failed in skill_lifecycle_step");
+        return (Vec::new(), Vec::new());
+    };
     skill_lifecycle_step_unlocked(vault)
 }
 
-pub fn adopt_skill(vault: &Path, id_or_slug: &str, session: &str, why: &str) -> Result<Value, String> {
-    let clean = id_or_slug.trim().trim_matches(&['〔', '〕', '[', ']', '（', '）', '(', ')'][..]).trim();
-    if clean.is_empty() {
-        return Err("skill id or slug is required".into());
-    }
-    let _lock = acquire_vault_lock(vault).ok();
-    let all = load_skills(vault, true);
-    let Some(sk) = all.iter().find(|s| s.id.eq_ignore_ascii_case(clean) || (!s.slug.is_empty() && s.slug.eq_ignore_ascii_case(clean))) else {
-        return Err(format!("no skill {clean:?}"));
-    };
+pub fn adopt_skill(vault: &Path, id_or_slug: &str, session: &str, why: &str, root: Option<&str>) -> Result<Value, String> {
+    let _lock = acquire_vault_lock(vault).map_err(|e| e.to_string())?;
+    let sk = lookup_skill(vault, id_or_slug, root)?;
     if DEAD_STATUSES.contains(&sk.status.as_str()) {
         return Err(format!("skill {} is {}", sk.id, sk.status));
     }
-    record_card_event(vault, &sk.id, "adopted", session, if why.trim().is_empty() { "explicit-adopt" } else { why.trim() });
+    record_card_event(vault, &sk.id, "adopted", session, if why.trim().is_empty() { "explicit-adopt" } else { why.trim() })?;
     let (promoted, _) = skill_lifecycle_step_unlocked(vault);
     drop(_lock);
     let promoted_self = promoted.iter().any(|p| p["id"].as_str() == Some(sk.id.as_str()));
     if !promoted.is_empty() && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
-        let _ = sync_auto_skills_to_hosts(vault, None);
+        sync_auto_skills_to_hosts(vault, None).map_err(|e| format!("skill change saved; host sync failed: {e}"))?;
     }
     Ok(json!({"skill_id": sk.id, "slug": sk.slug, "status": if promoted_self { "active" } else { sk.status.as_str() }, "promoted": promoted_self}))
 }
@@ -1545,7 +1929,7 @@ pub fn promote_skill(vault: &Path, id_or_slug: &str) -> Result<Value, String> {
     if clean.is_empty() {
         return Err("skill id or slug is required".into());
     }
-    let _lock = acquire_vault_lock(vault).ok();
+    let _lock = acquire_vault_lock(vault).map_err(|e| format!("vault lock failed: {e}"))?;
     let all = load_skills(vault, true);
     let Some(sk) = all.iter().find(|s| s.id.eq_ignore_ascii_case(clean) || (!s.slug.is_empty() && s.slug.eq_ignore_ascii_case(clean))).cloned() else {
         return Err(format!("no skill {clean:?}"));
@@ -1564,126 +1948,230 @@ pub fn promote_skill(vault: &Path, id_or_slug: &str) -> Result<Value, String> {
     }
     let today_s = effective_today().format("%Y-%m-%d").to_string();
     let raw = fs::read_to_string(&sk.path).map_err(|e| e.to_string())?;
-    atomic_write(&sk.path, set_frontmatter_fields(&raw, &[("status", "active".into()), ("promoted", today_s)]).as_bytes()).map_err(|e| e.to_string())?;
+    let raw_sha = sha256_hex(raw.as_bytes());
+    cas_write_file(&sk.path, Some(&raw_sha), set_frontmatter_fields(&raw, &[("status", "active".into()), ("promoted", today_s)]).as_bytes()).map_err(|e| e.to_string())?;
     let rid = format!("{}-promote-{}", Local::now().format("%Y%m%dT%H%M%S"), sk.id);
     let _ = record_ledger_and_commit(vault, &format!("技能转正：「{}」", sk.name), &[format!("- 手工转正〔{}〕{}", sk.id, canon_wikilink(vault, &sk.path))], std::slice::from_ref(&sk.rel), None, Some(&rid));
     drop(_lock);
     if sk.managed == "auto" && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
-        let _ = sync_auto_skills_to_hosts(vault, None);
+        sync_auto_skills_to_hosts(vault, None).map_err(|e| format!("skill change saved; host sync failed: {e}"))?;
     }
     Ok(json!({"skill_id": sk.id, "slug": sk.slug, "status": "active", "changed": true}))
+}
+
+fn allowed_in_model_prompt(vault: &Path, rel: &str) -> bool {
+    fs::read_to_string(vault.join(rel)).is_ok_and(|raw| {
+        let meta = split_frontmatter(&raw).0;
+        in_force(&meta, &effective_today().to_string()) && crate::markdown::model_source_allowed(&zones::canon(vault, rel), &meta, false)
+    })
 }
 
 pub(crate) fn run_skills_nightly(vault: &Path, dry_run: bool, force: bool, cli_opt: Option<&str>, model_opt: Option<&str>) -> Value {
     if !skills_on() { return json!({"skills": "off"}); }
     let (promoted, withdrawn) = if dry_run { (Vec::new(), Vec::new()) } else { skill_lifecycle_step(vault) };
-    if !dry_run && (!promoted.is_empty() || !withdrawn.is_empty()) {
-        let _ = sync_auto_skills_to_hosts(vault, None);
+    if !dry_run && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
+        if let Err(e) = sync_auto_skills_to_hosts(vault, None) {
+            return json!({"skills":"done", "drafting":"partial", "why":format!("host sync: {e}"),"promoted":promoted,"withdrawn":withdrawn});
+        }
     }
     let (cards, used, existing) = (load_experience_cards(vault), load_card_usage(vault), load_skills(vault, false));
     let covered: HashSet<String> = existing.iter().flat_map(|s| s.cards.iter().cloned()).collect();
-    let pool: Vec<_> = cards.iter().filter(|c| !covered.contains(&c.id)).cloned().collect();
+    let pool: Vec<_> = cards.iter().filter(|c| !covered.contains(&c.id) && allowed_in_model_prompt(vault, &c.rel)).cloned().collect();
     let singles: Vec<_> = pool.iter().filter(|c| used.get(&c.id).map_or(0, |x| x.adopted + x.again) >= DRAFT_EVIDENCE).cloned().collect();
     if singles.is_empty() && pool.len() < GROUP_MIN {
         return json!({"skills": if dry_run { "dry-run" } else { "done" }, "drafting": "nothing to draft", "drafted": [], "calls": 0, "promoted": promoted, "withdrawn": withdrawn});
     }
-    let canon_v = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()).to_string_lossy().into_owned();
-    let (mut pids, mut sids): (Vec<&str>, Vec<&str>) = (pool.iter().map(|c| c.id.as_str()).collect(), singles.iter().map(|c| c.id.as_str()).collect());
-    pids.sort(); sids.sort();
-    let sig = sha1_tag("", &json!([&canon_v, pids, sids]).to_string(), 40);
-    let state_f = state_dir().join("skills-draft.json");
-    let seen_map: BTreeMap<String, String> = fs::read_to_string(&state_f).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    if !force && seen_map.get(&canon_v).map(String::as_str) == Some(sig.as_str()) {
-        return json!({"skills": if dry_run { "dry-run" } else { "done" }, "drafting": "unchanged since the last attempt", "drafted": [], "calls": 0, "promoted": promoted, "withdrawn": withdrawn});
-    }
-    let en = pool.iter().filter(|c| !c.lesson.chars().any(is_cjk)).count() * 2 > pool.len();
-    let cblock: String = pool.iter().take(40).map(|c| {
+    let single_set: HashSet<&str> = singles.iter().map(|c| c.id.as_str()).collect();
+    let existing_rows: Vec<_> = existing.iter().filter(|s| allowed_in_model_prompt(vault, &s.rel))
+        .map(|s| redact_secrets_always(&format!("〔{}〕{}：{}\n", s.id, s.name, s.use_when))).collect();
+    let head = "把值得长成「技能」的经验起草出来。仅可引用本批列出的完整卡。标注可单独起草的卡可以单独使用，其余至少两张同类卡。输出 JSON 数组 [{\"cards\":[\"...\"],\"name\":\"...\",\"use_when\":\"...\",\"steps\":[\"...\"]}]，没有就回 []。不出现具体题材名，数字必须原样出现在卡里。\n\n经验卡：\n";
+    let separator = "\n已有技能：\n";
+    let budget = SKILL_PROMPT_MAX - head.chars().count() - separator.chars().count();
+    let mut batches: Vec<Vec<(&ExpCard, String)>> = Vec::new();
+    let mut pending = 0usize;
+    let mut remaining = 0;
+    for c in &pool {
         let (ad, ag) = used.get(&c.id).map_or((0, 0), |u| (u.adopted, u.again));
-        if en { format!("[{}] situation: {}; action: {}; result: {}; lesson: {}; adopted {ad}, seen again {ag}", c.id, c.situation, c.action, c.result, c.lesson) }
-        else { format!("〔{}〕处境：{}；做法：{}；结果：{}；通用说法：{}；被采纳 {ad} 次、又遇到 {ag} 次", c.id, c.situation, c.action, c.result, c.lesson) }
-    }).collect::<Vec<_>>().join("\n");
-    let eblock = if existing.is_empty() { if en { "(none)" } else { "（无）" }.into() } else { existing.iter().map(|s| format!("〔{}〕{}：{}", s.id, s.name, s.use_when)).collect::<Vec<_>>().join("\n") };
-    let ss = if singles.is_empty() { if en { "(none)".into() } else { "（无）".into() } } else { singles.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(if en { ", " } else { "、" }) };
-    let prompt: String = redact(&format!("把值得长成「技能」的经验起草出来。只有两种情况可以起草：(1) 被反复证实的卡单独起草；(2) 两张或更多卡是同一类处境与同一类做法。输出 JSON 数组 [{{\"cards\": [\"...\"], \"name\": \"...\", \"use_when\": \"...\", \"steps\": [\"...\"]}}]，没有就回 []。不出现具体题材名，数字必须原样出现在卡里。\n\n被反复证实的卡：{ss}\n\n经验卡：\n{cblock}\n\n已有技能：\n{eblock}\n")).chars().take(SKILL_PROMPT_MAX).collect();
-    if dry_run { return json!({"skills": "dry-run", "drafting": "dry-run", "chars": prompt.chars().count(), "batches": 1, "writes": [format!("{}/…", skills_rel(vault))], "drafted": [], "calls": 0}); }
-    let (_, lane_name) = crate::llm::has_model_lane(Some(vault));
-    let reply = match crate::llm::complete(Some(vault), &prompt, "skills", cli_opt, model_opt) {
-        Ok(r) => r,
-        Err(e) => {
-            let st = if e.starts_with("skipped:") { "skipped" } else if e.starts_with("deferred:") { "deferred" } else { "failed" };
-            return json!({"skills": "done", "drafting": st, "why": e.chars().take(160).collect::<String>(), "drafted": [], "calls": if st == "failed" { 1 } else { 0 }, "promoted": promoted, "withdrawn": withdrawn});
+        let single = if single_set.contains(c.id.as_str()) { "可单独起草" } else { "仅限组合" };
+        let row = redact_secrets_always(&format!("〔{}〕{single}；处境：{}；做法：{}；结果：{}；通用说法：{}；被采纳 {ad} 次、又遇到 {ag} 次\n", c.id, c.situation, c.action, c.result, c.lesson));
+        let size = row.chars().count();
+        if size > budget { pending += 1; continue; }
+        if size > remaining || batches.last().is_some_and(|b| b.len() == 40) {
+            batches.push(Vec::new());
+            remaining = budget;
+        }
+        batches.last_mut().unwrap().push((c, row));
+        remaining -= size;
+    }
+    // Avoid stranding card 41 in a singleton batch when the preceding group can share one.
+    for idx in 1..batches.len() {
+        let (left, right) = batches.split_at_mut(idx);
+        let (previous, batch) = (&mut left[idx-1], &mut right[0]);
+        if batch.len() == 1 && previous.len() > GROUP_MIN && !single_set.contains(batch[0].0.id.as_str())
+            && previous.last().unwrap().1.chars().count() + batch[0].1.chars().count() <= budget {
+            batch.insert(0, previous.pop().unwrap());
+        }
+    }
+    let state_f = crate::config::vault_state_dir(vault).join("skills-draft.json");
+    let mut seen: BTreeSet<String> = if force { BTreeSet::new() } else {
+        match fs::read(&state_f) {
+            Ok(raw) => match serde_json::from_slice(&raw) {
+                Ok(sigs) => sigs,
+                Err(e) => return json!({"skills":"done","drafting":"failed","why":e.to_string(),"calls":0,"promoted":promoted,"withdrawn":withdrawn}),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(e) => return json!({"skills":"done","drafting":"failed","why":e.to_string(),"calls":0,"promoted":promoted,"withdrawn":withdrawn}),
         }
     };
-    let arr_slice = reply.find('[').zip(reply.rfind(']')).filter(|(s, e)| s <= e).map(|(s, e)| &reply[s..=e]).unwrap_or("[]");
-    let raw_items: Vec<Value> = serde_json::from_str(arr_slice).unwrap_or_default();
-    let by_id: HashMap<&str, &ExpCard> = pool.iter().map(|c| (c.id.as_str(), c)).collect();
-    let single_set: HashSet<&str> = singles.iter().map(|c| c.id.as_str()).collect();
-    let (mut taken, mut drafted, mut dropped) = (covered, Vec::new(), Vec::new());
-    let mut all_ids: HashSet<String> = load_skills(vault, true).into_iter().map(|s| s.id).chain(cards.iter().map(|c| c.id.clone())).collect();
-    let day_s = effective_today().format("%Y-%m-%d").to_string();
-
-    for item in raw_items {
-        if drafted.len() >= MAX_SKILL_DRAFTS { dropped.push("over the night's cap"); continue; }
-        let Some(obj) = item.as_object() else { dropped.push("not an object"); continue; };
-        let cids: Vec<String> = obj.get("cards").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().trim_matches(&['〔', '〕', '[', ']'][..]).into()).filter(|s: &String| !s.is_empty()).collect()).unwrap_or_default();
-        if cids.is_empty() || cids.iter().any(|c| !by_id.contains_key(c.as_str()) || taken.contains(c)) { dropped.push("invalid or covered cards"); continue; }
-        if cids.len() < GROUP_MIN && !single_set.contains(cids[0].as_str()) { dropped.push("insufficient single-card evidence"); continue; }
-        let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(&['「', '」', '"'][..]).to_string();
-        let use_when = obj.get("use_when").and_then(|v| v.as_str()).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
-        let steps: Vec<String> = obj.get("steps").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).take(7).collect()).unwrap_or_default();
-        if name.is_empty() || use_when.is_empty() || steps.is_empty() { dropped.push("missing fields"); continue; }
-        let comb = format!("{name} {use_when} {}", steps.join(" "));
-        if secret_like_text(&comb) { dropped.push("key-shaped text"); continue; }
-        let src_text: String = cids.iter().filter_map(|id| by_id.get(id.as_str())).map(|c| format!("{} {} {} {}", c.situation, c.action, c.result, c.lesson)).collect::<Vec<_>>().join("\n");
-        if !unsupported_figures_in_text(&comb, &src_text).is_empty() { dropped.push("unsupported numbers"); continue; }
-        let stoks: HashSet<String> = tokens(&steps.join(" ")).into_iter().filter(|t| t.chars().count() >= 2).collect();
-        if stoks.intersection(&tokens(&src_text).into_iter().collect()).count() < 2 { dropped.push("steps share no words with cards"); continue; }
-
-        let mut sc = cids.clone(); sc.sort();
-        let hex_h = sha1_tag("", &format!("{name}|{}", sc.join(",")), 40);
-        let sid = (0..36).step_by(4).map(|o| format!("S{}", &hex_h[o..o + 4])).find(|c| !all_ids.contains(c)).unwrap_or_else(|| format!("S{}", &hex_h[..6]));
-        all_ids.insert(sid.clone()); taken.extend(cids.iter().cloned());
-        let zh = name.chars().any(is_cjk) || use_when.chars().any(is_cjk);
-        let sn: String = UNSAFE_SLUG_RE.replace_all(&name, "").trim().chars().take(50).collect();
-        let sn = if sn.is_empty() { &sid } else { &sn };
-        let folder = vault.join(skills_rel(vault)); let _ = fs::create_dir_all(&folder);
-        let mut dst = folder.join(if sn.chars().any(is_cjk) { format!("技能｜{sn}.md") } else { format!("Skill - {sn}.md") });
-        if dst.exists() { dst = dst.with_file_name(format!("{}-{sid}.md", dst.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| sn.into()))); }
-        let full_t = if zh { format!("技能｜{name}") } else { format!("Skill: {name}") };
-        let steps_md = steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n");
-        let (mut src_lines, mut ev_map) = (Vec::new(), serde_json::Map::new());
-        for cid in &cids {
-            if let Some(c) = by_id.get(cid.as_str()) {
-                let (ad, ag) = used.get(cid).map_or((0, 0), |u| (u.adopted, u.again));
-                ev_map.insert(cid.clone(), json!({"adopted": ad, "again": ag}));
-                let cl = format!("[[{}]]", zones::canon(vault, &c.rel).strip_suffix(".md").unwrap_or(&c.rel));
-                src_lines.push(if zh { format!("- 经验卡〔{cid}〕{cl}：采纳 {ad} 次、又遇到 {ag} 次") } else { format!("- Card [{cid}] {cl}: adopted {ad}, seen again {ag}") });
+    let mut planned = Vec::new();
+    let mut current = BTreeSet::new();
+    for batch in batches {
+        if batch.len() < GROUP_MIN && !single_set.contains(batch[0].0.id.as_str()) { pending += batch.len(); continue; }
+        let mut prompt = String::from(head);
+        let mut by_id = HashMap::new();
+        for (c, row) in batch {
+            if by_id.insert(c.id.as_str(), c).is_some() {
+                return json!({"skills":"done","drafting":"failed","why":"ambiguous card id","calls":0,"promoted":promoted,"withdrawn":withdrawn});
             }
+            prompt.push_str(&row);
         }
-        let ptxt = if zh {
-            format!("---\ntitle: \"{}\"\ntype: lmemory-skill\nstatus: draft\nskill_id: {sid}\nuse_when: \"{}\"\ncards: {}\ndrafted: {day_s}\nsource: lmemory-skills\n---\n\n# {full_t}\n\n**什么时候用**：{use_when}\n\n## 做法\n\n{steps_md}\n\n## 出处\n\n{}\n- {day_s} 夜间流程起草（{lane_name}）；被采纳满 {PROMOTE_ADOPTED} 次自动转正。\n", full_t.replace('"', "'"), use_when.replace('"', "'"), cids.join("; "), src_lines.join("\n"))
-        } else {
-            format!("---\ntitle: \"{}\"\ntype: lmemory-skill\nstatus: draft\nskill_id: {sid}\nuse_when: \"{}\"\ncards: {}\ndrafted: {day_s}\nsource: lmemory-skills\n---\n\n# {full_t}\n\n**When to use**: {use_when}\n\n## Steps\n\n{steps_md}\n\n## Sources\n\n{}\n- Drafted by the nightly run on {day_s} ({lane_name}).\n", full_t.replace('"', "'"), use_when.replace('"', "'"), cids.join("; "), src_lines.join("\n"))
-        };
-        let _ = atomic_write(&dst, redact(&ptxt).as_bytes());
-        let rel = rel_from_vault(vault, &dst);
-        let rid = format!("{}-draft-{sid}", Local::now().format("%Y%m%dT%H%M%S"));
-        let _ = record_ledger_and_commit(vault, &format!("技能草稿：「{name}」"), &[format!("- 技能草稿〔{sid}〕{}：被采纳满 {PROMOTE_ADOPTED} 次自动转正。", canon_wikilink(vault, &dst))], std::slice::from_ref(&rel), None, Some(&rid));
-        drafted.push(json!({"id": sid, "name": name, "rel": rel, "cards": cids, "evidence": Value::Object(ev_map)}));
+        let sig = sha256_hex(prompt.as_bytes());
+        current.insert(sig.clone());
+        if seen.contains(&sig) { continue; }
+        prompt.push_str(separator);
+        let mut room = SKILL_PROMPT_MAX - prompt.chars().count();
+        for row in &existing_rows {
+            let size = row.chars().count();
+            if size > room { break; }
+            prompt.push_str(row);
+            room -= size;
+        }
+        debug_assert!(prompt.chars().count() <= SKILL_PROMPT_MAX);
+        planned.push((sig, prompt, by_id));
     }
-    let mut new_seen = seen_map; new_seen.insert(canon_v, sig);
-    if let Ok(s) = serde_json::to_string(&new_seen) { let _ = atomic_write(&state_f, s.as_bytes()); }
-    json!({"skills": "done", "drafting": "ran", "drafted": drafted, "dropped": dropped, "calls": 1, "chars": prompt.chars().count(), "promoted": promoted, "withdrawn": withdrawn})
+    seen.retain(|sig| current.contains(sig));
+    let chars: usize = planned.iter().map(|(_,prompt,_)| prompt.chars().count()).sum();
+    let count: usize = planned.iter().map(|(_,_,by_id)| by_id.len()).sum();
+    if dry_run { return json!({"skills":"dry-run","drafting":"dry-run","chars":chars,"batches":planned.len(),"cards":count,"pending":pending,
+        "writes":[format!("{}/…",skills_rel(vault))],"drafted":[],"calls":0}); }
+    if planned.is_empty() && pending == 0 {
+        return json!({"skills":"done","drafting":"unchanged since the last attempt","drafted":[],"calls":0,"promoted":promoted,"withdrawn":withdrawn});
+    }
+    let (mut drafted, mut dropped) = (Vec::new(), Vec::new());
+    let (mut calls, mut sent, mut completed) = (0usize, 0usize, 0usize);
+    let day_s = effective_today().to_string();
+    for (sig, prompt, by_id) in planned {
+        if drafted.len() == MAX_SKILL_DRAFTS { pending += by_id.len(); continue; }
+        let (_, lane_name) = crate::llm::has_model_lane(Some(vault));
+        let reply = match crate::llm::complete(Some(vault), &prompt, "skills", cli_opt, model_opt) {
+            Ok(r) => r,
+            Err(e) => {
+                let st = if e.starts_with("skipped:") { "skipped" } else if e.starts_with("deferred:") { "deferred" } else { "failed" };
+                return json!({"skills":"done","drafting":st,"why":e.chars().take(160).collect::<String>(),
+                    "calls":calls + usize::from(st == "failed"),"drafted":drafted,"pending":pending+count-sent,
+                    "promoted":promoted,"withdrawn":withdrawn});
+            }
+        };
+        calls += 1;
+        sent += by_id.len();
+        let reply = reply.trim();
+        let payload = reply.split_once('\n').and_then(|(fence, body)| {
+            if !matches!(fence.trim().to_ascii_lowercase().as_str(), "~~~" | "~~~json" | "```" | "```json") {
+                return None;
+            }
+            let (content, closing) = body.rsplit_once('\n')?;
+            (closing.trim() == &fence[..3]).then_some(content.trim())
+        }).unwrap_or(reply);
+        let Ok(raw_items) = serde_json::from_str::<Vec<Value>>(payload) else {
+            return json!({"skills":"done","drafting":"failed","why":"invalid skill response","calls":calls,"drafted":drafted,"promoted":promoted,"withdrawn":withdrawn});
+        };
+        let Ok(_lock) = acquire_vault_lock(vault) else {
+            return json!({"skills":"done","drafting":"failed","why":"cannot lock vault","calls":calls,"drafted":drafted,"promoted":promoted,"withdrawn":withdrawn});
+        };
+        let Ok(current_skills) = read_skills(vault, true) else {
+            return json!({"skills":"done","drafting":"failed","why":"cannot recheck skills","calls":calls,"drafted":drafted,"promoted":promoted,"withdrawn":withdrawn});
+        };
+        let mut taken: HashSet<_> = current_skills.iter().filter(|s| !DEAD_STATUSES.contains(&s.status.as_str()))
+            .flat_map(|s| s.cards.iter().cloned()).collect();
+        let mut all_ids: HashSet<String> = current_skills.into_iter().map(|s| s.id).chain(cards.iter().map(|c| c.id.clone())).collect();
+        let before = dropped.len();
+        for item in raw_items {
+            if drafted.len() >= MAX_SKILL_DRAFTS { dropped.push("over the night's cap"); continue; }
+            let Some(obj) = item.as_object() else { dropped.push("not an object"); continue; };
+            let cids: Vec<String> = obj.get("cards").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().trim_matches(&['〔', '〕', '[', ']'][..]).into()).filter(|s: &String| !s.is_empty()).collect()).unwrap_or_default();
+            if cids.is_empty() || cids.iter().collect::<HashSet<_>>().len() != cids.len() || cids.iter().any(|c| !by_id.contains_key(c.as_str()) || taken.contains(c)) { dropped.push("invalid or covered cards"); continue; }
+            if cids.len() < GROUP_MIN && !single_set.contains(cids[0].as_str()) { dropped.push("insufficient single-card evidence"); continue; }
+            let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(&['「', '」', '"'][..]).to_string();
+            let use_when = obj.get("use_when").and_then(|v| v.as_str()).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+            let steps: Vec<String> = obj.get("steps").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).take(7).collect()).unwrap_or_default();
+            if name.is_empty() || use_when.is_empty() || steps.is_empty() { dropped.push("missing fields"); continue; }
+            let comb = format!("{name} {use_when} {}", steps.join(" "));
+            if secret_like_text(&comb) { dropped.push("key-shaped text"); continue; }
+            let src_text: String = cids.iter().filter_map(|id| by_id.get(id.as_str())).map(|c| format!("{} {} {} {}", c.situation, c.action, c.result, c.lesson)).collect::<Vec<_>>().join("\n");
+            if !unsupported_figures_in_text(&comb, &src_text).is_empty() { dropped.push("unsupported numbers"); continue; }
+            let stoks: HashSet<String> = tokens(&steps.join(" ")).into_iter().filter(|t| t.chars().count() >= 2).collect();
+            if stoks.intersection(&tokens(&src_text).into_iter().collect()).count() < 2 { dropped.push("steps share no words with cards"); continue; }
+
+            let mut sc = cids.clone(); sc.sort();
+            let hex_h = sha1_tag("", &format!("{name}|{}", sc.join(",")), 40);
+            let sid = (0..36).step_by(4).map(|o| format!("S{}", &hex_h[o..o + 4])).find(|c| !all_ids.contains(c)).unwrap_or_else(|| format!("S{}", &hex_h[..6]));
+            all_ids.insert(sid.clone()); taken.extend(cids.iter().cloned());
+            let zh = name.chars().any(is_cjk) || use_when.chars().any(is_cjk);
+            let sn: String = UNSAFE_SLUG_RE.replace_all(&name, "").trim().chars().take(50).collect();
+            let sn = if sn.is_empty() { &sid } else { &sn };
+            let folder = vault.join(skills_rel(vault)); let _ = fs::create_dir_all(&folder);
+            let mut dst = folder.join(if sn.chars().any(is_cjk) { format!("技能｜{sn}.md") } else { format!("Skill - {sn}.md") });
+            if dst.exists() { dst = dst.with_file_name(format!("{}-{sid}.md", dst.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| sn.into()))); }
+            let full_t = if zh { format!("技能｜{name}") } else { format!("Skill: {name}") };
+            let steps_md = steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n");
+            let (mut src_lines, mut ev_map) = (Vec::new(), serde_json::Map::new());
+            for cid in &cids {
+                if let Some(c) = by_id.get(cid.as_str()) {
+                    let (ad, ag) = used.get(cid).map_or((0, 0), |u| (u.adopted, u.again));
+                    ev_map.insert(cid.clone(), json!({"adopted": ad, "again": ag}));
+                    let cl = format!("[[{}]]", zones::canon(vault, &c.rel).strip_suffix(".md").unwrap_or(&c.rel));
+                    src_lines.push(if zh { format!("- 经验卡〔{cid}〕{cl}：采纳 {ad} 次、又遇到 {ag} 次") } else { format!("- Card [{cid}] {cl}: adopted {ad}, seen again {ag}") });
+                }
+            }
+            let ptxt = if zh {
+                format!("---\ntitle: \"{}\"\ntype: lmemory-skill\nstatus: draft\nskill_id: {sid}\nuse_when: \"{}\"\ncards: {}\ndrafted: {day_s}\nsource: lmemory-skills\n---\n\n# {full_t}\n\n**什么时候用**：{use_when}\n\n## 做法\n\n{steps_md}\n\n## 出处\n\n{}\n- {day_s} 夜间流程起草（{lane_name}）；被采纳满 {PROMOTE_ADOPTED} 次自动转正。\n", full_t.replace('"', "'"), use_when.replace('"', "'"), cids.join("; "), src_lines.join("\n"))
+            } else {
+                format!("---\ntitle: \"{}\"\ntype: lmemory-skill\nstatus: draft\nskill_id: {sid}\nuse_when: \"{}\"\ncards: {}\ndrafted: {day_s}\nsource: lmemory-skills\n---\n\n# {full_t}\n\n**When to use**: {use_when}\n\n## Steps\n\n{steps_md}\n\n## Sources\n\n{}\n- Drafted by the nightly run on {day_s} ({lane_name}).\n", full_t.replace('"', "'"), use_when.replace('"', "'"), cids.join("; "), src_lines.join("\n"))
+            };
+            if let Err(e) = crate::import::write_verified(&dst, redact(&ptxt).as_bytes()) {
+                return json!({"skills":"done", "drafting":if drafted.is_empty() {"failed"} else {"partial"},
+                    "drafted":drafted,"why":e.to_string(),"calls":calls,"promoted":promoted,"withdrawn":withdrawn});
+            }
+            let rel = rel_from_vault(vault, &dst);
+            let rid = format!("{}-draft-{sid}", Local::now().format("%Y%m%dT%H%M%S"));
+            let _ = record_ledger_and_commit(vault, &format!("技能草稿：「{name}」"), &[format!("- 技能草稿〔{sid}〕{}：被采纳满 {PROMOTE_ADOPTED} 次自动转正。", canon_wikilink(vault, &dst))], std::slice::from_ref(&rel), None, Some(&rid));
+            drafted.push(json!({"id": sid, "name": name, "rel": rel, "cards": cids, "evidence": Value::Object(ev_map)}));
+        }
+        if dropped.len() > before {
+            pending += by_id.len();
+            continue;
+        }
+        seen.insert(sig);
+        if let Err(e) = crate::import::write_verified(&state_f, json!(seen).to_string().as_bytes()) {
+            return json!({"skills":"done","drafting":"partial","why":e,"drafted":drafted,"dropped":dropped,
+                "calls":calls,"promoted":promoted,"withdrawn":withdrawn});
+        }
+        completed += 1;
+    }
+    json!({"skills":"done","drafting":if pending > 0 {"partial"} else {"ran"},
+        "why":if pending > 0 {"incomplete batches remain eligible for retry"} else {""},
+        "drafted":drafted,"dropped":dropped,"calls":calls,"chars":chars,"batches":completed,"pending":pending,
+        "promoted":promoted,"withdrawn":withdrawn})
 }
 
 pub(crate) fn skill_report_lines(row: &Value) -> Vec<String> {
     let Some(st) = row.get("skills").and_then(|v| v.as_str()).filter(|s| !matches!(*s, "off" | "dry-run")) else { return Vec::new(); };
     let _ = st;
-    let mut out = vec![format!("技能（经验长成的做法；草稿只作为建议出现，被采纳满 {PROMOTE_ADOPTED} 次自动转正，{WITHDRAW_DAYS} 天或提出 {WITHDRAW_OFFERED} 次没人采纳自动撤回）："), String::new()];
+    let mut out = vec![format!("技能（经验长成的做法；经验卡草稿采纳 {PROMOTE_ADOPTED} 次可转正，自动托管草稿采纳 {PROMOTE_ADOPTED_AUTO} 次且名额充足可转正，{WITHDRAW_DAYS} 天或提出 {WITHDRAW_OFFERED} 次没人采纳自动撤回）："), String::new()];
     match row.get("drafting").and_then(|v| v.as_str()).unwrap_or("") {
         d if d.starts_with("skipped") => out.push("- 起草：跳过，没有可用的模型通道；转正和撤回照常（不用模型）。".into()),
         "deferred" => out.push("- 起草：CLI 日额度已用完或熔断，本次延期；转正和撤回照常。".into()),
-        "failed" => out.push(format!("- 起草：模型调用失败（{}），下一晚再试。", row.get("why").and_then(|v| v.as_str()).unwrap_or(""))),
+        "partial" | "failed" => out.push(format!("- 起草尚未完成（{}），下一晚再试。", row.get("why").and_then(|v| v.as_str()).unwrap_or(""))),
         "ran" if row.get("drafted").and_then(|v| v.as_array()).is_none_or(Vec::is_empty) => out.push("- 起草：问过模型，没有值得起草的。".into()),
         "nothing to draft" => out.push("- 起草：没有能长成技能的经验。".into()),
         "unchanged since the last attempt" => out.push("- 起草：经验卡和上次问模型时一样，没再调用。".into()),
@@ -1699,43 +2187,93 @@ pub(crate) fn skill_report_lines(row: &Value) -> Vec<String> {
         out.push(format!("- 撤回〔{}〕「{}」：{}", w["id"].as_str().unwrap_or(""), w["name"].as_str().unwrap_or(""), w["why"].as_str().unwrap_or("")));
     }
     if out.len() == 2 { return Vec::new(); }
-    out.extend([String::new(), "每一条是单独一个 git 提交，`lmemory skills undo <run>` 撤销。".into(), String::new()]);
+    out.extend([String::new(), "请查阅记忆变更记录。只有对应变更已有 Git 提交时，才能用 `lmemory skills undo <run>` 撤销。".into(), String::new()]);
     out
+}
+
+fn host_skill_text(vault: &Path, skill: &SkillDoc) -> Result<Option<String>, String> {
+    let raw = fs::read_to_string(&skill.path).map_err(|e| e.to_string())?;
+    let meta = split_frontmatter(&raw).0;
+    let canon = zones::canon(vault, &skill.rel);
+    if !in_force(&meta, &effective_today().to_string()) || is_outbound_secret_page(&canon, &meta) {
+        return Ok(None);
+    }
+    Ok(Some(raw))
 }
 
 fn export_skills_to_dir(vault: &Path, fmt: &str, dest: &Path, include_drafts: bool) -> Result<Value, String> {
     if !matches!(fmt, "agent-skills" | "cursor-rule") { return Err(format!("unknown format {fmt:?}: agent-skills or cursor-rule")); }
-    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let _sync_lock = crate::config::acquire_named_lock("auto-skill-sync").map_err(|e| e.to_string())?;
+    let _vault_lock = acquire_vault_lock(vault).map_err(|e| e.to_string())?;
+    let owner = skill_owner(vault)?;
+    if dest.is_symlink() { return Err("refusing linked export destination".into()); }
     let man_p = dest.join(".lmemory-skills-export.json");
-    let before: Vec<String> = fs::read_to_string(&man_p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.get("files").and_then(|a| a.as_array()).cloned()).map(|a| a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-    let mut written = Vec::new();
-    for s in load_skills(vault, false).into_iter().filter(|s| s.status == "active" || (include_drafts && s.status == "draft")) {
-        let Ok(raw) = fs::read_to_string(&s.path) else { continue; };
+    let before = managed_files(vault, &man_p, "lmemory skills export", "files")?;
+    if !before.is_empty() && !vault.join(skills_rel(vault)).is_dir() { return Err("skill source unavailable".into()); }
+    let mut planned = BTreeMap::new();
+    for s in read_skills(vault, false)?.into_iter().filter(|s| s.scope == "global" && (s.status == "active" || (include_drafts && s.status == "draft"))) {
+        let Some(raw) = host_skill_text(vault, &s)? else { continue; };
         let desc = format!("{}{}", s.use_when.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'"),
             if s.lang == "zh" { format!("（Lmemory 技能 {}{}）", s.id, if s.status == "draft" { "，草稿" } else { "" }) }
             else { format!(" (Lmemory skill {}{})", s.id, if s.status == "draft" { ", draft" } else { "" }) });
         let asc: String = s.name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-").chars().take(40).collect();
         let slug = if !asc.is_empty() && !s.name.chars().any(is_cjk) { format!("lmemory-{asc}") } else { format!("lmemory-skill-{}", s.id.to_lowercase()) };
-        let body = split_frontmatter(&raw).1.trim();
+        let body = skill_body(&raw, &s);
         let (rel, text) = if fmt == "agent-skills" { (format!("{slug}/SKILL.md"), format!("---\nname: {slug}\ndescription: \"{desc}\"\n---\n\n{body}\n")) }
             else { (format!("{slug}.mdc"), format!("---\ndescription: \"{desc}\"\nalwaysApply: false\n---\n\n{body}\n")) };
-        atomic_write(&dest.join(&rel), redact(&text).as_bytes()).map_err(|e| e.to_string())?;
-        written.push(rel);
+        if planned.insert(rel.clone(), redact_secrets_always(&text)).is_some() { return Err(format!("duplicate export path: {rel}")); }
+    }
+    // Validate all current and stale paths before writing anything.
+    for rel in before.iter().chain(planned.keys()) {
+        let safe = rel.strip_prefix("lmemory-").and_then(|r| r.strip_suffix("/SKILL.md").or_else(|| r.strip_suffix(".mdc")))
+            .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        if !safe { return Err(format!("unsafe export path: {rel}")); }
+        let path = dest.join(rel);
+        let entry = if rel.ends_with("/SKILL.md") { path.parent().unwrap() } else { path.as_path() };
+        if entry.is_symlink() || path.is_symlink() || (!before.contains(rel) && entry.try_exists().map_err(|e| e.to_string())?) {
+            return Err(format!("unmanaged export path: {rel}"));
+        }
+        if path.try_exists().map_err(|e| e.to_string())? {
+            let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            if !split_frontmatter(&raw).0.get("description").is_some_and(|d| d.contains("Lmemory skill ") || d.contains("Lmemory 技能 ")) {
+                return Err(format!("modified export path: {rel}"));
+            }
+        }
+    }
+    let save = |files: &[String]| {
+        let manifest = json!({"by":"lmemory skills export", "vault":owner, "format":fmt, "files":files});
+        sync_file(&man_p, format!("{manifest:#}\n").as_bytes())
+    };
+    let written: Vec<_> = planned.keys().cloned().collect();
+    let mut tracked = before.clone();
+    for (rel, text) in planned {
+        sync_file(&dest.join(&rel), text.as_bytes())?;
+        if !before.contains(&rel) {
+            tracked.push(rel);
+            save(&tracked)?;
+        }
     }
     let mut removed = Vec::new();
     for old in before {
-        if !written.contains(&old) && dest.join(&old).is_file() {
-            let p = dest.join(&old); let _ = fs::remove_file(&p);
-            if old.ends_with("/SKILL.md") { if let Some(par) = p.parent() { let _ = fs::remove_dir(par); } }
-            removed.push(old);
+        if written.contains(&old) { continue; }
+        let path = dest.join(&old);
+        match fs::remove_file(&path) {
+            Ok(()) => removed.push(old.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+        if old.ends_with("/SKILL.md") {
+            // An exported directory may also contain user files. Never recursively remove it.
+            if let Some(par) = path.parent() { let _ = fs::remove_dir(par); }
         }
     }
-    let _ = atomic_write(&man_p, format!("{}\n", serde_json::to_string_pretty(&json!({"by": "lmemory skills export", "format": fmt, "files": written})).unwrap_or_default()).as_bytes());
+    save(&written)?;
     Ok(json!({"export": "done", "format": fmt, "dest": dest.display().to_string(), "written": written, "removed": removed}))
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SkillLifecycleReport {
+    pub failed: usize,
     pub created: usize,
     pub updated: usize,
     pub merged: usize,
@@ -1777,7 +2315,7 @@ fn parse_skill_sections(body: &str) -> (Vec<String>, Vec<String>, String, Vec<St
 }
 
 fn render_auto_skill_md(
-    vault: &Path, sid: &str, slug: &str, name: &str, scope: &str, proj_name: &str, proj_root: &str,
+    vault: &Path, prior: Option<&str>, sid: &str, slug: &str, name: &str, scope: &str, proj_name: &str, proj_root: &str,
     status: &str, version: usize, drafted: &str, promoted: &str, updated_at: &str, use_when: &str,
     steps: &[String], pitfalls: &[String], verify_cmd: &str, history_lines: &[String],
 ) -> String {
@@ -1790,6 +2328,12 @@ fn render_auto_skill_md(
         ("skill_id", sid.into()), ("use_when", q(use_when)), ("version", version.to_string()),
         ("drafted", drafted.into()), ("updated_at", updated_at.into()), ("source", "lmemory-auto-skill".into()),
     ];
+    if let Some(raw) = prior {
+        let meta = split_frontmatter(raw).0;
+        for field in ["valid_from", "invalid_at", "secret"] {
+            if let Some(v) = meta.get(field) { fm.push((field, v.clone())); }
+        }
+    }
     if !promoted.is_empty() { fm.push(("promoted", promoted.into())); }
     if scope == "project" && !proj_name.is_empty() { fm.push(("project", q(proj_name))); }
     if scope == "project" && !proj_root.is_empty() { fm.push(("project_root", proj_root.into())); }
@@ -1812,27 +2356,76 @@ fn render_auto_skill_md(
     format!("{}\n\n{}", set_frontmatter_fields("", &fm).trim_end(), body)
 }
 
-pub fn auto_skills_context_for_prompt(vault: &Path, project_root_str: &str, max_items: usize) -> String {
-    let pr = project_root_str.trim();
-    let all = load_skills(vault, false);
-    let mut lines = Vec::new();
-    for s in all.into_iter().filter(|s| s.managed == "auto" && project_scope_matches(&s.scope, &s.project_root, pr)).take(max_items) {
-        let step_preview = fs::read_to_string(&s.path).ok().map(|r| parse_skill_sections(split_frontmatter(&r).1).0.into_iter().take(2).collect::<Vec<_>>().join("; ")).unwrap_or_default();
-        let row = format!("- [{}] slug={} scope={} status={} v{} name=\"{}\" when=\"{}\" | steps: {}", s.id, s.slug, s.scope, s.status, s.version, s.name, s.use_when, step_preview);
-        lines.push(row.chars().take(220).collect::<String>());
+pub(crate) fn auto_skills_context_for_prompt(
+    vault: &Path, root: &str, segment: &str,
+) -> (String, HashMap<String, usize>) {
+    let (terms, grams) = corr_words(segment);
+    let overlap = |text: &str| {
+        let (t, g) = corr_words(text);
+        let hits = t.intersection(&terms).count() + g.intersection(&grams).count();
+        100 * hits / (t.len() + g.len()).max(1)
+    };
+    let mut ranked = Vec::new();
+    for s in load_skills(vault, false) {
+        if s.managed != "auto" || !project_scope_matches(&s.scope, &s.project_root, root) { continue; }
+        let Ok(raw) = fs::read_to_string(&s.path) else { continue; };
+        let (meta, body) = split_frontmatter(&raw);
+        if is_outbound_secret_page(&zones::canon(vault, &s.rel), &meta) { continue; }
+        let (steps, pitfalls, verify, _) = parse_skill_sections(body);
+        let cited = segment.contains(&s.id) || (!s.slug.is_empty() && segment.contains(&s.slug));
+        let score = 2 * overlap(&format!("{} {}", s.name, s.use_when))
+            + overlap(&format!("{} {verify}", steps.join(" ")));
+        let row = format!("- [{}] slug={} scope={} status={} v{} name={} when={}", s.id, s.slug, s.scope, s.status, s.version, s.name, s.use_when);
+        let details = json!({"steps":steps, "pitfalls":pitfalls, "verify_cmd":verify});
+        ranked.push(((cited, score, s.scope == "project"), s, row, details));
     }
-    lines.join("\n")
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
+    // Preserve a compact catalog for semantic matches, plus complete procedures for safe edits.
+    let mut remaining = 5500usize;
+    let mut full = HashMap::new();
+    let mut lines = Vec::new();
+    for ((cited, score, _), s, row, details) in ranked.into_iter().take(25) {
+        let complete = redact_secrets_always(&format!("{row} [full] {details}"));
+        let size = complete.chars().count();
+        if (cited || score > 0) && size <= remaining {
+            remaining -= size;
+            full.insert(s.id, s.version);
+            lines.push(complete);
+        } else {
+            lines.push(redact_secrets_always(&row).chars().take(220).collect());
+        }
+    }
+    (lines.join("\n"), full)
 }
 
 pub fn active_guardrails_context_for_prompt(vault: &Path, project_root_str: &str, max_items: usize) -> String {
     let pr = project_root_str.trim();
     let all = list_guardrails(vault, "all", "");
     let mut lines = Vec::new();
-    for g in all.into_iter().filter(|g| project_scope_matches(&g.scope, &g.project_root, pr)).take(max_items) {
-        let rule_s: String = g.rule.chars().take(120).collect();
+    for g in all.into_iter().filter(|g| project_scope_matches(&g.scope, &g.project_root, pr) && allowed_in_model_prompt(vault, &g.rel)).take(max_items) {
+        let rule_s: String = redact_secrets_always(&g.rule).chars().take(120).collect();
         lines.push(format!("- [{}] {}", g.scope, rule_s));
     }
     lines.join("\n")
+}
+
+// Insert additions before the next shared step. Never invert a prerequisite to force a merge.
+fn combine_skill_steps(steps: &mut Vec<String>, incoming: Vec<String>) -> bool {
+    let mut cursor = 0;
+    let mut additions = Vec::new();
+    for step in incoming {
+        if let Some(offset) = steps[cursor..].iter().position(|s| *s == step) {
+            let anchor = cursor + offset;
+            cursor = anchor + additions.len() + 1;
+            steps.splice(anchor..anchor, additions.drain(..));
+        } else if steps[..cursor].contains(&step) {
+            return false;
+        } else {
+            additions.push(step);
+        }
+    }
+    steps.extend(additions);
+    true
 }
 
 pub fn apply_skill_actions(
@@ -1846,227 +2439,241 @@ pub fn apply_skill_actions(
     use crate::extract::SkillAction;
     let mut rep = SkillLifecycleReport::default();
     if actions.is_empty() { return rep; }
-    let _lock = acquire_vault_lock(vault).ok();
+    let Ok(_lock) = acquire_vault_lock(vault) else { rep.failed = actions.len(); return rep; };
     let today = effective_today().format("%Y-%m-%d").to_string();
     let src_note = source_ref.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("post-session reflection");
     let (eff_pname, eff_proot) = resolve_proj_pair((!project.trim().is_empty()).then_some(project), (!project_root_str.trim().is_empty()).then_some(project_root_str));
     let mut ledger_lines = Vec::new();
-    let mut all_skills = load_skills(vault, false);
-    let mut all_ids: HashSet<String> = load_skills(vault, true).into_iter().map(|s| s.id).collect();
-    let active_in_scope = |skills: &[SkillDoc], sc: &str, pn: &str, pr: &str| -> usize {
-        auto_active_in_scope(skills, sc, pn, pr)
-    };
+    let Ok(mut all_skills) = read_skills(vault, false) else { rep.failed = actions.len(); return rep; };
+    let Ok(all) = read_skills(vault, true) else { rep.failed = actions.len(); return rep; };
+    let mut all_ids: HashSet<String> = all.into_iter().map(|s| s.id).collect();
     let find_auto = |skills: &[SkillDoc], id_or_slug: &str| -> Option<SkillDoc> {
         let needle = id_or_slug.trim().trim_matches(&['〔', '〕', '[', ']'][..]);
         if needle.is_empty() { return None; }
-        skills.iter().find(|s| s.id.eq_ignore_ascii_case(needle) || (!s.slug.is_empty() && s.slug.eq_ignore_ascii_case(needle))).cloned()
+        let mut matches = skills.iter().filter(|s| s.managed == "auto"
+            && project_scope_matches(&s.scope, &s.project_root, &eff_proot)
+            && (s.id.eq_ignore_ascii_case(needle) || s.slug.eq_ignore_ascii_case(needle)));
+        let sk = matches.next()?;
+        if matches.next().is_some() || !allowed_in_model_prompt(vault, &sk.rel) { return None; }
+        Some(sk.clone())
     };
+    let project_bound = |text: &str| crate::extract::has_skill_project_leak(text, &eff_pname)
+        || (!eff_proot.is_empty() && text.contains(&eff_proot));
 
     let sanitize_field = |s: &str| -> String {
         let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
         crate::redact::redact_secrets_always(&collapsed)
     };
 
+    let clean_list = |items: &[String]| -> Vec<String> {
+        items.iter().map(|s| sanitize_field(s)).filter(|s| !s.is_empty()).collect()
+    };
     for act in actions {
-        match act {
-            SkillAction::Noop { .. } => {}
+        let duplicate;
+        let act = match act {
             SkillAction::Create { slug, name, scope, use_when, steps, pitfalls, verify_cmd, confidence } => {
                 let name_c = sanitize_field(name);
                 let when_c = sanitize_field(use_when);
-                let steps_c: Vec<String> = steps.iter().map(|s| sanitize_field(s)).filter(|s| !s.is_empty()).take(12).collect();
-                let pits_c: Vec<String> = pitfalls.iter().map(|s| sanitize_field(s)).filter(|s| !s.is_empty()).take(8).collect();
+                let steps_c = clean_list(steps);
+                let mut pits_c = Vec::new();
+                for pit in clean_list(pitfalls) {
+                    if !pits_c.contains(&pit) { pits_c.push(pit); }
+                }
                 let vcmd_c = sanitize_field(verify_cmd);
-                if name_c.is_empty() || when_c.is_empty() || steps_c.len() < 2 { continue; }
+                if name_c.is_empty() || when_c.is_empty() || steps_c.len() > 12 || pits_c.len() > 8
+                    || steps_c.iter().collect::<HashSet<_>>().len() < 2 { continue; }
                 let comb = format!("{name_c} {when_c} {} {} {vcmd_c}", steps_c.join(" "), pits_c.join(" "));
                 if crate::redact::contains_raw_secret(&comb) { continue; }
-                let mut eff_scope = if scope.trim().eq_ignore_ascii_case("global") { "global".to_string() } else { "project".to_string() };
-                if eff_scope == "global" && crate::extract::has_skill_project_leak(&comb, &eff_pname) { eff_scope = "project".into(); }
-                let mut p_name = if eff_scope == "project" { sanitize_project_slug(&eff_pname, zones::lang(vault) == "en") } else { String::new() };
-                let mut p_root = if eff_scope == "project" { eff_proot.clone() } else { String::new() };
-                if eff_scope == "project" && !is_real_project_name(&p_name) {
-                    if let Some((ip, ir)) = crate::config::infer_project_from_paths(&eff_proot, &[(&comb, 1)]) {
-                        p_name = sanitize_project_slug(&ip, zones::lang(vault) == "en");
-                        if p_root.is_empty() { p_root = ir; }
-                    }
-                }
+                let eff_scope = if scope.trim().eq_ignore_ascii_case("global") && !project_bound(&comb) { "global" } else { "project" };
+                let (p_name, p_root) = if eff_scope == "project" {
+                    // Only the session (including path inference during import) can designate a project.
+                    if eff_proot.is_empty() || !is_real_project_name(&eff_pname) { continue; }
+                    (sanitize_project_slug(&eff_pname, zones::lang(vault) == "en"), eff_proot.clone())
+                } else { (String::new(), String::new()) };
                 let tmp_sid = sha1_tag("S", &format!("{name_c}|{when_c}"), 4);
                 let norm_slug = normalize_auto_slug(slug, &name_c, &tmp_sid);
                 let dup = all_skills.iter().find(|s| {
-                    s.managed == "auto" && s.scope == eff_scope && (eff_scope != "project" || s.project_root == p_root)
-                        && (s.slug == norm_slug || corr_similar(&format!("{name_c} {when_c}"), &format!("{} {}", s.name, s.use_when)))
-                }).cloned();
+                    if s.managed != "auto" || s.scope != eff_scope || s.project_root != p_root { return false; }
+                    s.slug == norm_slug || corr_similar(&format!("{name_c} {when_c}"), &format!("{} {}", s.name, s.use_when))
+                        || fs::read_to_string(&s.path).is_ok_and(|raw| {
+                            let (old, _, verify, _) = parse_skill_sections(split_frontmatter(&raw).1);
+                            old == steps_c || (!verify.is_empty() && verify == vcmd_c
+                                && corr_similar(&old.join(" "), &steps_c.join(" ")))
+                        })
+                });
                 if let Some(ex) = dup {
-                    let Ok(raw) = fs::read_to_string(&ex.path) else { continue; };
-                    let (old_steps, old_pits, old_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&raw).1);
-                    let mut merged_pits: Vec<String> = old_pits.into_iter().map(|p| sanitize_field(&p)).filter(|p| !p.is_empty()).take(8).collect();
-                    for p in pits_c {
-                        if !merged_pits.contains(&p) && merged_pits.len() < 8 { merged_pits.push(p); }
-                    }
-                    let new_steps: Vec<String> = if steps_c.len() >= 2 {
-                        steps_c
-                    } else {
-                        old_steps.into_iter().map(|s| sanitize_field(&s)).filter(|s| !s.is_empty()).take(12).collect()
+                    // A proposed create is not authority to overwrite a more complete existing procedure.
+                    let Ok(raw) = fs::read_to_string(&ex.path) else { rep.failed += 1; continue; };
+                    let (old, _, verify, _) = parse_skill_sections(split_frontmatter(&raw).1);
+                    let same_trigger = when_c == ex.use_when || corr_similar(&when_c, &ex.use_when);
+                    if old != steps_c && !same_trigger { continue; }
+                    let mut proposed = steps_c.iter();
+                    let extends = old.iter().all(|prev| proposed.any(|step| step == prev));
+                    duplicate = SkillAction::Update {
+                        skill_id: ex.id.clone(), name: String::new(), use_when: String::new(),
+                        steps: if extends { steps_c.clone() } else { Vec::new() },
+                        pitfalls: pits_c, rewrite_version: None,
+                        verify_cmd: if verify.is_empty() { vcmd_c } else { String::new() },
+                        reason: "复用已有流程".into(), promote: old == steps_c && confidence.trim().eq_ignore_ascii_case("high"),
                     };
-                    let new_vcmd = if vcmd_c.is_empty() { sanitize_field(&old_vcmd) } else { vcmd_c };
-                    let comb_d = format!("{name_c} {when_c} {} {} {new_vcmd}", new_steps.join(" "), merged_pits.join(" "));
-                    if crate::redact::contains_raw_secret(&comb_d) { continue; }
-                    let cap = if ex.scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
-                    let cross_session_dup = ex.status == "draft"
-                        && !src_note.is_empty()
-                        && src_note != "post-session reflection"
-                        && !hist.iter().any(|h| h.contains(src_note));
-                    let prom_dup = ex.status == "draft"
-                        && confidence.trim().eq_ignore_ascii_case("high")
-                        && active_in_scope(&all_skills, &ex.scope, &ex.project, &ex.project_root) < cap;
-                    let (st_str, prom_str) = if prom_dup { ("active", today.clone()) } else { (ex.status.as_str(), ex.promoted.clone()) };
-                    let next_v = ex.version + 1;
-                    hist.push(format!("- {today} 合并去重更新 v{next_v}（{src_note}）"));
-                    let content = render_auto_skill_md(vault, &ex.id, &ex.slug, &name_c, &ex.scope, &ex.project, &ex.project_root, &st_str, next_v, &ex.drafted, &prom_str, &today, &when_c, &new_steps, &merged_pits, &new_vcmd, &hist);
-                    if atomic_write(&ex.path, redact(&content).as_bytes()).is_ok() {
-                        if cross_session_dup && !prom_dup {
-                            let _ = record_card_event_once(vault, &ex.id, "adopted", src_note, "cross-session-dup");
-                        }
-                        rep.updated += 1;
-                        if !rep.touched.contains(&ex.rel) { rep.touched.push(ex.rel.clone()); }
-                        ledger_lines.push(format!("- 自动技能更新〔{}〕{}（去重合并 v{next_v}）", ex.id, canon_wikilink(vault, &ex.path)));
-                        all_skills = load_skills(vault, false);
+                    &duplicate
+                } else {
+                    let hex_h = sha1_tag("", &format!("{norm_slug}|{name_c}|{today}"), 40);
+                    let sid = (0..36).step_by(4).map(|o| format!("S{}", &hex_h[o..o + 4])).find(|c| !all_ids.contains(c)).unwrap_or_else(|| format!("S{}", &hex_h[..6]));
+                    all_ids.insert(sid.clone());
+                    let final_slug = normalize_auto_slug(slug, &name_c, &sid);
+                    let cap = if eff_scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
+                    let promote_now = confidence.trim().eq_ignore_ascii_case("high") && auto_active_in_scope(&all_skills, &eff_scope, &p_name, &p_root) < cap;
+                    let (st_str, prom_str) = if promote_now { ("active", today.as_str()) } else { ("draft", "") };
+                    let zh = name_c.chars().any(is_cjk) || when_c.chars().any(is_cjk);
+                    let safe_name: String = UNSAFE_SLUG_RE.replace_all(&name_c, "").trim().chars().take(44).collect();
+                    let sn = if safe_name.is_empty() { &sid } else { &safe_name };
+                    let folder = vault.join(skills_rel(vault));
+
+                    let mut dst = folder.join(if zh { format!("技能｜{sn}.md") } else { format!("Skill - {sn}.md") });
+                    if dst.exists() { dst = dst.with_file_name(format!("{}-{sid}.md", dst.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| sn.into()))); }
+                    let hist = vec![format!("- {today} 对话后反思新建 v1（{src_note}；状态：{st_str}）")];
+                    let content = render_auto_skill_md(vault, None, &sid, &final_slug, &name_c, &eff_scope, &p_name, &p_root, st_str, 1, &today, prom_str, &today, &when_c, &steps_c, &pits_c, &vcmd_c, &hist);
+                    if let Err(e) = crate::import::write_verified(&dst, redact(&content).as_bytes()) {
+                        eprintln!("lmemory: skill write failed: {e}"); rep.failed += 1;
+                    } else {
+                        let rel = rel_from_vault(vault, &dst);
+                        rep.created += 1;
+                        rep.touched.push(rel.clone());
+                        ledger_lines.push(format!("- 自动技能新建〔{sid}〕{}（`{final_slug}`，{st_str}）", canon_wikilink(vault, &dst)));
+                        match read_skills(vault, false) { Ok(updated) => all_skills = updated, Err(_) => { rep.failed += 1; break; } }
                     }
                     continue;
                 }
-                let hex_h = sha1_tag("", &format!("{norm_slug}|{name_c}|{today}"), 40);
-                let sid = (0..36).step_by(4).map(|o| format!("S{}", &hex_h[o..o + 4])).find(|c| !all_ids.contains(c)).unwrap_or_else(|| format!("S{}", &hex_h[..6]));
-                all_ids.insert(sid.clone());
-                let final_slug = normalize_auto_slug(slug, &name_c, &sid);
-                let cap = if eff_scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
-                let promote_now = confidence.trim().eq_ignore_ascii_case("high") && active_in_scope(&all_skills, &eff_scope, &p_name, &p_root) < cap;
-                let (st_str, prom_str) = if promote_now { ("active", today.as_str()) } else { ("draft", "") };
-                let zh = name_c.chars().any(is_cjk) || when_c.chars().any(is_cjk);
-                let safe_name: String = UNSAFE_SLUG_RE.replace_all(&name_c, "").trim().chars().take(44).collect();
-                let sn = if safe_name.is_empty() { &sid } else { &safe_name };
-                let folder = vault.join(skills_rel(vault));
-                let _ = fs::create_dir_all(&folder);
-                let mut dst = folder.join(if zh { format!("技能｜{sn}.md") } else { format!("Skill - {sn}.md") });
-                if dst.exists() { dst = dst.with_file_name(format!("{}-{sid}.md", dst.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| sn.into()))); }
-                let hist = vec![format!("- {today} 对话后反思新建 v1（{src_note}；状态：{st_str}）")];
-                let content = render_auto_skill_md(vault, &sid, &final_slug, &name_c, &eff_scope, &p_name, &p_root, st_str, 1, &today, prom_str, &today, &when_c, &steps_c, &pits_c, &vcmd_c, &hist);
-                if atomic_write(&dst, redact(&content).as_bytes()).is_ok() {
-                    let rel = rel_from_vault(vault, &dst);
-                    rep.created += 1;
-                    rep.touched.push(rel.clone());
-                    ledger_lines.push(format!("- 自动技能新建〔{sid}〕{}（`{final_slug}`，{st_str}）", canon_wikilink(vault, &dst)));
-                    all_skills = load_skills(vault, false);
-                }
             }
-            SkillAction::Update { skill_id, name, use_when, steps, pitfalls, verify_cmd, reason, promote } => {
+            other => other,
+        };
+        match act {
+            SkillAction::Noop { .. } | SkillAction::Create { .. } => continue,
+            SkillAction::Update { skill_id, name, use_when, steps, pitfalls, verify_cmd, reason, promote, rewrite_version } => {
                 let Some(sk) = find_auto(&all_skills, skill_id) else { continue; };
-                if sk.managed != "auto" { continue; }
-                let Ok(raw) = fs::read_to_string(&sk.path) else { continue; };
+                let Ok(raw) = fs::read_to_string(&sk.path) else { rep.failed += 1; continue; };
                 let (old_steps, old_pits, old_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&raw).1);
+                let rewrite = rewrite_version.is_some();
+                if rewrite && (*rewrite_version != Some(sk.version) || reason.trim().is_empty() || steps.is_empty()) { continue; }
                 let new_name = if name.trim().is_empty() { sanitize_field(&sk.name) } else { sanitize_field(name) };
                 let new_when = if use_when.trim().is_empty() { sanitize_field(&sk.use_when) } else { sanitize_field(use_when) };
-                let steps_c: Vec<String> = steps.iter().map(|s| sanitize_field(s)).filter(|s| !s.is_empty()).take(12).collect();
-                let new_steps: Vec<String> = if steps_c.len() >= 2 {
-                    steps_c
-                } else {
-                    old_steps.into_iter().map(|s| sanitize_field(&s)).filter(|s| !s.is_empty()).take(12).collect()
-                };
-                let mut merged_pits: Vec<String> = old_pits.into_iter().map(|p| sanitize_field(&p)).filter(|p| !p.is_empty()).take(8).collect();
-                for p in pitfalls {
-                    let pc = sanitize_field(p);
-                    if !pc.is_empty() && !merged_pits.contains(&pc) && merged_pits.len() < 8 { merged_pits.push(pc); }
+                let mut new_steps = if rewrite { clean_list(steps) } else { clean_list(&old_steps) };
+                if !rewrite && !combine_skill_steps(&mut new_steps, clean_list(steps)) { continue; }
+                if new_steps.iter().collect::<HashSet<_>>().len() < 2 || new_steps.len() > 12 || (rewrite && pitfalls.len() > 8) { continue; }
+                let mut merged_pits = if rewrite { Vec::new() } else { clean_list(&old_pits) };
+                for pc in clean_list(pitfalls) {
+                    if !merged_pits.contains(&pc) && merged_pits.len() < 8 { merged_pits.push(pc); }
                 }
-                let new_vcmd = if verify_cmd.trim().is_empty() { sanitize_field(&old_vcmd) } else { sanitize_field(verify_cmd) };
+                let new_vcmd = if !rewrite && verify_cmd.trim().is_empty() { sanitize_field(&old_vcmd) } else { sanitize_field(verify_cmd) };
                 let comb_u = format!("{new_name} {new_when} {} {} {new_vcmd}", new_steps.join(" "), merged_pits.join(" "));
-                if crate::redact::contains_raw_secret(&comb_u) { continue; }
+                if crate::redact::contains_raw_secret(&comb_u) || (sk.scope == "global" && project_bound(&comb_u)) { continue; }
                 let cap = if sk.scope == "global" { AUTO_SKILL_GLOBAL_CAP } else { AUTO_SKILL_PROJECT_CAP };
                 let cross_session_upd = sk.status == "draft"
                     && !src_note.is_empty()
                     && src_note != "post-session reflection"
                     && !hist.iter().any(|h| h.contains(src_note));
-                let prom_now = *promote && sk.status == "draft" && active_in_scope(&all_skills, &sk.scope, &sk.project, &sk.project_root) < cap;
+                let prom_now = *promote && sk.status == "draft" && auto_active_in_scope(&all_skills, &sk.scope, &sk.project, &sk.project_root) < cap;
+                if !prom_now && new_name == sk.name && new_when == sk.use_when && new_steps == old_steps
+                    && merged_pits == old_pits && new_vcmd == old_vcmd { continue; }
                 let (st_str, prom_str) = if prom_now { ("active", today.clone()) } else { (sk.status.as_str(), sk.promoted.clone()) };
                 let next_v = sk.version + 1;
                 let slug = if sk.slug.is_empty() { normalize_auto_slug("", &new_name, &sk.id) } else { sk.slug.clone() };
-                let rnote = if reason.trim().is_empty() { "增量更新" } else { reason.trim() };
+                let rnote = if reason.trim().is_empty() { "增量更新".into() } else { sanitize_field(reason) };
                 hist.push(format!("- {today} 更新 v{next_v}：{rnote}（{src_note}）"));
-                let content = render_auto_skill_md(vault, &sk.id, &slug, &new_name, &sk.scope, &sk.project, &sk.project_root, st_str, next_v, &sk.drafted, &prom_str, &today, &new_when, &new_steps, &merged_pits, &new_vcmd, &hist);
-                if atomic_write(&sk.path, redact(&content).as_bytes()).is_ok() {
-                    if cross_session_upd && !prom_now {
-                        let _ = record_card_event_once(vault, &sk.id, "adopted", src_note, "cross-session-update");
+                let content = render_auto_skill_md(vault, Some(&raw), &sk.id, &slug, &new_name, &sk.scope, &sk.project, &sk.project_root, st_str, next_v, &sk.drafted, &prom_str, &today, &new_when, &new_steps, &merged_pits, &new_vcmd, &hist);
+                let raw_sha = sha256_hex(raw.as_bytes());
+                if let Err(e) = cas_write_file(&sk.path, Some(&raw_sha), redact(&content).as_bytes()) {
+                    eprintln!("lmemory: skill write failed: {e}"); rep.failed += 1;
+                } else {
+                    if cross_session_upd && !prom_now && record_card_event_once(vault, &sk.id, "updated", src_note, "cross-session-update").is_err() {
+                        rep.failed += 1;
                     }
                     rep.updated += 1;
                     if !rep.touched.contains(&sk.rel) { rep.touched.push(sk.rel.clone()); }
                     ledger_lines.push(format!("- 自动技能更新〔{}〕{}（v{next_v}，{st_str}）：{rnote}", sk.id, canon_wikilink(vault, &sk.path)));
-                    all_skills = load_skills(vault, false);
+                    match read_skills(vault, false) { Ok(updated) => all_skills = updated, Err(_) => { rep.failed += 1; break; } }
                 }
             }
             SkillAction::Merge { keep_id, drop_ids, name, use_when, steps, pitfalls, verify_cmd, reason } => {
                 let Some(keep) = find_auto(&all_skills, keep_id) else { continue; };
-                if keep.managed != "auto" { continue; }
                 let drops: Vec<SkillDoc> = drop_ids.iter().filter_map(|did| find_auto(&all_skills, did))
-                    .filter(|d| d.managed == "auto" && d.id != keep.id).collect();
-                if drops.is_empty() { continue; }
-                let Ok(keep_raw) = fs::read_to_string(&keep.path) else { continue; };
+                    .filter(|d| d.scope == keep.scope && d.id != keep.id).collect();
+                if drops.is_empty() || drops.len() != drop_ids.len()
+                    || drops.iter().map(|d| &d.id).collect::<HashSet<_>>().len() != drops.len() { continue; }
+                let Ok(keep_raw) = fs::read_to_string(&keep.path) else { rep.failed += 1; continue; };
                 let (k_steps, k_pits, m_vcmd, mut hist) = parse_skill_sections(split_frontmatter(&keep_raw).1);
-                let mut m_steps: Vec<String> = k_steps.into_iter().map(|s| sanitize_field(&s)).filter(|s| !s.is_empty()).take(12).collect();
-                let mut m_pits: Vec<String> = k_pits.into_iter().map(|p| sanitize_field(&p)).filter(|p| !p.is_empty()).take(8).collect();
-                let steps_c: Vec<String> = steps.iter().map(|s| sanitize_field(s)).filter(|s| !s.is_empty()).take(12).collect();
-                if steps_c.len() >= 2 { m_steps = steps_c; }
-                for p in pitfalls { let pc = sanitize_field(p); if !pc.is_empty() && !m_pits.contains(&pc) && m_pits.len() < 8 { m_pits.push(pc); } }
-                let mut drop_reads: Vec<(&SkillDoc, String)> = Vec::new();
+                // Merge may only consolidate. Removing steps requires a version-checked rewrite.
+                let mut m_steps = clean_list(&k_steps);
+                if !combine_skill_steps(&mut m_steps, clean_list(steps)) { continue; }
+                let mut m_pits = clean_list(&k_pits);
+                let mut drop_reads = Vec::new();
+                let mut extra_pits = clean_list(pitfalls);
+                let new_vcmd = if verify_cmd.trim().is_empty() { sanitize_field(&m_vcmd) } else { sanitize_field(verify_cmd) };
+                let mut checks = vec![sanitize_field(&m_vcmd)];
                 for d in &drops {
-                    if let Ok(draw) = fs::read_to_string(&d.path) {
-                        let (ds, dp, _, _) = parse_skill_sections(split_frontmatter(&draw).1);
-                        if m_steps.len() < 2 {
-                            m_steps = ds.into_iter().map(|s| sanitize_field(&s)).filter(|s| !s.is_empty()).take(12).collect();
-                        }
-                        for p in dp {
-                            let pc = sanitize_field(&p);
-                            if !pc.is_empty() && !m_pits.contains(&pc) && m_pits.len() < 8 { m_pits.push(pc); }
-                        }
-                        drop_reads.push((d, draw));
-                    }
+                    let Ok(draw) = fs::read_to_string(&d.path) else { rep.failed += 1; break; };
+                    let (ds, dp, dv, _) = parse_skill_sections(split_frontmatter(&draw).1);
+                    if !combine_skill_steps(&mut m_steps, clean_list(&ds)) { break; }
+                    checks.push(sanitize_field(&dv));
+                    extra_pits.extend(clean_list(&dp));
+                    drop_reads.push((d, draw));
+                }
+                for check in checks {
+                    if !check.is_empty() && check != new_vcmd && !m_steps.contains(&check) { m_steps.push(check); }
+                }
+                if drop_reads.len() != drops.len() || m_steps.len() > 12 || m_steps.len() < 2 { continue; }
+                for pit in extra_pits {
+                    if !m_pits.contains(&pit) { m_pits.push(pit); }
                 }
                 let new_name = if name.trim().is_empty() { sanitize_field(&keep.name) } else { sanitize_field(name) };
                 let new_when = if use_when.trim().is_empty() { sanitize_field(&keep.use_when) } else { sanitize_field(use_when) };
-                let new_vcmd = if verify_cmd.trim().is_empty() { sanitize_field(&m_vcmd) } else { sanitize_field(verify_cmd) };
                 let comb_m = format!("{new_name} {new_when} {} {} {new_vcmd}", m_steps.join(" "), m_pits.join(" "));
-                if crate::redact::contains_raw_secret(&comb_m) { continue; }
+                if crate::redact::contains_raw_secret(&comb_m) || (keep.scope == "global" && project_bound(&comb_m)) { continue; }
                 let keep_link = canon_wikilink(vault, &keep.path);
-                let mut merged_ids = Vec::new();
-                for (d, draw) in drop_reads {
-                    let upd = set_frontmatter_fields(&draw, &[
-                        ("status", "superseded".into()), ("superseded_by", format!("\"{keep_link}\"")), ("superseded_at", today.clone()), ("updated_at", today.clone()),
-                    ]);
-                    if atomic_write(&d.path, upd.as_bytes()).is_ok() {
-                        if !rep.touched.contains(&d.rel) { rep.touched.push(d.rel.clone()); }
-                        merged_ids.push(d.id.clone());
-                    }
-                }
+                let merged_ids: Vec<_> = drops.iter().map(|d| d.id.clone()).collect();
                 let next_v = keep.version + 1;
                 let slug = if keep.slug.is_empty() { normalize_auto_slug("", &new_name, &keep.id) } else { keep.slug.clone() };
-                let rnote = if reason.trim().is_empty() { "合并重复技能" } else { reason.trim() };
+                let rnote = if reason.trim().is_empty() { "合并重复技能".into() } else { sanitize_field(reason) };
                 hist.push(format!("- {today} 合并自 {} → v{next_v}：{rnote}（{src_note}）", merged_ids.join(", ")));
-                let content = render_auto_skill_md(vault, &keep.id, &slug, &new_name, &keep.scope, &keep.project, &keep.project_root, &keep.status, next_v, &keep.drafted, &keep.promoted, &today, &new_when, &m_steps, &m_pits, &new_vcmd, &hist);
-                if atomic_write(&keep.path, redact(&content).as_bytes()).is_ok() {
-                    rep.merged += 1;
+                let content = render_auto_skill_md(vault, Some(&keep_raw), &keep.id, &slug, &new_name, &keep.scope, &keep.project, &keep.project_root, &keep.status, next_v, &keep.drafted, &keep.promoted, &today, &new_when, &m_steps, &m_pits, &new_vcmd, &hist);
+                let keep_sha = sha256_hex(keep_raw.as_bytes());
+                if let Err(e) = cas_write_file(&keep.path, Some(&keep_sha), redact(&content).as_bytes()) {
+                    eprintln!("lmemory: skill write failed: {e}"); rep.failed += 1;
+                } else {
+                    let mut superseded = Vec::new();
+                    for (d, draw) in drop_reads {
+                        let upd = set_frontmatter_fields(&draw, &[
+                            ("status", "superseded".into()), ("superseded_by", format!("\"{keep_link}\"")), ("superseded_at", today.clone()), ("updated_at", today.clone()),
+                        ]);
+                        let d_sha = sha256_hex(draw.as_bytes());
+                        if let Err(e) = cas_write_file(&d.path, Some(&d_sha), upd.as_bytes()) {
+                            eprintln!("lmemory: skill write failed: {e}"); rep.failed += 1;
+                        } else {
+                            superseded.push(d.id.as_str());
+                            if !rep.touched.contains(&d.rel) { rep.touched.push(d.rel.clone()); }
+                        }
+                    }
+                    if superseded.is_empty() { rep.updated += 1; } else { rep.merged += 1; }
                     if !rep.touched.contains(&keep.rel) { rep.touched.push(keep.rel.clone()); }
-                    ledger_lines.push(format!("- 自动技能合并〔{}〕{} ← [{}]：{rnote}", keep.id, keep_link, merged_ids.join(", ")));
-                    all_skills = load_skills(vault, false);
+                    ledger_lines.push(format!("- 自动技能合并〔{}〕{} ← [{}]：{rnote}", keep.id, keep_link, superseded.join(", ")));
+                    match read_skills(vault, false) { Ok(updated) => all_skills = updated, Err(_) => { rep.failed += 1; break; } }
                 }
             }
             SkillAction::Retire { skill_id, reason } => {
                 let Some(sk) = find_auto(&all_skills, skill_id) else { continue; };
-                if sk.managed != "auto" { continue; }
-                let Ok(raw) = fs::read_to_string(&sk.path) else { continue; };
-                let rnote = if reason.trim().is_empty() { "retired by reflection" } else { reason.trim() };
+                let Ok(raw) = fs::read_to_string(&sk.path) else { rep.failed += 1; continue; };
+                let rnote = if reason.trim().is_empty() { "retired by reflection".into() } else { sanitize_field(reason) };
                 let mut upd = set_frontmatter_fields(&raw, &[("status", "retired".into()), ("retired", today.clone()), ("updated_at", today.clone())]);
                 upd.push_str(&format!("\n- {today} 已退役：{rnote}（{src_note}）\n"));
-                if atomic_write(&sk.path, upd.as_bytes()).is_ok() {
+                let raw_sha = sha256_hex(raw.as_bytes());
+                if let Err(e) = cas_write_file(&sk.path, Some(&raw_sha), upd.as_bytes()) {
+                    eprintln!("lmemory: skill write failed: {e}"); rep.failed += 1;
+                } else {
                     rep.retired += 1;
                     if !rep.touched.contains(&sk.rel) { rep.touched.push(sk.rel.clone()); }
                     ledger_lines.push(format!("- 自动技能退役〔{}〕{}：{rnote}", sk.id, canon_wikilink(vault, &sk.path)));
-                    all_skills = load_skills(vault, false);
+                    match read_skills(vault, false) { Ok(updated) => all_skills = updated, Err(_) => { rep.failed += 1; break; } }
                 }
             }
         }
@@ -2081,52 +2688,123 @@ fn is_safe_auto_slug(slug: &str) -> bool {
     slug.starts_with(AUTO_SKILL_PREFIX) && !slug.contains('/') && !slug.contains('\\') && !slug.contains("..")
 }
 
-fn read_auto_sync_manifest(dir: &Path) -> Option<Vec<String>> {
-    let raw = fs::read_to_string(dir.join(AUTO_SYNC_MANIFEST)).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    if val.get("by").and_then(|v| v.as_str()) != Some("lmemory-auto-skill-sync") {
-        return None;
-    }
-    Some(
-        val.get("managed_slugs")
-            .and_then(|a| a.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-            .unwrap_or_default(),
-    )
+fn skill_owner(vault: &Path) -> Result<String, String> {
+    let root = fs::canonicalize(vault).map_err(|e| e.to_string())?;
+    if !root.is_dir() { return Err("invalid vault directory".into()); }
+    Ok(sha256_hex(root.as_os_str().as_encoded_bytes()))
 }
 
-fn write_auto_sync_manifest(dir: &Path, mode: Option<&str>, slugs: &[String]) {
-    let man_json = match mode {
+fn managed_files(vault: &Path, manifest: &Path, by: &str, key: &str) -> Result<Vec<String>, String> {
+    if manifest.is_symlink() { return Err(format!("refusing linked manifest: {}", manifest.display())); }
+    let raw = match fs::read(manifest) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let val: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if val["by"] != by { return Err(format!("unknown manifest owner: {}", manifest.display())); }
+    let files: Vec<String> = serde_json::from_value(val[key].clone()).map_err(|e| e.to_string())?;
+    let owned = match val.get("vault") {
+        Some(id) => *id == skill_owner(vault)?,
+        // Before manifests recorded their owner, only the persisted default vault may upgrade them.
+        None => files.is_empty() || fs::read_to_string(crate::config::vault_file()).ok()
+            .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()).map(expand_tilde))
+            .is_some_and(|root| same_real_dir(&root, vault)),
+    };
+    if !owned { return Err(format!("skill manifest belongs to another or unknown vault: {}", manifest.display())); }
+    Ok(files)
+}
+
+fn read_auto_sync_manifest(vault: &Path, dir: &Path) -> Result<Vec<String>, String> {
+    let files = managed_files(vault, &dir.join(AUTO_SYNC_MANIFEST), "lmemory-auto-skill-sync", "managed_slugs")?;
+    for slug in &files {
+        if !is_safe_auto_slug(slug) { return Err("unsafe managed skill name".into()); }
+        let folder = dir.join(slug);
+        if folder.is_symlink() {
+            let target = fs::read_link(&folder).map_err(|e| e.to_string())?;
+            if target != home_dir().join(".agents/skills").join(slug) {
+                return Err(format!("unrecognized mirror: {}", folder.display()));
+            }
+        } else if folder.try_exists().map_err(|e| e.to_string())? {
+            if !folder.is_dir() { return Err(format!("manual skill conflict: {}", folder.display())); }
+            for entry in fs::read_dir(&folder).map_err(|e| e.to_string())? {
+                let file = entry.map_err(|e| e.to_string())?;
+                if file.file_name() != "SKILL.md" || !file.file_type().map_err(|e| e.to_string())?.is_file() {
+                    return Err(format!("unmanaged files in {}", folder.display()));
+                }
+                let text = fs::read_to_string(file.path()).map_err(|e| e.to_string())?;
+                let meta = split_frontmatter(&text).0;
+                if meta.get("name") != Some(slug) || !meta.get("description").is_some_and(|d| d.contains("Lmemory")) {
+                    return Err(format!("unrecognized skill in {}", folder.display()));
+                }
+            }
+        }
+        let source = if slug == AUTO_GLOBAL_GUARDRAILS_SLUG || slug.starts_with("lmemory-auto-guardrails-") { zones::guardrails_rel(vault) } else { skills_rel(vault) };
+        if !vault.join(source).is_dir() { return Err(format!("source unavailable for {slug}")); }
+    }
+    Ok(files)
+}
+
+fn sync_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Do not follow a replaced symlink or leave an external hard link attached.
+    let regular = fs::symlink_metadata(path).is_ok_and(|m| {
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&m) != 1 { return false; }
+        m.is_file() && m.len() == bytes.len() as u64
+    });
+    if regular && fs::read(path).is_ok_and(|old| old == bytes) { return Ok(()); }
+    atomic_write(path, bytes).map_err(|e| e.to_string())
+}
+
+fn write_auto_sync_manifest(vault: &Path, dir: &Path, mode: Option<&str>, slugs: &[String]) -> Result<(), String> {
+    let mut man_json = match mode {
         Some(m) => json!({"by": "lmemory-auto-skill-sync", "mode": m, "managed_slugs": slugs}),
         None => json!({"by": "lmemory-auto-skill-sync", "managed_slugs": slugs}),
     };
-    let _ = atomic_write(
+    man_json["vault"] = Value::String(skill_owner(vault)?);
+    sync_file(
         &dir.join(AUTO_SYNC_MANIFEST),
         format!("{}\n", serde_json::to_string_pretty(&man_json).unwrap_or_default()).as_bytes(),
-    );
+    )
 }
 
-fn remove_auto_skill_entry(p: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(p) else { return false; };
-    if meta.file_type().is_symlink() {
-        fs::remove_file(p).or_else(|_| fs::remove_dir(p)).is_ok()
+// A later cleanup (including a mirror) can fail. Keep both generations owned until it succeeds.
+fn register_new_auto_entries(vault: &Path, dir: &Path, mode: Option<&str>, before: &[String], written: &[String]) -> Result<(), String> {
+    let mut tracked = before.to_vec();
+    tracked.extend(written.iter().filter(|slug| !before.contains(slug)).cloned());
+    if tracked.len() > before.len() { write_auto_sync_manifest(vault, dir, mode, &tracked)?; }
+    Ok(())
+}
+
+fn remove_auto_skill_entry(p: &Path) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(p) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    };
+    let removed = if meta.file_type().is_symlink() {
+        fs::remove_file(p).or_else(|_| fs::remove_dir(p))
     } else if meta.is_dir() {
-        fs::remove_dir_all(p).is_ok()
+        let page = p.join("SKILL.md");
+        if page.try_exists().map_err(|e| e.to_string())? { fs::remove_file(&page).map_err(|e| e.to_string())?; }
+        fs::remove_dir(p)
     } else {
-        fs::remove_file(p).is_ok()
-    }
+        return Err(format!("not a managed skill directory: {}", p.display()));
+    };
+    removed.map(|_| true).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 fn same_real_dir(a: &Path, b: &Path) -> bool {
     fs::canonicalize(a).ok().zip(fs::canonicalize(b).ok()).is_some_and(|(pa, pb)| pa == pb)
 }
 
-fn cleanup_stale_auto_entries(dir: &Path, before: &[String], keep: &BTreeMap<String, String>, removed: &mut Vec<String>) {
+fn cleanup_stale_auto_entries(dir: &Path, before: &[String], keep: &BTreeMap<String, String>, removed: &mut Vec<String>) -> Result<(), String> {
     for old_slug in before {
-        if !keep.contains_key(old_slug) && is_safe_auto_slug(old_slug) && remove_auto_skill_entry(&dir.join(old_slug)) {
+        if !keep.contains_key(old_slug) && is_safe_auto_slug(old_slug) && remove_auto_skill_entry(&dir.join(old_slug))? {
             removed.push(dir.join(old_slug).display().to_string());
         }
     }
+    Ok(())
 }
 
 fn write_canonical_auto_entries(
@@ -2146,12 +2824,13 @@ fn write_canonical_auto_entries(
                     continue;
                 }
                 if meta.file_type().is_symlink() || !meta.is_dir() {
-                    let _ = remove_auto_skill_entry(&entry_dir);
+                    remove_auto_skill_entry(&entry_dir)?;
                 }
             }
-            Err(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
         }
-        atomic_write(&entry_dir.join("SKILL.md"), crate::redact::redact_secrets_always(text).as_bytes()).map_err(|e| e.to_string())?;
+        sync_file(&entry_dir.join("SKILL.md"), crate::redact::redact_secrets_always(text).as_bytes())?;
         written.push(slug.clone());
         all_written.push(entry_dir.display().to_string());
     }
@@ -2186,25 +2865,28 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
         None
     };
 
+    let _sync_lock = crate::config::acquire_named_lock("auto-skill-sync").map_err(|e| e.to_string())?;
+    let _vault_lock = acquire_vault_lock(vault).map_err(|e| e.to_string())?;
+    skill_owner(vault)?;
     let include_drafts = env_flag_on("LMEMORY_AUTO_SKILL_SYNC_DRAFTS", false);
     let mut desired: BTreeMap<String, String> = BTreeMap::new();
-    for s in load_skills(vault, false).into_iter().filter(|s| s.managed == "auto" && (s.status == "active" || (include_drafts && s.status == "draft"))) {
-        let Ok(raw) = fs::read_to_string(&s.path) else { continue; };
+    for s in read_skills(vault, false)?.into_iter().filter(|s| s.managed == "auto" && s.scope == "global" && (s.status == "active" || (include_drafts && s.status == "draft"))) {
+        let Some(raw) = host_skill_text(vault, &s)? else { continue; };
         let mut slug = normalize_auto_slug(&s.slug, &s.name, &s.id);
         if desired.contains_key(&slug) {
             slug = format!("{}-{}", slug.chars().take(42).collect::<String>(), s.id.to_lowercase());
         }
         let desc = s.use_when.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'");
-        let body = split_frontmatter(&raw).1.trim();
+        let body = skill_body(&raw, &s);
         desired.insert(slug.clone(), format!("---\nname: {slug}\ndescription: \"{desc} (Lmemory auto skill {})\"\n---\n\n{body}\n", s.id));
     }
-    let globals: Vec<GuardrailRecord> = list_guardrails(vault, "global", "");
+    let globals = read_guardrails(vault, "global", "", true)?;
     if !globals.is_empty() {
         let mut seen_rules: HashSet<String> = HashSet::new();
         let mut bullets: Vec<String> = Vec::new();
         for g in &globals {
-            let norm_r = compact_norm(&g.rule);
-            if norm_r.is_empty() || !seen_rules.insert(norm_r) {
+            let norm_r = g.rule.trim();
+            if norm_r.is_empty() || !seen_rules.insert(norm_r.to_owned()) {
                 continue;
             }
             bullets.push(format!("- {}（{}）", g.rule.trim(), g.category));
@@ -2218,133 +2900,23 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
         }
     }
 
-    // Aggregate qualifying project-specific guardrails per real project into managed auto-skills.
-    let proj_guards: Vec<GuardrailRecord> = list_guardrails(vault, "project", "")
-        .into_iter()
-        .filter(|g| {
-            is_real_project_name(&g.project)
-                && (g.project_root.is_empty() || !crate::config::is_container_parent_dir(Path::new(&g.project_root)))
-                && (g.occurrences >= 2 || matches!(g.scope_confidence.as_str(), "explicit" | "downgraded"))
-        })
-        .collect();
-    let mut roots_by_name: BTreeMap<String, HashSet<String>> = BTreeMap::new();
-    for g in &proj_guards {
-        if !g.project_root.trim().is_empty() {
-            roots_by_name
-                .entry(g.project.trim().to_lowercase())
-                .or_default()
-                .insert(g.project_root.trim().to_lowercase());
-        }
-    }
-    struct ProjGroup {
-        name: String,
-        root: String,
-        rules: Vec<GuardrailRecord>,
-    }
-    let mut proj_groups: BTreeMap<String, ProjGroup> = BTreeMap::new();
-    for g in proj_guards {
-        let pn_low = g.project.trim().to_lowercase();
-        let pr_low = g.project_root.trim().to_lowercase();
-        let sole_root = roots_by_name
-            .get(&pn_low)
-            .filter(|rs| rs.len() == 1)
-            .and_then(|rs| rs.iter().next().cloned())
-            .unwrap_or_default();
-        let gkey = if !pr_low.is_empty() {
-            format!("{pn_low}|{pr_low}")
-        } else if !sole_root.is_empty() {
-            format!("{pn_low}|{sole_root}")
-        } else {
-            pn_low
-        };
-        let entry = proj_groups.entry(gkey).or_insert_with(|| ProjGroup {
-            name: g.project.trim().to_string(),
-            root: g.project_root.trim().to_string(),
-            rules: Vec::new(),
-        });
-        if entry.root.is_empty() && !g.project_root.trim().is_empty() {
-            entry.root = g.project_root.trim().to_string();
-        }
-        entry.rules.push(g);
-    }
-    let mut groups_sorted: Vec<ProjGroup> = proj_groups.into_values().collect();
-    groups_sorted.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.root.cmp(&b.root)));
-    for grp in groups_sorted {
-        let mut seen_r: HashSet<String> = HashSet::new();
-        let mut bullets: Vec<String> = Vec::new();
-        for g in &grp.rules {
-            let nr = compact_norm(&g.rule);
-            if nr.is_empty() || !seen_r.insert(nr) {
-                continue;
-            }
-            bullets.push(format!("- {}（{}）", g.rule.trim(), g.category));
-        }
-        if bullets.is_empty() {
-            continue;
-        }
-        let base_pfx = "lmemory-auto-guardrails-";
-        let trimmed = grp.name.trim();
-        let ascii_tail: String = trimmed
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect::<String>()
-            .split('-')
-            .filter(|p| !p.is_empty())
-            .collect::<Vec<_>>()
-            .join("-");
-        let seed = if grp.root.is_empty() { trimmed.to_lowercase() } else { format!("{}|{}", trimmed.to_lowercase(), grp.root.to_lowercase()) };
-        let hash6 = sha1_tag("", &seed, 6);
-        let pure_ascii = trimmed.chars().all(|c| c.is_ascii() && (c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ')));
-        let mut slug = if pure_ascii && !ascii_tail.is_empty() && base_pfx.len() + ascii_tail.len() <= 48 {
-            format!("{base_pfx}{ascii_tail}")
-        } else if !ascii_tail.is_empty() {
-            let short_a: String = ascii_tail.chars().take(16).collect();
-            format!("{base_pfx}{short_a}-{hash6}")
-        } else {
-            format!("{base_pfx}p-{hash6}")
-        };
-        if desired.contains_key(&slug) || !is_safe_auto_slug(&slug) {
-            let short_a: String = ascii_tail.chars().take(15).collect();
-            slug = if short_a.is_empty() {
-                format!("{base_pfx}p-{hash6}")
-            } else {
-                format!("{base_pfx}{short_a}-{hash6}")
-            };
-            if desired.contains_key(&slug) || !is_safe_auto_slug(&slug) {
-                slug = format!("{base_pfx}{}", sha1_tag("", &format!("{seed}|dup"), 10));
-            }
-        }
-        let pname_q = grp.name.replace('"', "'");
-        let root_note = if grp.root.is_empty() {
-            String::new()
-        } else {
-            format!("\n工作目录：`{}`\n", grp.root)
-        };
-        let body = format!(
-            "---\nname: {slug}\ndescription: \"Project-specific guardrails and anti-mistake rules for {pname_q} auto-maintained by Lmemory.\"\n---\n\n# Lmemory 项目防错规则汇总（{pname_q}）\n{root_note}\n以下为项目「{pname_q}」的生效防错规则，在该项目下执行任务前遵守：\n\n{}\n",
-            bullets.join("\n")
-        );
-        desired.insert(slug, body);
-    }
-
+    // Project procedures and guardrails stay in the vault. SessionStart selects them by root.
     let (mut all_written, mut all_removed, mut used_dests) = (Vec::new(), Vec::new(), Vec::new());
 
     if let Some(dests) = explicit_dests.map(|d| d.to_vec()).or(env_dests) {
-        let joined_key = dests.iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>().join("|");
-        let _sync_lock = crate::config::acquire_named_lock(&format!("auto-skill-sync-{}", &sha256_hex(joined_key.as_bytes())[..12])).ok();
-        for dest in dests {
+        let prior = dests.iter().map(|d| read_auto_sync_manifest(vault, d)).collect::<Result<Vec<_>, _>>()?;
+        for (dest, before) in dests.into_iter().zip(prior) {
+            if before.is_empty() && desired.is_empty() { continue; }
             fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-            let before = read_auto_sync_manifest(&dest).unwrap_or_default();
             let written_here = write_canonical_auto_entries(&dest, &desired, &before, &mut all_written)?;
-            cleanup_stale_auto_entries(&dest, &before, &desired, &mut all_removed);
-            write_auto_sync_manifest(&dest, None, &written_here);
+            register_new_auto_entries(vault, &dest, None, &before, &written_here)?;
+            cleanup_stale_auto_entries(&dest, &before, &desired, &mut all_removed)?;
+            write_auto_sync_manifest(vault, &dest, None, &written_here)?;
             used_dests.push(dest.display().to_string());
         }
         return Ok(json!({"sync": "done", "dests": used_dests, "written": all_written, "removed": all_removed}));
     }
 
-    let _sync_lock = crate::config::acquire_named_lock("auto-skill-sync").ok();
 
     // Default single-source mode: canonical files live in ~/.agents/skills; host mirrors link to it.
     let h = home_dir();
@@ -2361,14 +2933,19 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
         .collect();
     let legacy_agy = h.join(".gemini").join("config").join("skills");
 
-    let need_canonical = canonical.is_dir() || (!desired.is_empty() && !mirrors.is_empty());
+    let canon_before = read_auto_sync_manifest(vault, &canonical)?;
+    let prior = mirrors.iter().map(|d| read_auto_sync_manifest(vault, d)).collect::<Result<Vec<_>, _>>()?;
+    let clean_legacy = legacy_agy.is_dir() && !same_real_dir(&legacy_agy, &canonical)
+        && legacy_agy.join(AUTO_SYNC_MANIFEST).try_exists().map_err(|e| e.to_string())?;
+    let legacy = if clean_legacy { Some(read_auto_sync_manifest(vault, &legacy_agy)?) } else { None };
+    let need_canonical = !canon_before.is_empty() || prior.iter().any(|p| !p.is_empty())
+        || (!desired.is_empty() && (canonical.is_dir() || !mirrors.is_empty()));
     if need_canonical {
         fs::create_dir_all(&canonical).map_err(|e| e.to_string())?;
-        let canon_before = read_auto_sync_manifest(&canonical).unwrap_or_default();
         let canon_written = write_canonical_auto_entries(&canonical, &desired, &canon_before, &mut all_written)?;
+        register_new_auto_entries(vault, &canonical, Some("canonical"), &canon_before, &canon_written)?;
 
-        for mirror in &mirrors {
-            let m_before = read_auto_sync_manifest(mirror).unwrap_or_default();
+        for (mirror, m_before) in mirrors.iter().zip(prior) {
             let mut m_written = Vec::new();
             let mut used_copy_fallback = false;
             for slug in &canon_written {
@@ -2377,18 +2954,17 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
                 let dst = mirror.join(slug);
                 let already_linked = match fs::symlink_metadata(&dst) {
                     Ok(meta) if meta.file_type().is_symlink() => {
+                        if !m_before.contains(slug) { continue; }
                         if fs::read_link(&dst).ok().as_deref() == Some(src.as_path()) {
                             true
-                        } else if m_before.iter().any(|s| s == slug) || fs::metadata(&dst).is_err() {
-                            let _ = remove_auto_skill_entry(&dst);
-                            false
                         } else {
-                            continue;
+                            remove_auto_skill_entry(&dst)?;
+                            false
                         }
                     }
                     Ok(meta) if meta.is_dir() => {
                         if m_before.iter().any(|s| s == slug) {
-                            let _ = fs::remove_dir_all(&dst);
+                            remove_auto_skill_entry(&dst)?;
                             false
                         } else {
                             // Double-lock protection: never overwrite untracked manual directories.
@@ -2396,7 +2972,8 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
                         }
                     }
                     Ok(_) => continue,
-                    Err(_) => false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(e.to_string()),
                 };
                 if !already_linked && create_dir_symlink(&src, &dst).is_err() {
                     atomic_write(&dst.join("SKILL.md"), crate::redact::redact_secrets_always(text).as_bytes()).map_err(|e| e.to_string())?;
@@ -2405,24 +2982,23 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
                 m_written.push(slug.clone());
                 all_written.push(dst.display().to_string());
             }
-            cleanup_stale_auto_entries(mirror, &m_before, &desired, &mut all_removed);
-            write_auto_sync_manifest(mirror, Some(if used_copy_fallback { "mixed" } else { "symlink" }), &m_written);
+            let mode = Some(if used_copy_fallback { "mixed" } else { "symlink" });
+            register_new_auto_entries(vault, mirror, mode, &m_before, &m_written)?;
+            cleanup_stale_auto_entries(mirror, &m_before, &desired, &mut all_removed)?;
+            write_auto_sync_manifest(vault, mirror, mode, &m_written)?;
             used_dests.push(mirror.display().to_string());
         }
 
         // Clean stale entries and commit canonical manifest AFTER mirrors are updated.
-        cleanup_stale_auto_entries(&canonical, &canon_before, &desired, &mut all_removed);
-        write_auto_sync_manifest(&canonical, Some("canonical"), &canon_written);
+        cleanup_stale_auto_entries(&canonical, &canon_before, &desired, &mut all_removed)?;
+        write_auto_sync_manifest(vault, &canonical, Some("canonical"), &canon_written)?;
         used_dests.push(canonical.display().to_string());
     }
 
     // Antigravity reads ~/.agents/skills directly; clean up legacy duplicates unless legacy_agy links to canonical.
-    if legacy_agy.is_dir() && !same_real_dir(&legacy_agy, &canonical) {
-        if let Some(old_agy) = read_auto_sync_manifest(&legacy_agy) {
-            let empty: BTreeMap<String, String> = BTreeMap::new();
-            cleanup_stale_auto_entries(&legacy_agy, &old_agy, &empty, &mut all_removed);
-            let _ = fs::remove_file(legacy_agy.join(AUTO_SYNC_MANIFEST));
-        }
+    if let Some(old_agy) = legacy {
+        cleanup_stale_auto_entries(&legacy_agy, &old_agy, &BTreeMap::new(), &mut all_removed)?;
+        fs::remove_file(legacy_agy.join(AUTO_SYNC_MANIFEST)).map_err(|e| e.to_string())?;
     }
 
     Ok(json!({"sync": "done", "dests": used_dests, "written": all_written, "removed": all_removed}))
@@ -2443,7 +3019,7 @@ pub fn cli_skills(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             "--dry-run" => { dry = true; i += 1; }
             "--force" => { force = true; i += 1; }
             "--drafts" => { drafts = true; i += 1; }
-            "nightly" | "list" | "show" | "export" | "sync" | "undo" | "adopt" | "promote" if targ.is_empty() => { sub = args[i].clone(); i += 1; }
+            "nightly" | "list" | "show" | "export" | "sync" | "undo" | "adopt" | "use" | "promote" if targ.is_empty() => { sub = args[i].clone(); i += 1; }
             o => { if targ.is_empty() { targ = o.into(); } i += 1; }
         }
     }
@@ -2452,11 +3028,20 @@ pub fn cli_skills(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         "list" => { let t = skills_digest_text(&v, 0); println!("{}", if t.is_empty() { "(no skills)" } else { &t }); 0 }
         "show" => {
             if targ.is_empty() { eprintln!("usage: lmemory skills show <id>"); return 2; }
-            match show_skill(&v, &targ, false) { Ok(t) => { println!("{t}"); 0 } Err(_) => { println!("no skill {targ}"); 1 } }
+            match show_skill(&v, &targ, false, None) { Ok(t) => { println!("{t}"); 0 } Err(_) => { println!("no skill {targ}"); 1 } }
+        }
+        "use" => {
+            let recorded = acquire_vault_lock(&v).map_err(|e| e.to_string()).and_then(|_lock| {
+                let sk = lookup_skill(&v, &targ, None)?;
+                if !matches!(sk.status.as_str(), "active" | "draft") { return Err("inactive skill".into()); }
+                record_card_event(&v, &sk.id, "used", "", "cli-use")?;
+                Ok(json!({"skill_id":sk.id, "used":true, "promoted":false}))
+            });
+            match recorded { Ok(r) => { println!("{r}"); 0 }, Err(e) => { eprintln!("{e}"); 2 } }
         }
         "adopt" => {
             if targ.is_empty() { eprintln!("usage: lmemory skills adopt <id_or_slug>"); return 2; }
-            match adopt_skill(&v, &targ, "", "cli-adopt") { Ok(js) => { println!("{js}"); 0 } Err(e) => { eprintln!("{e}"); 2 } }
+            match adopt_skill(&v, &targ, "", "cli-adopt", None) { Ok(js) => { println!("{js}"); 0 } Err(e) => { eprintln!("{e}"); 2 } }
         }
         "promote" => {
             if targ.is_empty() { eprintln!("usage: lmemory skills promote <id_or_slug>"); return 2; }
@@ -2479,14 +3064,18 @@ pub fn cli_skills(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if targ.is_empty() { eprintln!("usage: lmemory skills undo <run>"); return 2; }
             match undo_run(&v, &targ) {
                 Ok(js) => {
-                    let _ = sync_auto_skills_to_hosts(&v, None);
+                    if let Err(e) = sync_auto_skills_to_hosts(&v, None) { eprintln!("undo done; host sync failed: {e}"); return 1; }
                     println!("{js}");
                     0
                 }
                 Err(r) => { println!("{}", json!({"undo": "failed", "reason": r})); 1 }
             }
         }
-        _ => { println!("{}", run_skills_nightly(&v, dry, force, cli_o.as_deref(), mod_o.as_deref())); 0 }
+        _ => {
+            let row = run_skills_nightly(&v, dry, force, cli_o.as_deref(), mod_o.as_deref());
+            println!("{row}");
+            i32::from(matches!(row["drafting"].as_str(), Some("failed" | "partial")))
+        }
     }
 }
 
@@ -2527,6 +3116,11 @@ fn last_journal_row(vault: &Path) -> Option<Value> {
 }
 
 pub fn team_record(vault: &Path, who: &str, via: &str, auth: &str, tool: &str, run: &str, pages: &[String], text: &str) {
+    // Innermost journal lock (`vault_lock -> team-<v>`) avoids self-deadlock when called inside `note_now`.
+    let Ok(_tlock) = acquire_named_lock(&format!("team-{}", vault_lock_key(vault))) else {
+        eprintln!("lmemory: team journal lock failed");
+        return;
+    };
     let p = zones::path(vault, JOURNAL_REL);
     if let Some(par) = p.parent() { let _ = fs::create_dir_all(par); }
     let clean: String = redact(text).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
@@ -2693,10 +3287,16 @@ fn table_is_own(vault: &Path) -> bool {
 }
 
 pub(crate) fn current_live_page(vault: &Path, rel: &str, today_str: &str) -> Option<String> {
-    let start = vault.join(rel);
-    if !start.is_file() { return None; }
-    let head = follow_supersede_head(vault, start, &mut HashMap::new())?;
-    let (meta, _) = split_frontmatter(&fs::read_to_string(&head).ok()?);
+    let mut head = normalize_inside_vault(vault, rel).ok()?;
+    let mut seen = HashSet::new();
+    let meta = loop {
+        if seen.len() >= CHAIN_MAX_STEPS || !seen.insert(head.clone()) { return None; }
+        let m = split_frontmatter(&fs::read_to_string(&head).ok()?).0;
+        if m.get("status").is_none_or(|s| !s.eq_ignore_ascii_case("superseded")) { break m; }
+        let links = extract_wikilinks(m.get("superseded_by")?);
+        let rel = format!("{}.md", links.last()?.trim_end_matches(".md"));
+        head = normalize_inside_vault(vault, &zones::real(vault, &zones::canon(vault, &rel))).ok()?;
+    };
     if !in_force(&meta, today_str) { return None; }
     let hrel = rel_from_vault(vault, &head);
     (!is_secret_page(&zones::canon(vault, &hrel), &meta) && !crate::kb::is_kb_rel(vault, &hrel)).then_some(hrel)
@@ -2787,6 +3387,7 @@ pub fn compile_subconscious_vault(vault: &Path, dry_run: bool) -> Result<Value, 
         "# id|kind|aliases|how|correction|valid_from|invalid_at|source".into(),
     ];
     doc.extend(compiled.iter().cloned()); doc.push(String::new());
+    let _vlock = acquire_vault_lock(vault).map_err(|e| format!("vault lock failed: {e}"))?;
     atomic_write(&dest, doc.join("\n").as_bytes()).map_err(|e| e.to_string())?;
     Ok(json!({"subconscious": "done", "out": dest.display().to_string(), "rows": compiled.len()}))
 }
@@ -2835,7 +3436,7 @@ fn manifest_of_archive(archive: &Path) -> PathBuf {
     archive.with_file_name(format!("{}.json", n.strip_suffix(BACKUP_SUFFIX).unwrap_or(&n)))
 }
 
-fn backup_status_json() -> Value {
+pub(crate) fn backup_status_json() -> Value {
     let (st, dest) = (load_backup_state(), backup_setting(BACKUP_DIR_KEY));
     let (lg, le, saved) = (st.get("last_good").and_then(|v| v.as_str()).map(String::from), st.get("last_error").and_then(|v| v.as_str()).map(String::from), st.get("passphrase_saved").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)));
     if dest.is_empty() { return json!({"backup": "off", "dir": Value::Null, "last_good": lg, "last_error": le, "passphrase_saved_elsewhere": saved}); }
@@ -2874,6 +3475,7 @@ fn create_backup_archive(vault: &Path, dest: &Path, pass: &str) -> Result<Value,
     let stage = tmp_dir.join(&vname); fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
     let vcanon = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
     let (mut files_cnt, mut pages_cnt, mut links) = (0usize, 0usize, Vec::new());
+    let vlock = acquire_vault_lock(vault).map_err(|e| format!("vault lock failed: {e}"))?;
     for entry in WalkDir::new(vault).follow_links(false).into_iter().flatten() {
         let p = entry.path(); if p == vault { continue; }
         let rel = rel_from_vault(vault, p);
@@ -2892,6 +3494,8 @@ fn create_backup_archive(vault: &Path, dest: &Path, pass: &str) -> Result<Value,
             if p.extension().and_then(|s| s.to_str()) == Some("md") && !parts.contains(&".git") { pages_cnt += 1; }
         }
     }
+    let git_head = if vault.join(".git").is_dir() { run_git(vault, &["rev-parse", "HEAD"]).filter(|(c, _, _)| *c == 0).map(|(_, o, _)| o.trim().into()).unwrap_or_default() } else { String::new() };
+    drop(vlock);
     if !links.is_empty() { let _ = fs::write(stage.join(BACKUP_LINKS_MANIFEST), serde_json::to_string(&links).unwrap_or_default().as_bytes()); }
     let plain_tar = tmp_dir.join("vault.tar.gz");
     let ts = Command::new("tar").arg("-czf").arg(&plain_tar).arg("-C").arg(&tmp_dir).arg(&vname).env("COPYFILE_DISABLE", "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| format!("tar failed: {e}"))?;
@@ -2901,7 +3505,6 @@ fn create_backup_archive(vault: &Path, dest: &Path, pass: &str) -> Result<Value,
     let salt = generate_random_bytes(16);
     let mac = file_hmac_hex(&part, pass, &salt)?;
     let bytes = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    let git_head = if vault.join(".git").is_dir() { run_git(vault, &["rev-parse", "HEAD"]).filter(|(c, _, _)| *c == 0).map(|(_, o, _)| o.trim().into()).unwrap_or_default() } else { String::new() };
     let meta = json!({"created": Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(), "vault": vname, "files": files_cnt, "pages": pages_cnt, "links": links.len(),
         "links_outside": links.iter().filter(|x| x["outside"].as_bool() == Some(true)).count(), "git_head": git_head, "bytes": bytes,
         "cipher": format!("openssl aes-256-cbc pbkdf2 sha256 iter {BACKUP_ITER}"), "hmac_sha256": mac, "hmac_salt": hex::encode(&salt)});
@@ -3080,7 +3683,7 @@ pub fn cli_checkup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     }
     let Some(v) = vault.or_else(|| vault_path(None)) else { eprintln!("set LMEMORY_VAULT or pass --vault"); return 2; };
     let Ok(mut con) = index::connect(&index::cache_path(&v)) else { eprintln!("failed to open recall index"); return 1; };
-    let _ = index::refresh(&v, &mut con, false);
+    let _ = index::refresh_with_embed(&v, &mut con, false, false);
     let (mut tier_map, mut status_map) = (HashMap::new(), HashMap::new());
     if let Ok(mut st) = con.prepare("SELECT rel, tier, status FROM docs_meta") {
         if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
@@ -3096,7 +3699,8 @@ pub fn cli_checkup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         }
     }
     let (mut stale_triggers, mut stale_cards, mut unverified_cards) = (Vec::new(), 0usize, 0usize);
-    let sys_dir = zones::path(&v, "90 系统文件");
+    let zones = zones::ZoneTable::load(&v);
+    let sys_dir = v.join(zones.real("90 系统文件"));
     if sys_dir.is_dir() {
         for e in WalkDir::new(&sys_dir).into_iter().flatten() {
             let p = e.path(); if !p.is_file() { continue; }
@@ -3104,7 +3708,7 @@ pub fn cli_checkup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if fn_.starts_with("下意识触发词") && fn_.ends_with(".psv") {
                 for line in fs::read_to_string(p).unwrap_or_default().lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
                     if let Some((rp, _)) = line.split_once('|') {
-                        let tr = zones::real(&v, rp.trim());
+                        let tr = zones.real(rp.trim());
                         if tier_map.get(&tr).map(String::as_str).unwrap_or("dead") == "dead" && !stale_triggers.contains(&tr) { stale_triggers.push(tr); }
                     }
                 }
@@ -3123,14 +3727,14 @@ pub fn cli_checkup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         for or in supersede_sides(&con, &v, &nr).0.into_iter().filter(|o| *o != nr) {
             let title = Path::new(&or).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             if title.is_empty() { continue; }
-            let res = recall::recall(&v, &mut con, &title, "", 10, 1, false, false);
+            let res = recall::recall_lexical(&v, &mut con, &title, 10);
             let rels: Vec<&str> = res.hits.iter().map(|h| h.rel.as_str()).collect();
             if rels.iter().position(|&r| r == nr).is_some_and(|pn| rels.iter().position(|&r| r == or).map_or(true, |po| pn < po)) { tenure_ok += 1; }
             else { tenure_bad.push((title, nr.clone(), or)); }
         }
     }
     let mut used_cnt = HashMap::new();
-    for l in fs::read_to_string(state_dir().join("queries.jsonl")).unwrap_or_default().lines() {
+    for l in fs::read_to_string(crate::config::vault_state_dir(&v).join("queries.jsonl")).unwrap_or_default().lines() {
         if let Some(t) = serde_json::from_str::<Value>(l).ok().and_then(|v| v["top"].as_str().map(String::from)) { *used_cnt.entry(t).or_insert(0usize) += 1; }
     }
     let mut rules: Vec<String> = tier_map.iter().filter(|(_, t)| *t == "rule").map(|(r, _)| r.clone()).collect(); rules.sort();
@@ -3147,7 +3751,18 @@ pub fn cli_checkup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     if tenure_bad.is_empty() { md.push("- 全部通过".into()); } else { md.extend(tenure_bad.iter().map(|(t, n, o)| format!("- 「{t}」：`{n}` 没排在 `{o}` 前面"))); }
     md.extend([String::new(), format!("## 近 {days} 天没人读、也没被召回的规则页（{}/{}）", unused.len(), rules.len()), String::new()]);
     md.extend(unused.iter().map(|r| format!("- `{r}`"))); md.push(String::new());
-    let _ = atomic_write(&zones::path(&v, &out_rel), md.join("\n").as_bytes());
+    match acquire_vault_lock(&v) {
+        Ok(_vlock) => {
+            if let Err(e) = atomic_write(&zones::path(&v, &out_rel), md.join("\n").as_bytes()) {
+                eprintln!("lmemory: failed to write checkup report: {e}");
+                return 1;
+            }
+        }
+        Err(e) => {
+            eprintln!("lmemory: vault lock failed in checkup: {e}");
+            return 1;
+        }
+    }
     if as_json {
         println!("{}", serde_json::to_string_pretty(&json!({"generated_at": gen_at, "stale_locks": stale_locks, "stale_triggers": stale_triggers, "tenure_pairs": tenure_tot, "tenure_ok": tenure_ok, "tenure_bad": tenure_bad, "rule_pages": rules.len(), "unused_rule_pages": unused, "stale_cards": stale_cards, "unverified_cards": unverified_cards, "window_days": days})).unwrap_or_default());
     } else {
@@ -3161,8 +3776,13 @@ pub fn cli_cocite(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     while i < args.len() { match args[i].as_str() { "--vault" if i + 1 < args.len() => { vault = Some(expand_tilde(&args[i + 1])); i += 2; } "--dry-run" => { dry = true; i += 1; } _ => i += 1 } }
     let Some(v) = vault.or_else(|| vault_path(None)) else { eprintln!("set LMEMORY_VAULT or pass --vault"); return 2; };
     let (sdir, vh) = (state_dir(), index::legacy_vault_sha12(&v));
-    let cursor_p = sdir.join(format!("cocite-cursor-{vh}.json"));
-    let data = fs::read(sdir.join("queries.jsonl")).unwrap_or_default();
+    let logs = crate::config::vault_state_dir(&v);
+    let cursor_p = logs.join("cocite-cursor.json");
+    let data = match fs::read(logs.join("queries.jsonl")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => { eprintln!("cocite: {e}"); return 1; }
+    };
     let offset = fs::read_to_string(&cursor_p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|val| val["offset"].as_u64()).unwrap_or(0) as usize;
     let chunk = &data[if offset > data.len() { 0 } else { offset }..];
     let end_rel = chunk.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
@@ -3275,12 +3895,14 @@ pub fn cli_product(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         }
         "record" => {
             if file_a.is_empty() || !matches!(dec.as_str(), "adopt" | "reject" | "defer") { eprintln!("record needs --file NAME.md --decision adopt|reject|defer"); return 2; }
+            let Ok(_vlock) = acquire_vault_lock(&v) else { eprintln!("vault lock failed"); return 1; };
             let fname = Path::new(&file_a).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or(file_a);
             product_ledger_op(&v, Some(serde_json::Map::from_iter([("kind".into(), json!("record")), ("file".into(), json!(fname)), ("decision".into(), json!(dec)), ("adopt".into(), json!(dec))])));
             json!({"file": fname, "decision": dec, "active": false})
         }
         "promote" => {
             if file_a.is_empty() { eprintln!("promote needs --file NAME.md"); return 2; }
+            let Ok(_vlock) = acquire_vault_lock(&v) else { eprintln!("vault lock failed"); return 1; };
             let mut fname = Path::new(&file_a).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or(file_a);
             if !fname.ends_with(".md") { fname.push_str(".md"); }
             let last_dec = product_ledger_op(&v, None).into_iter().rev().find_map(|r| (r["file"].as_str() == Some(fname.as_str())).then(|| match r["kind"].as_str() {
@@ -3289,14 +3911,20 @@ pub fn cli_product(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if last_dec.as_deref() != Some("adopt") { rc = 1; json!({"file": fname, "active": false, "reason": "need-adopt-first", "last_decision": last_dec}) }
             else {
                 let p = zones::path(&v, "02 经验与方法/准经验").join(&fname);
-                if !p.is_file() { rc = 1; json!({"file": fname, "active": false, "reason": "missing-page"}) }
+                let is_regular = fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file());
+                if !is_regular { rc = 1; json!({"file": fname, "active": false, "reason": "missing-page"}) }
                 else {
                     let raw = fs::read_to_string(&p).unwrap_or_default();
                     if split_frontmatter(&raw).0.get("status").map(String::as_str) == Some("active") { json!({"file": fname, "active": true, "reason": "already-active"}) }
                     else {
-                        let _ = atomic_write(&p, set_frontmatter_fields(&raw, &[("status", "active".into()), ("verified_at", Utc::now().format("%Y-%m-%d").to_string())]).as_bytes());
-                        product_ledger_op(&v, Some(serde_json::Map::from_iter([("kind".into(), json!("promote")), ("file".into(), json!(fname)), ("decision".into(), json!("adopt")), ("adopt".into(), json!("adopt")), ("active".into(), json!(true))])));
-                        json!({"file": fname, "active": true, "reason": "promoted"})
+                        let raw_sha = sha256_hex(raw.as_bytes());
+                        if let Err(e) = cas_write_file(&p, Some(&raw_sha), set_frontmatter_fields(&raw, &[("status", "active".into()), ("verified_at", Utc::now().format("%Y-%m-%d").to_string())]).as_bytes()) {
+                            rc = 1;
+                            json!({"file": fname, "active": false, "reason": format!("cas-write-failed: {e}")})
+                        } else {
+                            product_ledger_op(&v, Some(serde_json::Map::from_iter([("kind".into(), json!("promote")), ("file".into(), json!(fname)), ("decision".into(), json!("adopt")), ("adopt".into(), json!("adopt")), ("active".into(), json!(true))])));
+                            json!({"file": fname, "active": true, "reason": "promoted"})
+                        }
                     }
                 }
             }
@@ -3308,7 +3936,12 @@ pub fn cli_product(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             let trig = product_apply_24h_dedup(&v, match_product_trigger(&ps, &catalog));
             let pend = json!({"query": ps, "trigger": trig, "kind": "hook"});
             let _ = atomic_write(&home_dir().join(".dsh-lmemory-ask-pending.json"), format!("{}\n", serde_json::to_string_pretty(&pend).unwrap_or_default()).as_bytes());
-            product_ledger_op(&v, Some(serde_json::Map::from_iter([("kind".into(), json!("ask")), ("query".into(), json!(ps.chars().take(500).collect::<String>())), ("ask".into(), pend["trigger"]["ask"].clone()), ("reason".into(), pend["trigger"]["reason"].clone()), ("source".into(), json!("hook"))])));
+            match acquire_vault_lock(&v) {
+                Ok(_vlock) => {
+                    product_ledger_op(&v, Some(serde_json::Map::from_iter([("kind".into(), json!("ask")), ("query".into(), json!(ps.chars().take(500).collect::<String>())), ("ask".into(), pend["trigger"]["ask"].clone()), ("reason".into(), pend["trigger"]["reason"].clone()), ("source".into(), json!("hook"))])));
+                }
+                Err(e) => eprintln!("lmemory: vault lock failed in product hook: {e}"),
+            }
             json!({"continue": true})
         }
         _ => {
@@ -3316,7 +3949,15 @@ pub fn cli_product(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if !no_skip { trig = product_apply_24h_dedup(&v, trig); }
             let res = json!({"query": query, "trigger": trig});
             let _ = atomic_write(&home_dir().join(".dsh-lmemory-ask-pending.json"), format!("{}\n", serde_json::to_string_pretty(&res).unwrap_or_default()).as_bytes());
-            product_ledger_op(&v, Some(serde_json::Map::from_iter([("kind".into(), json!("ask")), ("query".into(), json!(query.chars().take(500).collect::<String>())), ("ask".into(), res["trigger"]["ask"].clone()), ("reason".into(), res["trigger"]["reason"].clone()), ("adopt".into(), Value::Null)])));
+            match acquire_vault_lock(&v) {
+                Ok(_vlock) => {
+                    product_ledger_op(&v, Some(serde_json::Map::from_iter([("kind".into(), json!("ask")), ("query".into(), json!(query.chars().take(500).collect::<String>())), ("ask".into(), res["trigger"]["ask"].clone()), ("reason".into(), res["trigger"]["reason"].clone()), ("adopt".into(), Value::Null)])));
+                }
+                Err(e) => {
+                    eprintln!("lmemory: vault lock failed in product ask: {e}");
+                    rc = 1;
+                }
+            }
             res
         }
     };
@@ -3327,7 +3968,7 @@ pub fn cli_product(vault_opt: Option<&Path>, args: &[String]) -> i32 {
 
 #[cfg(test)]
 pub(crate) fn force_init_regexes() {
-    for re in [&*GENERIC_CORR_RE, &*TIME_STAMP_RE, &*DISTINCT_TERM_RE, &*CJK_RUN_RE, &*PENDING_CAND_ZH_RE, &*PENDING_CAND_EN_RE, &*EXP_FIELD_RE, &*SPLIT_PHRASE_RE, &*FIGURE_RE, &*SECRET_SHAPE_RE, &*LONG_RUN_RE, &*SKILL_STEP_RE, &*SKILL_WHEN_LINE_RE, &*USER_NAME_RE, &*SHA256_DIGEST_RE, &*UNSAFE_SLUG_RE, &*GUARDRAIL_PROJECT_SIGNAL_RE, &*GUARDRAIL_GLOBAL_SIGNAL_RE, &*AI_WRONG_EDIT_RE, &*AI_BAD_ADVICE_RE, &*AI_MISSING_TEST_RE, &*AI_PROCESS_RULE_RE] {
+    for re in [&*GENERIC_CORR_RE, &*TIME_STAMP_RE, &*DISTINCT_TERM_RE, &*CJK_RUN_RE, &*EXP_FIELD_RE, &*SPLIT_PHRASE_RE, &*FIGURE_RE, &*SECRET_SHAPE_RE, &*LONG_RUN_RE, &*SKILL_STEP_RE, &*SKILL_WHEN_LINE_RE, &*USER_NAME_RE, &*SHA256_DIGEST_RE, &*UNSAFE_SLUG_RE, &*GUARDRAIL_PROJECT_SIGNAL_RE, &*GUARDRAIL_GLOBAL_SIGNAL_RE, &*AI_WRONG_EDIT_RE, &*AI_BAD_ADVICE_RE, &*AI_MISSING_TEST_RE, &*AI_PROCESS_RULE_RE] {
         let _ = re.as_str();
     }
 }
@@ -3362,14 +4003,6 @@ mod tests {
         fs::create_dir_all(cursor.join("lmemory-auto-global-guardrails")).unwrap();
         fs::write(cursor.join("lmemory-auto-global-guardrails").join("SKILL.md"), "untracked user dir\n").unwrap();
 
-        // Seed legacy physical copies + manifests in claude, codex, and legacy_agy.
-        for d in [&claude, &codex, &legacy_agy] {
-            let old_dir = d.join(AUTO_GLOBAL_GUARDRAILS_SLUG);
-            fs::create_dir_all(&old_dir).unwrap();
-            fs::write(old_dir.join("SKILL.md"), "legacy copy\n").unwrap();
-            write_auto_sync_manifest(d, None, &[AUTO_GLOBAL_GUARDRAILS_SLUG.into()]);
-        }
-
         _env.set("HOME", fake_home.to_string_lossy().into_owned());
         _env.set("USERPROFILE", fake_home.to_string_lossy().into_owned());
         _env.remove("LMEMORY_SKILL_SYNC_DIRS");
@@ -3389,6 +4022,8 @@ mod tests {
         )
         .unwrap();
 
+        // Use the exporter itself for owned physical copies before switching to symlinks.
+        sync_auto_skills_to_hosts(&vault, Some(&[claude.clone(), codex.clone(), legacy_agy.clone()])).unwrap();
         let out = sync_auto_skills_to_hosts(&vault, None).unwrap();
         assert_eq!(out["sync"].as_str(), Some("done"));
 
@@ -3407,7 +4042,7 @@ mod tests {
                 assert_eq!(fs::read_link(&dst).unwrap(), canon_entry);
             }
             assert!(fs::read_to_string(dst.join("SKILL.md")).unwrap().contains("测试单源软链同步的全局规则"));
-            let m_man = read_auto_sync_manifest(m).unwrap();
+            let m_man = read_auto_sync_manifest(&vault, m).unwrap();
             assert_eq!(m_man, vec![AUTO_GLOBAL_GUARDRAILS_SLUG.to_string()]);
         }
         assert!(fs::read_to_string(cursor.join(AUTO_GLOBAL_GUARDRAILS_SLUG).join("SKILL.md")).unwrap().contains("untracked user dir"));
@@ -3415,6 +4050,15 @@ mod tests {
         // Legacy Antigravity duplicate copy & manifest must be cleaned up cleanly.
         assert!(!legacy_agy.join(AUTO_GLOBAL_GUARDRAILS_SLUG).exists());
         assert!(!legacy_agy.join(AUTO_SYNC_MANIFEST).exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let page = canon_entry.join("SKILL.md");
+            let before = fs::metadata(&page).unwrap();
+            sync_auto_skills_to_hosts(&vault, None).unwrap();
+            assert_eq!(fs::metadata(page).unwrap().ino(), before.ino(), "unchanged skill was rewritten");
+        }
 
         // Remove the global guardrail and sync again -> canonical + mirror symlinks must all be removed.
         fs::remove_file(vault.join(&gres.written)).unwrap();
@@ -3449,7 +4093,7 @@ mod tests {
 
         let _ = sync_auto_skills_to_hosts(&vault, None).unwrap();
         assert!(canon_entry.join("SKILL.md").is_file(), "canonical entry must survive when legacy_agy links to canonical");
-        assert!(read_auto_sync_manifest(&canonical).is_some(), "canonical manifest must survive when legacy_agy links to canonical");
+        assert!(read_auto_sync_manifest(&vault, &canonical).is_ok(), "canonical manifest must survive when legacy_agy links to canonical");
         assert!(fs::read_to_string(untracked_canon.join("SKILL.md")).unwrap().contains("user owned"));
 
         let _ = fs::remove_dir_all(&base);
@@ -3486,11 +4130,48 @@ mod tests {
             verify_cmd: "echo ok".into(),
             confidence: "medium".into(),
         };
-        let rep2 = apply_skill_actions(&vault, &[dup_act], "", "", None, false);
+        let rep2 = apply_skill_actions(&vault, std::slice::from_ref(&dup_act), "", "", None, false);
         assert_eq!(rep2.updated, 1);
         let sk_txt = fs::read_to_string(vault.join("02 经验与方法/技能/技能｜测试去重坑点上限.md")).unwrap();
         let (_, pits, _, _) = parse_skill_sections(split_frontmatter(&sk_txt).1);
         assert_eq!(pits.len(), 8, "dup-merge pitfalls must cap at 8: {pits:?}");
+
+        // Replaying a renamed procedure must not create a second page or churn its version.
+        use crate::extract::SkillAction;
+        let mut replay = dup_act.clone();
+        if let SkillAction::Create { slug, name, use_when, .. } = &mut replay {
+            slug.clear();
+            let (steps, _, _, _) = parse_skill_sections(split_frontmatter(&sk_txt).1);
+            *name = steps[0].clone();
+            *use_when = steps[1].clone();
+        }
+        assert!(apply_skill_actions(&vault, &[replay], "", "", None, false).touched.is_empty());
+        let mut extension = dup_act;
+        if let SkillAction::Create { steps, verify_cmd, .. } = &mut extension {
+            steps.insert(1, verify_cmd.clone());
+        }
+        assert_eq!(apply_skill_actions(&vault, &[extension], "", "", None, false).updated, 1);
+        let current = load_skills(&vault, false).pop().unwrap();
+        let extended = fs::read_to_string(&current.path).unwrap();
+        assert!(extended.contains("2. echo ok") && extended.contains("3. 第二步验证输出"));
+        let mut order = parse_skill_sections(split_frontmatter(&extended).1).0;
+        let reversed = order.iter().rev().cloned().collect();
+        assert!(!combine_skill_steps(&mut order, reversed));
+        let (ctx, versions) = auto_skills_context_for_prompt(&vault, "", &current.name);
+        assert!(ctx.contains(&pits[7]) && ctx.contains("echo ok"));
+        let rewrite = SkillAction::Update {
+            skill_id: current.id.clone(), rewrite_version: versions.get(&current.id).copied(),
+            name: String::new(), use_when: String::new(),
+            steps: parse_skill_sections(split_frontmatter(&sk_txt).1).0,
+            pitfalls: Vec::new(), verify_cmd: String::new(), reason: current.name.clone(), promote: false,
+        };
+        assert_eq!(apply_skill_actions(&vault, std::slice::from_ref(&rewrite), "", "", None, false).updated, 1);
+        let shorter = fs::read_to_string(&current.path).unwrap();
+        assert!(!shorter.contains("## 避坑") && !shorter.contains("echo ok"));
+        assert!(shorter.contains(&current.id) && shorter.contains("version: 4"));
+        let mut stale = rewrite;
+        if let SkillAction::Update { pitfalls, .. } = &mut stale { *pitfalls = pits; }
+        assert!(apply_skill_actions(&vault, &[stale], "", "", None, false).touched.is_empty());
 
         // 2) Merge validates combined content BEFORE superseding drop_ids (cross-field Bearer + token triggers abort without touching drop_ids)
         let drop_act = crate::extract::SkillAction::Create {
@@ -3524,6 +4205,7 @@ mod tests {
 
         // 3) Update sanitizes legacy fields injected into disk skill & clean Merge supersedes drop_id
         let upd_clean = crate::extract::SkillAction::Update {
+            rewrite_version: None,
             skill_id: "lmemory-auto-drop-cand".into(),
             name: String::new(),
             use_when: String::new(),
@@ -3543,7 +4225,7 @@ mod tests {
             drop_ids: vec!["lmemory-auto-drop-cand".into()],
             name: "测试去重坑点上限".into(),
             use_when: "合并后保留完整验证步骤".into(),
-            steps: vec![],
+            steps: order,
             pitfalls: vec![],
             verify_cmd: String::new(),
             reason: "clean merge".into(),
@@ -3551,6 +4233,8 @@ mod tests {
         let rep_ok = apply_skill_actions(&vault, &[merge_ok], "", "", None, false);
         assert_eq!(rep_ok.merged, 1);
         let drop_after = fs::read_to_string(vault.join("02 经验与方法/技能/技能｜待合并技能.md")).unwrap();
+        let merged = fs::read_to_string(&current.path).unwrap();
+        assert!(merged.contains("确认结果") && merged.contains("2. echo ok") && merged.contains("3. 第二步验证输出"));
         assert!(drop_after.contains("status: superseded"), "clean merge must supersede drop_id: {drop_after}");
 
         let _ = fs::remove_dir_all(&base);
@@ -3668,16 +4352,13 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with("lmemory-auto-guardrails-"))
             .collect();
-        assert_eq!(entries.len(), 2, "expected 2 real-project guardrail skills, got {entries:?}");
-        let combined_proj_sk: String = entries
-            .iter()
-            .map(|e| fs::read_to_string(canonical.join(e).join("SKILL.md")).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(combined_proj_sk.contains("严禁回写 Phoenix 源库"));
-        assert!(combined_proj_sk.contains("分类描述批量执行不强制先筛选"));
-        assert!(!combined_proj_sk.contains("不要生成容器级规则技能"));
-        assert!(!combined_proj_sk.contains("不确定单次规则暂不导出"));
+        assert!(entries.is_empty(), "project rules must stay out of global hosts: {entries:?}");
+        assert!(!global_sk.contains("Phoenix") && !global_sk.contains("分类描述批量执行"));
+        let local = active_guardrails_context_for_prompt(&vault, "/Users/dev/projects/案例库 - 网站行业", 40);
+        assert!(local.contains("严禁回写 Phoenix 源库"));
+        assert!(!local.contains("分类描述批量执行") && !local.contains("不要生成容器级规则技能"));
+        assert!(list_guardrails(&vault, "project", "GEO动态问答库自动扩展")
+            .iter().any(|g| g.rule.contains("分类描述批量执行不强制先筛选")));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -3721,7 +4402,7 @@ mod tests {
             answer: &format!("Lmemory 技能：- 草稿技能采纳转正流程：验证〔{}〕", sk_doc.id),
             actions: &[],
         }];
-        assert_eq!(record_skill_adoptions_from_turns(&vault, "sess-2", &header_only, &[], None), 0);
+        assert_eq!(record_skill_mentions_from_turns(&vault, "sess-2", "", &header_only, &[], None).unwrap(), 0);
 
         let real_cite = [crate::extract::RawTurnRef {
             hm: "10:01",
@@ -3730,17 +4411,19 @@ mod tests {
             actions: &[],
         }];
         // Excluded by same-session created rel or source_ref
-        assert_eq!(record_skill_adoptions_from_turns(&vault, "sess-1", &real_cite, std::slice::from_ref(&sk_doc.rel), None), 0);
-        assert_eq!(record_skill_adoptions_from_turns(&vault, "sess-1", &real_cite, &[], Some("[[sess-1]]")), 0);
+        assert_eq!(record_skill_mentions_from_turns(&vault, "sess-1", "", &real_cite, std::slice::from_ref(&sk_doc.rel), None).unwrap(), 0);
+        assert_eq!(record_skill_mentions_from_turns(&vault, "sess-1", "", &real_cite, &[], Some("[[sess-1]]")).unwrap(), 0);
         // Cross-session citation succeeds once
-        assert_eq!(record_skill_adoptions_from_turns(&vault, "sess-2", &real_cite, &[], Some("[[sess-2]]")), 1);
-        assert_eq!(record_skill_adoptions_from_turns(&vault, "sess-2", &real_cite, &[], Some("[[sess-2]]")), 0, "repeat scan must be idempotent");
+        assert_eq!(record_skill_mentions_from_turns(&vault, "sess-2", "", &real_cite, &[], Some("[[sess-2]]")).unwrap(), 1);
+        assert_eq!(record_skill_mentions_from_turns(&vault, "sess-2", "", &real_cite, &[], Some("[[sess-2]]")).unwrap(), 0, "repeat scan must be idempotent");
 
         let (promoted, _) = skill_lifecycle_step(&vault);
-        assert_eq!(promoted.len(), 1);
-        assert_eq!(promoted[0]["id"].as_str(), Some(sk_doc.id.as_str()));
+        assert!(promoted.is_empty());
         let after = load_skills(&vault, false).into_iter().next().unwrap();
-        assert_eq!(after.status, "active");
+        assert_eq!(after.status, "draft");
+        let usage = load_card_usage(&vault);
+        assert_eq!(usage[&sk_doc.id].mentioned, 1);
+        assert_eq!(usage[&sk_doc.id].adopted, 0);
 
         // Explicit CLI/API adopt_skill & promote_skill on another draft work by slug
         let act2 = crate::extract::SkillAction::Create {
@@ -3754,9 +4437,90 @@ mod tests {
             confidence: "medium".into(),
         };
         assert_eq!(apply_skill_actions(&vault, &[act2], "", "", Some("[[sess-3]]"), false).created, 1);
-        let ad_res = adopt_skill(&vault, "lmemory-auto-explicit-adopt", "cli", "manual-adopt").unwrap();
+        let ad_res = adopt_skill(&vault, "lmemory-auto-explicit-adopt", "cli", "manual-adopt", None).unwrap();
         assert_eq!(ad_res["promoted"].as_bool(), Some(true));
         assert!(fake_home.join(".agents/skills/lmemory-auto-explicit-adopt/SKILL.md").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn isolated_git_commit_preserves_unrelated_staged_handles_unborn_and_merge_fence() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-isolated-git-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(17)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache").to_string_lossy().into_owned());
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "0");
+
+        // 1) Unborn HEAD: first isolated commit succeeds without pre-existing commits.
+        assert_eq!(run_git(&vault, &["init", "-q"]).unwrap().0, 0);
+        fs::write(vault.join("first.md"), "first\n").unwrap();
+        let c1 = git_commit_rels(&vault, &["first.md".into()], "unborn first", None, true);
+        assert!(matches!(c1, GitCommitOutcome::Committed(_)), "c1={c1:?}");
+
+        // 2) User stages unrelated foo.md; note_now commits only its note + ledger, keeping foo.md staged.
+        fs::write(vault.join("foo.md"), "user-staged\n").unwrap();
+        assert_eq!(run_git(&vault, &["add", "foo.md"]).unwrap().0, 0);
+        let note_out = note_now(&vault, "保留无关暂存测试", "note", "alice", "mcp", true).unwrap();
+        assert!(note_out.contains("noted:"), "note_out={note_out}");
+        let (_, staged, _) = run_git(&vault, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged.trim(), "foo.md", "unrelated staged file must remain intact; got: {staged:?}");
+        let (_, head_files, _) = run_git(&vault, &["show", "--name-only", "--format=", "HEAD~1"]).unwrap();
+        assert!(!head_files.contains("foo.md"), "foo.md must NOT be committed: {head_files}");
+
+        // 3) MERGE_HEAD operation fence skips auto-commit without reporting 'not a git repository'.
+        let merge_head = vault.join(".git/MERGE_HEAD");
+        fs::write(&merge_head, "0000000000000000000000000000000000000000\n").unwrap();
+        fs::write(vault.join("during-merge.md"), "merge\n").unwrap();
+        let (_, undo_msg) = record_ledger_and_commit(&vault, "合并期间测试", &[], &["during-merge.md".into()], None, None);
+        assert!(undo_msg.contains("git operation in progress"), "undo_msg={undo_msg}");
+        assert!(!undo_msg.contains("not a git repository"), "must not misreport non-git: {undo_msg}");
+        let _ = fs::remove_file(&merge_head);
+
+        // 4) Clear user's unrelated staged foo.md, then verify undo_run + team journal monotonic seq with zero deadlock.
+        assert_eq!(run_git(&vault, &["reset", "--quiet", "HEAD", "--", "foo.md"]).unwrap().0, 0);
+        let _ = fs::remove_file(vault.join("foo.md"));
+        let run_line = note_out.lines().find(|l| l.starts_with("run: ")).unwrap();
+        let rid = run_line.trim_start_matches("run: ").trim();
+        let undo_res = undo_run(&vault, rid).unwrap();
+        assert!(undo_res.contains("\"undo\":\"done\""), "undo_res={undo_res}");
+
+        let jrows: Vec<Value> = fs::read_to_string(zones::path(&vault, JOURNAL_REL))
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(jrows.len(), 1);
+        assert_eq!(jrows[0]["seq"].as_u64(), Some(1));
+
+        // 5) Pathspec glob characters (`notes/[draft] plan.md`) must NOT commit untracked/staged sibling files.
+        fs::create_dir_all(vault.join("notes")).unwrap();
+        fs::write(vault.join("notes/[draft] plan.md"), "draft v1\n").unwrap();
+        fs::write(vault.join("notes/a plan.md"), "untracked-sibling\n").unwrap();
+        fs::write(vault.join("notes/d plan.md"), "staged-sibling\n").unwrap();
+        assert_eq!(run_git(&vault, &["add", "--", "notes/d plan.md"]).unwrap().0, 0);
+        let c_glob = git_commit_rels(&vault, &["notes/[draft] plan.md".into()], "literal pathspec", None, true);
+        assert!(matches!(c_glob, GitCommitOutcome::Committed(_)), "c_glob={c_glob:?}");
+        let (_, glob_committed, _) = run_git(&vault, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        assert_eq!(glob_committed.trim(), "notes/[draft] plan.md", "glob expanded into siblings: {glob_committed:?}");
+        let (_, staged_after_glob, _) = run_git(&vault, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged_after_glob.trim(), "notes/d plan.md", "staged sibling must stay intact: {staged_after_glob:?}");
+
+        // 6) Relative vault path must resolve GIT_INDEX_FILE to an absolute path so `git -C <rel>` never doubles the prefix.
+        let orig_cwd = env::current_dir().unwrap();
+        env::set_current_dir(&base).unwrap();
+        fs::write(vault.join("rel-vault.md"), "relative path commit\n").unwrap();
+        let c_rel = git_commit_rels(Path::new("./vault"), &["rel-vault.md".into()], "relative vault commit", None, true);
+        let _ = env::set_current_dir(&orig_cwd);
+        assert!(matches!(c_rel, GitCommitOutcome::Committed(_)), "relative vault commit failed: {c_rel:?}");
 
         let _ = fs::remove_dir_all(&base);
     }

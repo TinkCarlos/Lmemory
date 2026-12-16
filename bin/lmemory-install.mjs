@@ -162,6 +162,7 @@ export function parseArgs(argv) {
     const a = argv[i];
     const next = () => (i + 1 < argv.length ? argv[++i] : "");
     if (a === "-h" || a === "--help") opts.help = true;
+    else if (a === "--shared") opts.shared = true;
     else if (a === "-y" || a === "--yes") opts.yes = true;
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--no-download") opts.noDownload = true;
@@ -227,30 +228,97 @@ function backupOnce(filePath, dryRun) {
   }
 }
 
+let pendingConfig;
+
 function writeAtomic(filePath, content) {
+  if (pendingConfig) {
+    const original = fs.existsSync(filePath) ? fs.readFileSync(filePath) : null;
+    pendingConfig.set(filePath, { original, content });
+    return;
+  }
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.tmp-${process.pid}`);
-  fs.writeFileSync(tmp, content, "utf8");
-  fs.renameSync(tmp, filePath);
+  fs.writeFileSync(tmp, content, {encoding: "utf8", mode: 0o600, flag: "wx"});
+  try {
+    fs.renameSync(tmp, filePath);
+  } finally {
+    fs.rmSync(tmp, {force: true});
+  }
 }
 
-function isOursMcpEntry(entry) {
+// Plan all client writes synchronously before publishing the new vault pointer.
+function configureHosts(plan) {
+  const changes = new Map();
+  const applied = [];
+  let result;
+  pendingConfig = changes;
+  try {
+    result = plan();
+  } finally {
+    pendingConfig = undefined;
+  }
+  try {
+    for (const [file, {original, content}] of changes) {
+      if (original === null ? fs.existsSync(file) : !original.equals(fs.readFileSync(file))) {
+        throw new Error(`Configuration changed during setup: ${file}`);
+      }
+      writeAtomic(file, content);
+      applied.push(file);
+    }
+  } catch (error) {
+    for (const file of applied.reverse()) {
+      const {original, content} = changes.get(file);
+      try {
+        if (fs.readFileSync(file, "utf8") !== content) throw new Error("concurrent change");
+        if (original === null) fs.unlinkSync(file);
+        else writeAtomic(file, original);
+      } catch (rollback) {
+        console.error(`Could not recover ${file}: ${rollback.message}`);
+      }
+    }
+    throw error;
+  }
+  return result;
+}
+
+function isOursMcpEntry(entry, env) {
   if (!entry || typeof entry !== "object") return false;
-  const dump = JSON.stringify(entry);
-  if (dump.includes("mcp_server.py")) return true;
-  const cmd = String(entry.command || "").trim().replace(/\\/g, "/");
-  const base = path.posix.basename(cmd).toLowerCase();
-  const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
-  return (base === "lmemory" || base === "lmemory.exe") && args.includes("mcp");
+  const base = path.posix.basename(String(entry.command || "").replace(/\\/g, "/")).toLowerCase();
+  const args = entry.args;
+  if (!Array.isArray(args)) return false;
+  if (/^python(?:[23](?:\.\d+)?)?(?:\.exe)?$/.test(base)) {
+    const roots = [hostPaths(getHome(env), env).skillHome, path.join(getHome(env), ".agents/skills/lmemory-obsidian"),
+      path.join(PKG_ROOT, "skill/lmemory")];
+    return roots.some((root) => args[0] === path.join(root, "scripts/mcp_server.py")) &&
+      (args.length === 1 || (args.length === 3 && args[1] === "--vault"));
+  }
+  const home = getHome(env);
+  const exe = process.platform === "win32" ? "lmemory.exe" : "lmemory";
+  const managed = [path.join(home, ".local/share/lmemory/bin", exe), path.join(home, ".local/bin", exe),
+    path.join(PKG_ROOT, "target/release", exe)];
+  return managed.includes(entry.command) &&
+    ((args.length === 1 && args[0] === "mcp") ||
+      (args.length === 3 && ((args[0] === "--vault" && args[2] === "mcp") || (args[0] === "mcp" && args[1] === "--vault"))));
 }
 
-function isOursHookCmd(cmd) {
-  const s = String(cmd || "");
-  return (
-    s.includes("lmemory_capture.py") ||
-    s.includes("lmemory-agy.py") ||
-    /\blmemory(?:\.exe)?\b[^\n]*\b(?:capture|agy-hook)\b/.test(s)
-  );
+function hostConfig(data, env, context) {
+  const py = process.platform === "win32" ? "python" : "python3";
+  const result = spawnSync(py, ["-B", path.join(PKG_ROOT, "scripts/host_config.py")], {
+    env: {...env, PYTHONUTF8: "1"}, encoding: "utf8", timeout: 15000, input: JSON.stringify(data),
+  });
+  if (result.status !== 0) {
+    const reason = result.stderr?.trim().split("\n").pop() || result.error?.message || "Python unavailable";
+    throw new Error(`${context}: could not verify host settings (${reason})`);
+  }
+  return result.stdout;
+}
+
+function ownedHooks(groups, agent, engine, vault) {
+  const hooks = Object.values(groups).filter(Array.isArray).flat()
+    .flatMap((item) => agent === "codex" && Array.isArray(item?.hooks) ? item.hooks : [item])
+    .map((hook) => hook?.command).filter((cmd) => typeof cmd === "string" && cmd.includes("lmemory"));
+  const data = {hooks, agent, vault, state: engine.stateDir, previous: engine.previous};
+  return new Set(hooks.length ? JSON.parse(hostConfig(data, engine.env, agent)) : []);
 }
 
 function hostPaths(home, env = process.env) {
@@ -556,7 +624,7 @@ function copyDirOverwriteKeepingAliases(src, dst) {
   }
 }
 
-export function initVault(vaultDir, lang, env = process.env, dryRun = false, seedTemplate = true) {
+export function initVault(vaultDir, lang, env = process.env, dryRun = false, seedTemplate = true, record = true) {
   const home = getHome(env);
   const p = hostPaths(home, env);
   const tmpl = path.join(PKG_ROOT, lang === "zh" ? "template-zh" : "template");
@@ -576,50 +644,60 @@ export function initVault(vaultDir, lang, env = process.env, dryRun = false, see
       const enZones = path.join(PKG_ROOT, "skill", "lmemory", "scripts", "zones_en.psv");
       if (fs.existsSync(enZones)) fs.copyFileSync(enZones, zonesCfg);
     }
-    let currentVault = "";
-    try {
-      if (fs.existsSync(p.vaultFile)) {
-        currentVault = fs.readFileSync(p.vaultFile, "utf8").split(/\r?\n/)[0]?.trim() || "";
-      }
-    } catch {
-      currentVault = "";
-    }
-    if (currentVault !== vaultDir) {
-      backupOnce(p.vaultFile, dryRun);
-      writeAtomic(p.vaultFile, `${vaultDir}\n`);
-    }
+    if (record) recordVault(p.vaultFile, vaultDir);
   }
   return { vaultDir, addedCount: added.length, vaultFile: p.vaultFile };
 }
 
-function releaseAssetName() {
-  if (process.platform === "darwin" && process.arch === "arm64") {
-    return `lmemory-v${readPkgVersion()}-darwin-arm64.tar.gz`;
+function recordVault(file, vaultDir) {
+  const current = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split(/\r?\n/)[0]?.trim() : "";
+  if (current !== vaultDir) {
+    backupOnce(file, false);
+    writeAtomic(file, vaultDir + "\n");
   }
-  return "";
 }
 
-async function tryDownloadRustBinary(destBin, _env = process.env, onStatus = null) {
+function releaseAssetName() {
+  const target = `${process.platform}-${process.arch}`;
+  return ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"].includes(target)
+    ? `lmemory-v${readPkgVersion()}-${target}.tar.gz` : "";
+}
+
+function safeReleaseUrl(value) {
+  const url = new URL(value);
+  return url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
+}
+
+function nativeVersion(bin, env) {
+  const probe = spawnSync(bin, ["--version"], { encoding: "utf8", env, timeout: 15_000 });
+  return probe.status === 0 ? probe.stdout?.trim() : "";
+}
+
+async function tryDownloadRustBinary(destBin, env, onStatus) {
   const asset = releaseAssetName();
   if (!asset) return { bin: null, reason: "unsupported-platform" };
   const ver = readPkgVersion();
-  const base = `https://github.com/${REPO_SLUG}/releases/download/v${ver}`;
+  const base = (env.LMEMORY_RELEASE_BASE || `https://github.com/${REPO_SLUG}/releases/download/v${ver}`).replace(/\/+$/, "");
+  if (!safeReleaseUrl(base)) {
+    throw new Error("LMEMORY_RELEASE_BASE must use HTTPS or loopback HTTP");
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmemory-dl-"));
   try {
     onStatus?.(`checking ${ver} release checksums...`);
     const sumsRes = await fetch(`${base}/SHA256SUMS`, { signal: AbortSignal.timeout(15_000) });
+    if (!safeReleaseUrl(sumsRes.url)) throw new Error("unsafe redirect for release checksums");
     if (!sumsRes.ok) return { bin: null, reason: `SHA256SUMS HTTP ${sumsRes.status}` };
     const sumsText = await sumsRes.text();
-    const expectedLine = sumsText
-      .split(/\r?\n/)
-      .find((l) => l.trim().endsWith(` ${asset}`) || l.trim().endsWith(` *${asset}`));
-    const expectedHash = expectedLine ? expectedLine.trim().split(/\s+/)[0].toLowerCase() : "";
+    const matches = sumsText.split(/\r?\n/).map((line) => line.trim().split(/\s+/))
+      .filter((row) => row.length === 2 && row[1].replace(/^\*/, "") === asset);
+    const expectedHash = matches.length === 1 ? matches[0][0].toLowerCase() : "";
     if (!/^[a-f0-9]{64}$/.test(expectedHash)) {
       return { bin: null, reason: `${asset} not in release assets` };
     }
 
     onStatus?.(`downloading ${asset}...`);
     const binRes = await fetch(`${base}/${asset}`, { signal: AbortSignal.timeout(60_000) });
+    if (!safeReleaseUrl(binRes.url)) throw new Error("unsafe redirect for native archive");
     if (!binRes.ok) return { bin: null, reason: `${asset} HTTP ${binRes.status}` };
     const buf = Buffer.from(await binRes.arrayBuffer());
     onStatus?.(`verifying SHA-256 (${buf.length} bytes)...`);
@@ -630,16 +708,24 @@ async function tryDownloadRustBinary(destBin, _env = process.env, onStatus = nul
 
     const tgzPath = path.join(tmpDir, asset);
     fs.writeFileSync(tgzPath, buf);
-    const untar = spawnSync("tar", ["-xzf", tgzPath, "-C", tmpDir], { encoding: "utf8" });
-    const extracted = path.join(tmpDir, process.platform === "win32" ? "lmemory.exe" : "lmemory");
-    if (untar.status !== 0 || !fs.existsSync(extracted)) {
+    const name = path.basename(destBin);
+    const untar = spawnSync("tar", ["-xzf", tgzPath, "-C", tmpDir, "--", name], { encoding: "utf8", env });
+    const extracted = path.join(tmpDir, name);
+    if (untar.status !== 0 || !fs.lstatSync(extracted).isFile()) {
       return { bin: null, reason: "extract failed" };
+    }
+    fs.chmodSync(extracted, 0o755);
+    if (nativeVersion(extracted, env) !== `lmemory ${ver}`) {
+      return { bin: null, reason: "downloaded engine did not report the expected version" };
     }
     fs.mkdirSync(path.dirname(destBin), { recursive: true });
     const tmpDest = `${destBin}.tmp-${process.pid}`;
     fs.copyFileSync(extracted, tmpDest);
     fs.chmodSync(tmpDest, 0o755);
     fs.renameSync(tmpDest, destBin);
+    if (nativeVersion(destBin, env) !== `lmemory ${ver}`) {
+      return { bin: null, reason: "installed engine cannot start at its final path" };
+    }
     return { bin: destBin, reason: "downloaded" };
   } catch (err) {
     const msg = err?.name === "TimeoutError" ? "download timed out" : err?.message || "download error";
@@ -652,44 +738,73 @@ async function tryDownloadRustBinary(destBin, _env = process.env, onStatus = nul
 export async function ensureBinary(opts, env = process.env, onStatus = null) {
   const home = getHome(env);
   const exeName = process.platform === "win32" ? "lmemory.exe" : "lmemory";
-  const localBin = path.join(home, ".local", "bin", exeName);
-  const directCandidates = [
-    opts.rustBin ? expandTilde(opts.rustBin, env) : "",
-    env.LMEMORY_RUST_BIN ? expandTilde(env.LMEMORY_RUST_BIN, env) : "",
+  const localBin = path.join(home, ".local", "share", "lmemory", "bin", exeName);
+  const expected = `lmemory ${readPkgVersion()}`;
+  const pinned = expandTilde(opts.rustBin || env.LMEMORY_RUST_BIN, env);
+  const directCandidates = pinned ? [path.resolve(pinned)] : [
     path.join(PKG_ROOT, "target", "release", exeName),
     localBin,
+    process.platform === "win32" ? "" : path.join(home, ".local", "bin", exeName),
   ].filter(Boolean);
 
   for (const cand of directCandidates) {
     try {
       if (fs.statSync(cand).isFile()) {
         fs.accessSync(cand, fs.constants.X_OK);
+        // A pipx/uv CLI wrapper must not be mistaken for the native engine.
+        const fd = fs.openSync(cand, "r");
+        const magic = Buffer.alloc(2);
+        try { fs.readSync(fd, magic); } finally { fs.closeSync(fd); }
+        if (magic.toString() === "#!" || nativeVersion(cand, env) !== expected) continue;
         if (cand !== localBin && !opts.dryRun) {
           fs.mkdirSync(path.dirname(localBin), { recursive: true });
           const tmp = `${localBin}.tmp-${process.pid}`;
           fs.copyFileSync(cand, tmp);
           fs.chmodSync(tmp, 0o755);
           fs.renameSync(tmp, localBin);
+          if (nativeVersion(localBin, env) !== expected) throw new Error("Installed engine version mismatch");
           return { mode: "rust", bin: localBin, source: cand };
         }
         return { mode: "rust", bin: cand, source: cand };
       }
-    } catch {
-      // continue
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
     }
   }
 
-  if (!opts.noDownload && !opts.dryRun) {
-    const dl = await tryDownloadRustBinary(localBin, env, onStatus);
-    if (dl.bin) return { mode: "rust", bin: dl.bin, source: "github-release" };
-    if (dl.reason) onStatus?.(`using python fallback (${dl.reason})`);
-  }
-
-  const py = whichSync("python3", env) || whichSync("python", env) || "python3";
-  return { mode: "python", bin: py, source: "python-fallback" };
+  if (pinned) throw new Error(`Expected ${expected} at ${pinned}`);
+  if (opts.dryRun) return { mode: "rust", bin: localBin, source: "not installed (dry-run)" };
+  const dl = opts.noDownload ? { reason: "downloads disabled" } : await tryDownloadRustBinary(localBin, env, onStatus);
+  if (dl.bin) return { mode: "rust", bin: dl.bin, source: "github-release" };
+  throw new Error(`Cannot install the native Lmemory engine (${dl.reason}); use --rust-bin with a built binary.`);
 }
 
-function upsertJsonMcp(cfgPath, vaultDir, engine, stateDir, dryRun) {
+function sharedRequested(home, env) {
+  return env.LMEMORY_SHARED === "1" || fs.existsSync(path.join(home, ".local/share/lmemory-shared/shared.py")) ||
+    fs.existsSync(path.join(home, "Library/LaunchAgents/local.lmemory.shared.plist"));
+}
+
+function mcpLaunch(home, vaultDir, engine, stateDir, env) {
+  const client = path.join(home, ".local/share/lmemory-shared/shared.py");
+  const native = { command: engine.bin, args: ["--vault", vaultDir, "mcp"] };
+  const useShared = sharedRequested(home, env);
+  if (useShared && (process.platform !== "darwin" || stateDir !== path.join(home, ".local/state/lmemory") ||
+      physicalPath(vaultDir) !== physicalPath(path.join(home, ".pi/agent/lmemory")))) {
+    throw new Error("Shared MCP requires macOS, the Pi vault and the default state directory");
+  }
+  return { client, native, useShared, env, previous: engine.previous };
+}
+
+function prepareBridge(launch) {
+  if (!launch.useShared) return;
+  const { env, native } = launch;
+  const action = env.LMEMORY_SHARED === "1" ? "install" : "check";
+  const result = spawnSync("python3", [path.join(PKG_ROOT, "extras/shared-mcp/install.py"), action,
+    "--vault", native.args[1], "--engine", native.command], { env, stdio: "inherit", timeout: 90000 });
+  if (result.status !== 0) throw new Error("Shared MCP unavailable. Use --shared to repair it. No direct server was registered.");
+}
+
+function upsertJsonMcp(cfgPath, launch, stateDir, dryRun) {
   const parsed = readJsonSafe(cfgPath);
   if (parsed === null) {
     return { status: "skipped-invalid-json", file: cfgPath };
@@ -699,28 +814,38 @@ function upsertJsonMcp(cfgPath, vaultDir, engine, stateDir, dryRun) {
     return { status: "skipped-invalid-schema", file: cfgPath };
   }
   const nextServers = { ...(servers || {}) };
-  if (nextServers.lmemory !== undefined && !isOursMcpEntry(nextServers.lmemory)) {
+  const old = nextServers.lmemory;
+  const ours = old?.command === launch.client && (old.args === undefined || (Array.isArray(old.args) && !old.args.length));
+  if (old !== undefined && !ours && !isOursMcpEntry(old, launch.env)) {
     return { status: "skipped-foreign-entry", file: cfgPath };
   }
-  const existingEnv =
-    nextServers.lmemory && typeof nextServers.lmemory.env === "object" ? nextServers.lmemory.env : {};
-  const mcpEntry =
-    engine.mode === "rust"
-      ? {
-          command: engine.bin,
-          args: ["--vault", vaultDir, "mcp"],
-          env: { ...existingEnv, LMEMORY_STATE_DIR: stateDir },
-        }
-      : {
-          command: engine.bin,
-          args: [engine.mcpScript, "--vault", vaultDir],
-          env: { ...existingEnv, LMEMORY_STATE_DIR: stateDir },
-        };
-  // Preserve exposure/toolExposure if user had them (e.g. Pi)
-  if (nextServers.lmemory?.exposure !== undefined) mcpEntry.exposure = nextServers.lmemory.exposure;
-  if (nextServers.lmemory?.toolExposure !== undefined) {
-    mcpEntry.toolExposure = nextServers.lmemory.toolExposure;
+  const flag = old?.args?.indexOf("--vault") ?? -1;
+  if (flag >= 0) {
+    const value = old.args[flag + 1];
+    const target = typeof value === "string" ? expandTilde(value, launch.env) : "";
+    if (!path.isAbsolute(target) || ![launch.native.args[1], launch.previous].includes(physicalPath(target))) {
+      throw new Error(`${cfgPath}: separate --vault target preserved`);
+    }
   }
+  const existingEnv = old?.env ?? {};
+  if (typeof existingEnv !== "object" || Array.isArray(existingEnv)) return { status: "skipped-invalid-schema", file: cfgPath };
+  const targets = {LMEMORY_STATE_DIR: stateDir, LMEMORY_VAULT: launch.native.args[1], OBSIDIAN_VAULT: launch.native.args[1]};
+  for (const [k, v] of Object.entries(existingEnv)) {
+    if (Object.hasOwn(targets, k)) {
+      if (typeof v !== "string" || physicalPath(path.resolve(expandTilde(v, launch.env))) !== physicalPath(targets[k])) {
+        throw new Error(`${cfgPath}: existing ${k} differs from the requested target`);
+      }
+    } else if (launch.useShared && !(k === "LMEMORY_AUTO_SKILL_SYNC" && v === "1")) {
+      throw new Error(`${cfgPath}: the shared worker cannot inherit custom environment variables`);
+    }
+  }
+  if (ours && !launch.useShared) throw new Error(`${cfgPath}: service missing. Repair with --shared`);
+  if (ours) return {status: "ok", file: cfgPath};
+  const mcpEntry = {
+    ...old,
+    ...(launch.useShared ? {command: launch.client, args: []} : launch.native),
+    env: { LMEMORY_STATE_DIR: stateDir, ...existingEnv },
+  };
 
   if (!dryRun) {
     backupOnce(cfgPath, dryRun);
@@ -731,40 +856,23 @@ function upsertJsonMcp(cfgPath, vaultDir, engine, stateDir, dryRun) {
   return { status: "ok", file: cfgPath };
 }
 
-function upsertCodexToml(cfgPath, vaultDir, engine, stateDir, dryRun) {
+function upsertCodexToml(cfgPath, launch, stateDir, dryRun) {
   let raw = "";
   try {
     if (fs.existsSync(cfgPath)) raw = fs.readFileSync(cfgPath, "utf8");
   } catch {
     return { status: "skipped-read-error", file: cfgPath };
   }
-  const lines = raw.split(/\r?\n/);
-  const kept = [];
-  let skipping = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    const hdr = trimmed.match(/^\[([^\]]+)\]$/);
-    if (hdr) {
-      const name = hdr[1].trim();
-      skipping = name === "mcp_servers.lmemory" || name.startsWith("mcp_servers.lmemory.");
-    }
-    if (!skipping) kept.push(line);
+  const command = launch.useShared ? [launch.client] : [launch.native.command, ...launch.native.args];
+  let nextRaw;
+  if (raw.trim()) {
+    nextRaw = hostConfig({raw, command, state: stateDir, shared: launch.useShared, vault: launch.native.args[1],
+      previous: launch.previous}, launch.env, cfgPath);
+    if (!nextRaw.trim()) throw new Error(`${cfgPath}: empty Codex configuration`);
+  } else {
+    nextRaw = `${raw.trimEnd()}\n\n[mcp_servers.lmemory]\ncommand = ${JSON.stringify(command[0])}\n` +
+      `args = ${JSON.stringify(command.slice(1))}\n\n[mcp_servers.lmemory.env]\nLMEMORY_STATE_DIR = ${JSON.stringify(stateDir)}\n`;
   }
-  const cmd = engine.bin;
-  const argsArr =
-    engine.mode === "rust"
-      ? ["--vault", vaultDir, "mcp"]
-      : [engine.mcpScript, "--vault", vaultDir];
-  const block = [
-    "[mcp_servers.lmemory]",
-    `command = ${JSON.stringify(cmd)}`,
-    `args = [${argsArr.map((a) => JSON.stringify(a)).join(", ")}]`,
-    "",
-    "[mcp_servers.lmemory.env]",
-    `LMEMORY_STATE_DIR = ${JSON.stringify(stateDir)}`,
-  ].join("\n");
-  const body = kept.join("\n").trimEnd();
-  const nextRaw = body ? `${body}\n\n${block}\n` : `${block}\n`;
   if (!dryRun) {
     backupOnce(cfgPath, dryRun);
     writeAtomic(cfgPath, nextRaw);
@@ -772,10 +880,9 @@ function upsertCodexToml(cfgPath, vaultDir, engine, stateDir, dryRun) {
   return { status: "ok", file: cfgPath };
 }
 
-function hookCommand(engine, vaultDir, nativeCommand, script, ...args) {
-  const argv = engine.mode === "rust"
-    ? [engine.bin, "--vault", vaultDir, nativeCommand, ...args]
-    : [engine.bin, script, "--vault", vaultDir, ...args];
+function hookCommand(engine, vaultDir, nativeCommand, ...args) {
+  const argv = [engine.bin, "--vault", vaultDir, nativeCommand, ...args];
+  if (engine.stateDir && process.platform !== "win32") argv.unshift("env", `LMEMORY_STATE_DIR=${engine.stateDir}`);
   return argv.map((arg) => {
     if (/^[A-Za-z0-9_./:-]+$/.test(arg)) return arg;
     if (process.platform === "win32") return `"${arg.replace(/(\\+)$/, "$1$1")}"`;
@@ -797,15 +904,16 @@ function upsertCodexOrCursorHooks(appId, cfgPath, engine, vaultDir, dryRun) {
   }
 
   const hooks = { ...(parsed.hooks || {}) };
+  const owned = ownedHooks(hooks, appId, engine, vaultDir);
   for (const ev of Object.keys(hooks)) {
     const arr = hooks[ev];
     if (!Array.isArray(arr)) continue;
     const filtered = [];
     for (const item of arr) {
       if (appId === "codex" && item && typeof item === "object" && Array.isArray(item.hooks)) {
-        const inner = item.hooks.filter((h) => !isOursHookCmd(h?.command));
+        const inner = item.hooks.filter((h) => !owned.has(h?.command));
         if (inner.length > 0) filtered.push({ ...item, hooks: inner });
-      } else if (!isOursHookCmd(item?.command)) {
+      } else if (!owned.has(item?.command)) {
         filtered.push(item);
       }
     }
@@ -828,7 +936,10 @@ function upsertCodexOrCursorHooks(appId, cfgPath, engine, vaultDir, dryRun) {
           ["sessionEnd", "end", 5],
         ];
   for (const [ev, sub, timeout] of events) {
-    const cmd = hookCommand(engine, vaultDir, "capture", engine.captureScript, sub, "--agent", appId);
+    if (hooks[ev] !== undefined && !Array.isArray(hooks[ev])) {
+      return { status: "skipped-invalid-schema", file: cfgPath };
+    }
+    const cmd = hookCommand(engine, vaultDir, "capture", sub, "--agent", appId);
     const entry = appId === "codex" ? { hooks: [{ type: "command", command: cmd, timeout }] } : { command: cmd, timeout };
     hooks[ev] = [...(Array.isArray(hooks[ev]) ? hooks[ev] : []), entry];
   }
@@ -841,10 +952,17 @@ function upsertCodexOrCursorHooks(appId, cfgPath, engine, vaultDir, dryRun) {
   return { status: "ok", file: cfgPath };
 }
 
-function upsertAntigravityHooks(cfgPath, engine, agyAdapterDst, vaultDir, dryRun) {
+function upsertAntigravityHooks(cfgPath, engine, vaultDir, dryRun) {
   const parsed = readJsonSafe(cfgPath);
   if (parsed === null) return { status: "skipped-invalid-json", file: cfgPath };
-  const mkCmd = (sub) => hookCommand(engine, vaultDir, "agy-hook", agyAdapterDst, sub);
+  const owned = ownedHooks(parsed.lmemory || {}, "antigravity", engine, vaultDir);
+  if (parsed.lmemory !== undefined && (!parsed.lmemory || typeof parsed.lmemory !== "object" ||
+      Object.entries(parsed.lmemory).some(([key, items]) =>
+        !["SessionStart", "PreInvocation", "Stop"].includes(key) || !Array.isArray(items) ||
+        items.some((hook) => !owned.has(hook?.command))))) {
+    return { status: "skipped-foreign-entry", file: cfgPath };
+  }
+  const mkCmd = (sub) => hookCommand(engine, vaultDir, "agy-hook", sub);
   const entry = {
     SessionStart: [{ type: "command", command: mkCmd("start"), timeout: 10 }],
     PreInvocation: [{ type: "command", command: mkCmd("prompt"), timeout: 10 }],
@@ -859,15 +977,19 @@ function upsertAntigravityHooks(cfgPath, engine, agyAdapterDst, vaultDir, dryRun
 }
 
 function syncSymlinkOrCopySkill(srcSkillDir, dstSkillDir, dryRun) {
+  const info = fs.lstatSync(dstSkillDir, {throwIfNoEntry: false});
+  if (path.join(physicalPath(path.dirname(dstSkillDir)), path.basename(dstSkillDir)) === physicalPath(srcSkillDir)) return;
+  if (info?.isSymbolicLink()) {
+    if (fs.existsSync(dstSkillDir) && fs.realpathSync(dstSkillDir) === physicalPath(srcSkillDir)) return;
+    if (path.resolve(path.dirname(dstSkillDir), fs.readlinkSync(dstSkillDir)) === path.resolve(srcSkillDir)) return;
+    throw new Error(`Unmanaged Pi skill link: ${dstSkillDir}`);
+  }
+  if (info && !fs.existsSync(path.join(dstSkillDir, "scripts", "route_knowledge.sh"))) {
+    throw new Error(`Refusing to replace unmanaged Pi skill: ${dstSkillDir}`);
+  }
   if (dryRun) return;
   fs.mkdirSync(path.dirname(dstSkillDir), { recursive: true });
-  try {
-    const st = fs.lstatSync(dstSkillDir);
-    if (st.isSymbolicLink() && fs.readlinkSync(dstSkillDir) === srcSkillDir) return;
-    fs.rmSync(dstSkillDir, { recursive: true, force: true });
-  } catch {
-    // not present
-  }
+  if (info) fs.rmSync(dstSkillDir, {recursive: true});
   try {
     fs.symlinkSync(srcSkillDir, dstSkillDir);
   } catch {
@@ -879,16 +1001,18 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
   const home = getHome(env);
   const p = hostPaths(home, env);
   const notes = [];
+  const launch = mcpLaunch(home, vaultDir, engine, p.stateDir, env);
+  engine = {...engine, stateDir: p.stateDir, env};
 
   if (hostId === "pi") {
-    const r = upsertJsonMcp(path.join(p.piDir, "mcp.json"), vaultDir, engine, p.stateDir, dryRun);
+    const r = upsertJsonMcp(path.join(p.piDir, "mcp.json"), launch, p.stateDir, dryRun);
     notes.push(r.status);
     syncSymlinkOrCopySkill(p.skillHome, path.join(p.piDir, "skills", "lmemory"), dryRun);
     return { host: hostId, ...r, details: notes };
   }
 
   if (hostId === "antigravity") {
-    const mcpR = upsertJsonMcp(path.join(p.agyDir, "mcp_config.json"), vaultDir, engine, p.stateDir, dryRun);
+    const mcpR = upsertJsonMcp(path.join(p.agyDir, "mcp_config.json"), launch, p.stateDir, dryRun);
     const adapterSrc = path.join(PKG_ROOT, "extras", "antigravity", "lmemory-agy.py");
     const adapterDst = path.join(p.skillHome, "scripts", "lmemory-agy.py");
     if (!dryRun && fs.existsSync(adapterSrc)) {
@@ -900,7 +1024,7 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
         // ignore
       }
     }
-    const hooksR = upsertAntigravityHooks(path.join(p.agyDir, "hooks.json"), engine, adapterDst, vaultDir, dryRun);
+    const hooksR = upsertAntigravityHooks(path.join(p.agyDir, "hooks.json"), engine, vaultDir, dryRun);
     const skillSrc = path.join(PKG_ROOT, "plugin", "skills", "lmemory", "SKILL.md");
     const skillDst = path.join(p.agyDir, "skills", "lmemory", "SKILL.md");
     if (!dryRun && fs.existsSync(skillSrc)) {
@@ -913,8 +1037,10 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
         if (!ent.isDirectory()) continue;
         const cfgDir = path.join(t3Agy, ent.name, "config");
         if (fs.existsSync(cfgDir)) {
-          upsertJsonMcp(path.join(cfgDir, "mcp_config.json"), vaultDir, engine, p.stateDir, dryRun);
-          upsertAntigravityHooks(path.join(cfgDir, "hooks.json"), engine, adapterDst, vaultDir, dryRun);
+          const mcp = upsertJsonMcp(path.join(cfgDir, "mcp_config.json"), launch, p.stateDir, dryRun);
+          if (mcp.status !== "ok") return { host: hostId, ...mcp };
+          const hooks = upsertAntigravityHooks(path.join(cfgDir, "hooks.json"), engine, vaultDir, dryRun);
+          if (hooks.status !== "ok") return { host: hostId, ...hooks };
         }
       }
     }
@@ -922,18 +1048,19 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
   }
 
   if (hostId === "codex") {
-    const mcpR = upsertCodexToml(path.join(p.codexDir, "config.toml"), vaultDir, engine, p.stateDir, dryRun);
+    const mcpR = upsertCodexToml(path.join(p.codexDir, "config.toml"), launch, p.stateDir, dryRun);
+    if (mcpR.status !== "ok") return { host: hostId, ...mcpR, hooks: "skipped" };
     const hooksR = upsertCodexOrCursorHooks("codex", path.join(p.codexDir, "hooks.json"), engine, vaultDir, dryRun);
     return { host: hostId, status: mcpR.status, hooks: hooksR.status, file: mcpR.file };
   }
 
   if (hostId === "claude") {
-    const mcpR = upsertJsonMcp(p.claudeJson, vaultDir, engine, p.stateDir, dryRun);
+    const mcpR = upsertJsonMcp(p.claudeJson, launch, p.stateDir, dryRun);
     return { host: hostId, ...mcpR };
   }
 
   if (hostId === "cursor") {
-    const mcpR = upsertJsonMcp(path.join(p.cursorDir, "mcp.json"), vaultDir, engine, p.stateDir, dryRun);
+    const mcpR = upsertJsonMcp(path.join(p.cursorDir, "mcp.json"), launch, p.stateDir, dryRun);
     const hooksR = upsertCodexOrCursorHooks("cursor", path.join(p.cursorDir, "hooks.json"), engine, vaultDir, dryRun);
     const ruleSrc = path.join(PKG_ROOT, "extras", "cursor", "lmemory.mdc");
     const askSrc = path.join(PKG_ROOT, "extras", "cursor", "lmemory-ask-product.mdc");
@@ -1325,17 +1452,32 @@ export function runCommandStreaming(cmd, args, opts = {}) {
   });
 }
 
+function existingConsent(stateDir) {
+  const file = path.join(stateDir, "import.json");
+  if (!fs.lstatSync(file, {throwIfNoEntry: false})) return undefined;
+  const state = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (typeof state?.consent !== "boolean" || (state.exclude_roots !== undefined &&
+      (!Array.isArray(state.exclude_roots) || !state.exclude_roots.every((root) => typeof root === "string")))) {
+    throw new Error("Invalid import.json. Existing capture settings left untouched.");
+  }
+  return state.consent;
+}
+
 function saveConsentOnlyState(stateDir) {
-  const stateImportPath = path.join(stateDir, "import.json");
-  let st = readJsonSafe(stateImportPath) || {};
-  st = {
-    ...st,
-    consent: true,
-    distill: false,
-    overlap: st.overlap || "link",
-    at: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
-  };
-  writeAtomic(stateImportPath, `${JSON.stringify(st, null, 2)}\n`);
+  const prior = existingConsent(stateDir);
+  if (prior !== undefined) return { import: prior ? "consent-kept" : "revoked", pages: 0 };
+  const file = path.join(stateDir, "import.json");
+  const tmp = path.join(stateDir, `.consent-${crypto.randomUUID()}`);
+  const content = JSON.stringify({consent: true, distill: false, overlap: "link", exclude_roots: [],
+    at: new Date().toISOString()}, null, 2) + "\n";
+  fs.mkdirSync(stateDir, {recursive: true});
+  fs.writeFileSync(tmp, content, {flag: "wx", mode: 0o600});
+  try {
+    fs.linkSync(tmp, file);
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+  if (fs.readFileSync(file, "utf8") !== content) throw new Error("Import state verification failed");
   return { import: "consent-only", pages: 0 };
 }
 
@@ -1352,7 +1494,9 @@ function finishImportStep(imp, stepIdx, totalSteps, label, progress) {
     };
   }
   const summary = `pages: ${result.pages ?? 0}, distilled: ${result.distilled ?? 0}`;
-  if (imp.status === 0) progress.done(stepIdx, totalSteps, label, summary);
+  if (imp.status === 0 && result.import === "off" && result.reason === "revoked") {
+    progress.done(stepIdx, totalSteps, label, "revoked");
+  } else if (imp.status === 0) progress.done(stepIdx, totalSteps, label, summary);
   else progress.warn(stepIdx, totalSteps, label, imp.timedOut ? "timed out" : summary);
   return result;
 }
@@ -1389,15 +1533,19 @@ export async function runInstaller(opts, env = process.env) {
       return { status: "cancelled", hosts: [] };
     }
 
-    const vaultPlan = resolveVaultPlan(selectedHosts, opts, env);
+    if (opts.shared) env = {...env, LMEMORY_SHARED: "1"};
+    const shared = sharedRequested(home, env);
+    const vaultPlan = resolveVaultPlan(selectedHosts, shared && !opts.vault && !env.LMEMORY_VAULT && !existingVaultPath(env)
+      ? {...opts, vault: path.join(home, ".pi/agent/lmemory")} : opts, env);
     const vaultDir = vaultPlan.vaultDir;
     const vaultNote = vaultPlan.explicit ? t.vaultExplicitNote : vaultPlan.reused ? t.vaultReusedNote : t.vaultAutoNote;
     console.log(`\n${vaultNote}: ${vaultDir}`);
 
+    const consent = existingConsent(p.stateDir);
     let importMode = opts.importMode;
     if (!importMode) {
       if (opts.yes) {
-        importMode = "all";
+        importMode = consent === false ? "none" : "all";
       } else {
         const idx = await promptSingleSelect(t.importTitle, t.importChoices, 0, reader);
         importMode = idx === 0 ? "all" : idx === 1 ? "distill" : "none";
@@ -1460,29 +1608,44 @@ export async function runInstaller(opts, env = process.env) {
     const totalSteps = opts.dryRun ? 4 : 7;
 
     try {
-      // [1] Skill files
-      progress.start(1, totalSteps, t.stepSkill);
+      const recorded = fs.existsSync(p.vaultFile) ? fs.readFileSync(p.vaultFile, "utf8").split(/\r?\n/)[0]?.trim() : "";
+      const current = recorded ? physicalPath(path.resolve(expandTilde(recorded, env))) : "";
+      const switching = current && current !== vaultDir;
+      const previous = switching && opts.vault ? current : undefined;
+      if (switching) {
+        hostConfig({hosts: selectedHosts, vault: vaultDir, shared, previous}, env, "Cannot switch vaults");
+      }
+      const wire = (engine, dryRun) => selectedHosts.map((id) => {
+        const result = wireHost(id, vaultDir, {...engine, previous}, env, dryRun);
+        if (result.status !== "ok" || (result.hooks && result.hooks !== "ok")) {
+          throw new Error(`${id}: ${result.status} / ${result.hooks || "no hooks"} (${result.file})`);
+        }
+        return result;
+      });
+      wire({bin: path.join(home, ".local/share/lmemory/bin/lmemory")}, true);
+      // [1] Resolve the engine before touching host settings or vault files.
+      progress.start(1, totalSteps, t.stepEngine);
+      if (!opts.dryRun && shared && env.LMEMORY_SHARED !== "1") {
+        const currentEngine = await ensureBinary({...opts, dryRun: true}, env);
+        prepareBridge(mcpLaunch(home, vaultDir, currentEngine, p.stateDir, env));
+      }
+      const engine = await ensureBinary(opts, env, (msg) => progress.detail(msg));
+      progress.done(1, totalSteps, t.stepEngine, `${engine.mode} (${engine.source})`);
+
+      // [2] Skill files
+      progress.start(2, totalSteps, t.stepSkill);
       if (!opts.dryRun) {
         const skillSrc = path.join(PKG_ROOT, "skill", "lmemory");
         if (fs.existsSync(skillSrc)) {
           copyDirOverwriteKeepingAliases(skillSrc, p.skillHome);
         }
       }
-      progress.done(1, totalSteps, t.stepSkill, opts.dryRun ? "dry-run" : p.skillHome);
-
-      // [2] Runtime engine resolution / download
-      progress.start(2, totalSteps, t.stepEngine);
-      const engine = await ensureBinary(opts, env, (msg) => progress.detail(msg));
-      if (engine.mode === "python") {
-        engine.mcpScript = path.join(p.skillHome, "scripts", "mcp_server.py");
-        engine.captureScript = path.join(p.skillHome, "scripts", "lmemory_capture.py");
-        engine.recallScript = path.join(p.skillHome, "scripts", "recall_index.py");
-      }
-      progress.done(2, totalSteps, t.stepEngine, `${engine.mode} (${engine.source})`);
+      progress.done(2, totalSteps, t.stepSkill, opts.dryRun ? "dry-run" : p.skillHome);
 
       // [3] Vault & shared symlinks
       progress.start(3, totalSteps, t.stepVault);
-      const vaultRes = initVault(vaultDir, lang, env, opts.dryRun, !vaultPlan.reused);
+      const vaultRes = initVault(vaultDir, lang, env, opts.dryRun, !vaultPlan.reused, false);
+      if (!opts.dryRun && shared) prepareBridge(mcpLaunch(home, vaultDir, engine, p.stateDir, env));
       const vaultLinks = vaultPlan.linkTargets.map((it) => ({
         host: it.host,
         ...ensureVaultLink(vaultDir, it.path, opts.dryRun),
@@ -1497,7 +1660,11 @@ export async function runInstaller(opts, env = process.env) {
       // [4] Host configs & keys (never print secret values)
       progress.start(4, totalSteps, t.stepHosts);
       mergeKeysEnv(p.keysEnv, keyUpdate, opts.dryRun);
-      const wired = selectedHosts.map((h) => wireHost(h, vaultDir, engine, env, opts.dryRun));
+      const wired = configureHosts(() => {
+        const results = wire(engine, opts.dryRun);
+        if (!opts.dryRun) recordVault(p.vaultFile, vaultDir);
+        return results;
+      });
       progress.done(4, totalSteps, t.stepHosts, wired.map((w) => `${w.host}:${w.status}`).join(", "));
 
       let importResult = { import: opts.dryRun ? "dry-run" : "skipped" };
@@ -1524,20 +1691,14 @@ export async function runInstaller(opts, env = process.env) {
             : 600_000;
         const importIdleTimeoutMs = importMode === "distill" ? 300_000 : 120_000;
 
-        const importPy = path.join(p.skillHome, "scripts", "import_sessions.py");
-        const isRust = engine.mode === "rust";
-
         // [5] History import / distill
         progress.start(5, totalSteps, t.stepImport);
         if (importMode === "none") {
           importResult = saveConsentOnlyState(p.stateDir);
-          progress.done(5, totalSteps, t.stepImport, "consent-only");
-        } else if (!isRust && !fs.existsSync(importPy)) {
-          progress.warn(5, totalSteps, t.stepImport, "import_sessions.py missing");
+          progress.done(5, totalSteps, t.stepImport, importResult.import);
         } else {
-          const impArgs = isRust
-            ? ["--vault", vaultDir, "import", "--all", "--agents", selectedHosts.join(","), "--consent"]
-            : [importPy, "--vault", vaultDir, "--all", "--consent"];
+          const impArgs = ["--vault", vaultDir, "import", "--all", "--agents", selectedHosts.join(","), "--consent"];
+          if (opts.yes && !opts.importMode) impArgs.push("--if-not-revoked");
           if (importMode === "distill") {
             impArgs.push("--distill", "--distill-max", String(distillMax));
             if (modelMode === "cli" && pinnedCli) impArgs.push("--cli", pinnedCli);
@@ -1552,41 +1713,32 @@ export async function runInstaller(opts, env = process.env) {
             onStderr: (line) => progress.detail(line, true),
           });
           importResult = finishImportStep(imp, 5, totalSteps, t.stepImport, progress);
+          const revoked = importResult.import === "off" && importResult.reason === "revoked";
+          if (imp.status !== 0 || (importResult.import !== "done" && !revoked)) {
+            throw new Error("Session import incomplete; check the import log");
+          }
         }
 
         // [6] Index rebuild
         progress.start(6, totalSteps, t.stepRebuild);
-        const rebArgs = isRust
-          ? ["--vault", vaultDir, "recall", "--rebuild"]
-          : fs.existsSync(engine.recallScript)
-            ? [engine.recallScript, "--vault", vaultDir, "--rebuild"]
-            : null;
-        if (!rebArgs) {
-          progress.warn(6, totalSteps, t.stepRebuild, "skipped (recall_index.py missing)");
-        } else {
-          const reb = await runCommandStreaming(engine.bin, rebArgs, {
-            env: { ...childEnv, LMEMORY_NO_QUERY_LOG: "1" },
-            timeoutMs: isRust ? 120_000 : 180_000,
-            onProgress: (msg) => progress.detail(msg),
-            onStderr: (line) => progress.detail(line, true),
-          });
-          if (reb.status === 0) progress.done(6, totalSteps, t.stepRebuild);
-          else progress.warn(6, totalSteps, t.stepRebuild, `exit ${reb.status}`);
-        }
+        const reb = await runCommandStreaming(engine.bin, ["--vault", vaultDir, "recall", "--rebuild"], {
+          env: { ...childEnv, LMEMORY_NO_QUERY_LOG: "1" },
+          timeoutMs: 120_000,
+          onProgress: (msg) => progress.detail(msg),
+          onStderr: (line) => progress.detail(line, true),
+        });
+        if (reb.status === 0) progress.done(6, totalSteps, t.stepRebuild);
+        else progress.warn(6, totalSteps, t.stepRebuild, `exit ${reb.status}`);
 
         // [7] Doctor health check
         progress.start(7, totalSteps, t.stepDoctor);
-        if (isRust) {
-          const doc = await runCommandStreaming(engine.bin, ["--vault", vaultDir, "doctor"], {
-            env: { ...childEnv, LMEMORY_NO_QUERY_LOG: "1" },
-            timeoutMs: 60_000,
-            onProgress: (msg) => progress.detail(msg),
-          });
-          doctorOutput = (doc.stdout || "").trim();
-          progress.done(7, totalSteps, t.stepDoctor);
-        } else {
-          progress.warn(7, totalSteps, t.stepDoctor, "skipped (python fallback)");
-        }
+        const doc = await runCommandStreaming(engine.bin, ["--vault", vaultDir, "doctor"], {
+          env: { ...childEnv, LMEMORY_NO_QUERY_LOG: "1" },
+          timeoutMs: 60_000,
+          onProgress: (msg) => progress.detail(msg),
+        });
+        doctorOutput = (doc.stdout || "").trim();
+        progress.done(7, totalSteps, t.stepDoctor, doc.status === 0 ? "" : `diagnostic exit ${doc.status}`);
       }
 
       progress.stop();
@@ -1625,6 +1777,7 @@ USAGE:
 
 OPTIONS:
   --apps <list>        Comma-separated agents: pi,codex,antigravity,claude,cursor
+  --shared             Install or repair the macOS shared MCP service for Pi
   --vault <path>       Override memory vault path (default: keep the existing vault; fresh installs create <first-tool-root>/lmemory)
   --import <mode>      all | distill | none (default: interactive prompt, or 'all' with --yes)
   --distill-max <N>    Max recent sessions to distill on init (0 = unlimited, default: 10)

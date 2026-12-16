@@ -1,4 +1,4 @@
-use crate::config::{atomic_write, env_flag_on, expand_tilde, vault_settings};
+use crate::config::{atomic_write, expand_tilde, vault_settings};
 use crate::markdown::{first_heading, split_frontmatter};
 use crate::zones;
 use chrono::Utc;
@@ -18,18 +18,35 @@ static SCRIPT_STYLE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<script\b[^
 #[derive(Debug, Clone, Default)]
 pub struct KbConfig { pub declared: Vec<String>, pub mine: Vec<String> }
 
+fn clean_path(raw: &str) -> String {
+    raw.trim().replace('\\', "/").split('/').filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>().join("/")
+}
+
 pub fn load_kb_config(vault: &Path) -> KbConfig {
+    read_kb_config(vault).unwrap_or_else(|e| {
+        eprintln!("cannot read {KB_FILE}: {e}");
+        KbConfig::default()
+    })
+}
+
+pub(crate) fn read_kb_config(vault: &Path) -> std::io::Result<KbConfig> {
     let mut cfg = KbConfig::default();
-    for s in fs::read_to_string(vault.join(KB_FILE)).unwrap_or_default().lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+    let raw = match fs::read_to_string(vault.join(KB_FILE)) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(cfg),
+        Err(e) => return Err(e),
+    };
+    for s in raw.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
         if let Some(m) = s.strip_prefix('!') {
-            let c = m.trim().replace('\\', "/").trim_matches('/').to_string();
+            let c = clean_path(m);
             if !c.is_empty() && !cfg.mine.contains(&c) { cfg.mine.push(c); }
         } else {
-            let c = s.replace('\\', "/").trim_matches('/').to_string();
+            let c = clean_path(s);
             if !c.is_empty() && !cfg.declared.contains(&c) { cfg.declared.push(c); }
         }
     }
-    cfg
+    Ok(cfg)
 }
 
 pub fn save_kb_config(vault: &Path, cfg: &KbConfig) -> std::io::Result<()> {
@@ -49,12 +66,13 @@ pub fn kb_auto_on(vault: &Path) -> bool {
 }
 fn path_matches_prefix(rel: &str, pfx: &str) -> bool { rel == pfx || rel.starts_with(&format!("{pfx}/")) }
 pub fn is_marked_mine(cfg: &KbConfig, rel: &str) -> bool { cfg.mine.iter().any(|m| path_matches_prefix(rel, m)) }
+pub(crate) fn is_declared(cfg: &KbConfig, rel: &str) -> bool { cfg.declared.iter().any(|d| path_matches_prefix(rel, d)) }
 
 pub fn classify_page(_vault: &Path, cfg: &KbConfig, auto_on: bool, rel: &str, canon_rel: &str, meta: &BTreeMap<String, String>, body: &str) -> (String, String, f64, String) {
     let src_url = ["source_url", "url", "link", "original", "source_file", "来源", "原文", "source"].iter()
         .filter_map(|k| meta.get(*k).map(|v| v.trim())).find(|v| !v.is_empty() && !matches!(*v, "lmemory-import" | "krouter-import" | "lmemory-mcp" | "lmemory-correct" | "lmemory-learn" | "lmemory-skills" | "lmemory-capture" | "lmemory-hook" | "lmemory-claude-mem"))
         .map(String::from).unwrap_or_default();
-    if cfg.declared.iter().any(|d| path_matches_prefix(rel, d)) { return ("declared".into(), "declared".into(), 1.0, src_url); }
+    if is_declared(cfg, rel) { return ("declared".into(), "declared".into(), 1.0, src_url); }
     if rel.starts_with("Clippings/") || canon_rel.starts_with("Clippings/") { return ("clippings".into(), "clippings".into(), 1.0, src_url); }
     if is_marked_mine(cfg, rel) || !auto_on { return (String::new(), String::new(), 0.0, src_url); }
     let dt = meta.get("type").map(String::as_str);
@@ -70,7 +88,7 @@ pub fn classify_page(_vault: &Path, cfg: &KbConfig, auto_on: bool, rel: &str, ca
 }
 
 pub fn is_kb_rel(vault: &Path, rel: &str) -> bool {
-    let cfg = load_kb_config(vault);
+    let Ok(cfg) = read_kb_config(vault) else { return true; };
     if cfg.declared.iter().any(|d| path_matches_prefix(rel, d)) || rel.starts_with("Clippings/") { return true; }
     fs::read_to_string(vault.join(rel)).ok().is_some_and(|txt| {
         let (m, b) = split_frontmatter(&txt);
@@ -121,8 +139,18 @@ pub fn cli_kb(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         else { rest.push(args[i].clone()); i += 1; }
     }
     let Some(v) = vault.or_else(|| crate::config::vault_path(None)) else { eprintln!("set LMEMORY_VAULT or pass --vault"); return 2; };
-    let (sub, mut cfg) = (rest.first().map(String::as_str).unwrap_or("list"), load_kb_config(&v));
-    let clean_f = |f: &str| f.replace('\\', "/").trim_matches('/').to_string();
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    let _lock = if matches!(sub, "add" | "remove" | "mine" | "unmine" | "import") {
+        if v.join(KB_FILE).is_symlink() { eprintln!("Cannot update linked {KB_FILE}"); return 1; }
+        match crate::config::acquire_vault_lock(&v) {
+            Ok(lock) => Some(lock),
+            Err(e) => { eprintln!("cannot lock vault: {e}"); return 1; }
+        }
+    } else { None };
+    let mut cfg = match read_kb_config(&v) {
+        Ok(cfg) => cfg,
+        Err(e) => { eprintln!("cannot read {KB_FILE}: {e}"); return 1; }
+    };
     match sub {
         "list" => {
             if cfg.declared.is_empty() { println!("no knowledge-base folders declared ({KB_FILE})"); }
@@ -132,20 +160,25 @@ pub fn cli_kb(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             } }
             0
         }
-        "add" => {
-            if rest.len() < 2 { eprintln!("usage: lmemory kb add <folder...>"); return 2; }
+        "add" | "remove" | "mine" | "unmine" => {
+            if rest.len() < 2 { eprintln!("usage: lmemory kb {sub} <path...>"); return 2; }
+            let mut changes = Vec::new();
             for f in &rest[1..] {
-                let c = clean_f(f);
+                let c = clean_path(f);
+                if c.is_empty() || c.contains(['\r','\n']) || c.starts_with(['!', '#']) { eprintln!("invalid path: {f}"); return 2; }
                 let Ok(p) = zones::normalize_inside_vault(&v, &c) else { eprintln!("invalid folder: {f}"); return 2; };
-                if !p.is_dir() { eprintln!("folder not found in vault: {c}"); return 1; }
-                if !cfg.declared.contains(&c) { cfg.declared.push(c.clone()); }
-                println!("added: {c}");
+                if sub == "add" && !p.is_dir() { eprintln!("folder not found in vault: {c}"); return 1; }
+                let entries = if matches!(sub, "mine" | "unmine") { &mut cfg.mine } else { &mut cfg.declared };
+                if matches!(sub, "add" | "mine") {
+                    if !entries.contains(&c) { entries.push(c.clone()); }
+                } else { entries.retain(|x| x != &c); }
+                changes.push(c);
             }
-            let _ = save_kb_config(&v, &cfg); 0
+            if let Err(e) = save_kb_config(&v, &cfg) { eprintln!("cannot save {KB_FILE}: {e}"); return 1; }
+            let action = match sub { "add" => "added", "remove" => "removed", "mine" => "marked mine", _ => "unmarked mine" };
+            for c in changes { println!("{action}: {c}"); }
+            0
         }
-        "remove" => { for f in &rest[1..] { let c = clean_f(f); cfg.declared.retain(|x| x != &c); println!("removed: {c}"); } let _ = save_kb_config(&v, &cfg); 0 }
-        "mine" => { for f in &rest[1..] { let c = clean_f(f); if !cfg.mine.contains(&c) { cfg.mine.push(c.clone()); } println!("marked mine: {c}"); } let _ = save_kb_config(&v, &cfg); 0 }
-        "unmine" => { for f in &rest[1..] { let c = clean_f(f); cfg.mine.retain(|x| x != &c); println!("unmarked mine: {c}"); } let _ = save_kb_config(&v, &cfg); 0 }
         "suggest" => {
             let sugs = suggest_folders(&v, 10);
             if sugs.is_empty() { println!("suggestions: none"); }
@@ -155,35 +188,67 @@ pub fn cli_kb(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         "import" => {
             let (mut dest_f, mut force, mut files, mut j) = (zones::real(&v, "03 资料与证据/导入资料"), false, Vec::new(), 1);
             while j < rest.len() {
-                match rest[j].as_str() { "--to" if j + 1 < rest.len() => { dest_f = clean_f(&rest[j + 1]); j += 2; } "--force" => { force = true; j += 1; } o => { files.push(expand_tilde(o)); j += 1; } }
+                match rest[j].as_str() { "--to" if j + 1 < rest.len() => { dest_f = clean_path(&rest[j + 1]); j += 2; } "--force" => { force = true; j += 1; } o => { files.push(expand_tilde(o)); j += 1; } }
             }
             if files.is_empty() { eprintln!("usage: lmemory kb import <files...> [--to FOLDER] [--force]"); return 2; }
             let Ok(out_dir) = zones::normalize_inside_vault(&v, &dest_f) else { eprintln!("target folder escapes vault: {dest_f}"); return 2; };
-            let _ = fs::create_dir_all(&out_dir);
+            if dest_f.is_empty() || dest_f.contains(['\r','\n']) || dest_f.starts_with(['!', '#']) { eprintln!("invalid destination"); return 2; }
+            let Some(parent) = out_dir.ancestors().find(|p| p.exists() || p.is_symlink()) else { return 1; };
+            if !parent.canonicalize().ok().zip(v.canonicalize().ok()).is_some_and(|(dir, root)| dir.starts_with(root)) {
+                eprintln!("destination outside vault: {dest_f}"); return 2;
+            }
+            if let Err(e) = fs::create_dir_all(&out_dir) { eprintln!("{}: {e}", out_dir.display()); return 1; }
+            let mut skipped = false;
             for src in files {
                 if !src.is_file() { eprintln!("file not found: {}", src.display()); return 1; }
                 let (ext, stem) = (src.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase(), src.file_stem().and_then(|s| s.to_str()).unwrap_or("imported"));
                 let dst = out_dir.join(format!("{stem}.md"));
-                if dst.exists() && !force { eprintln!("already exists (pass --force): {}", dst.display()); continue; }
+                if dst.is_symlink() || (dst.exists() && !dst.is_file()) {
+                    eprintln!("not a regular destination: {}", dst.display()); return 1;
+                }
+                if dst.exists() && !force { eprintln!("already exists (pass --force): {}", dst.display()); skipped = true; continue; }
                 let (body, tool) = match ext.as_str() {
-                    "md" | "txt" => (fs::read_to_string(&src).unwrap_or_default(), "plain"),
-                    "html" | "htm" | "xhtml" => (html_to_markdown(&fs::read_to_string(&src).unwrap_or_default()), "builtin-html"),
+                    "md" | "txt" | "html" | "htm" | "xhtml" => {
+                        let raw = match fs::read_to_string(&src) {
+                            Ok(s) => s,
+                            Err(e) => { eprintln!("cannot read {}: {e}", src.display()); return 1; }
+                        };
+                        if matches!(ext.as_str(), "md" | "txt") { (raw, "plain") } else { (html_to_markdown(&raw), "builtin-html") }
+                    }
                     _ => {
                         let ss = src.to_string_lossy().into_owned();
                         let Some(pair) = [("markitdown", vec![ss.clone()]), ("pandoc", vec!["-t".into(), "gfm".into(), ss.clone()]), ("pdftotext", vec![ss, "-".into()])]
-                            .into_iter().find_map(|(b, a)| Command::new(b).args(&a).output().ok().filter(|o| o.status.success()).map(|o| (String::from_utf8_lossy(&o.stdout).into_owned(), b)))
+                            .into_iter().find_map(|(b, a)| Command::new(b).args(&a).output().ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| (s, b)))
                         else { eprintln!("no converter (markitdown/pandoc/pdftotext) for {}", src.display()); return 1; };
                         pair
                     }
                 };
+                if body.trim().is_empty() { eprintln!("no usable text in {}", src.display()); return 1; }
                 let h = first_heading(&body);
                 let title = if h.is_empty() { stem } else { &h };
-                let _ = atomic_write(&dst, format!("---\ntitle: \"{}\"\ntype: imported\nstatus: active\nsource_file: \"{}\"\nimported_at: {}\nimported_with: {tool}\n---\n\n{}\n", title.replace('"', "'"), src.display(), Utc::now().format("%Y-%m-%d"), body.trim()).as_bytes());
+                let registering = !cfg.declared.contains(&dest_f);
+                let previous = if registering {
+                    match fs::read(v.join(KB_FILE)) {
+                        Ok(bytes) => Some(bytes),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => { eprintln!("cannot read {KB_FILE}: {e}"); return 1; }
+                    }
+                } else { None };
+                if registering {
+                    cfg.declared.push(dest_f.clone());
+                    if let Err(e) = save_kb_config(&v, &cfg) { eprintln!("cannot save {KB_FILE}: {e}"); return 1; }
+                }
+                if let Err(e) = atomic_write(&dst, format!("---\ntitle: \"{}\"\ntype: imported\nstatus: active\nsource_file: \"{}\"\nimported_at: {}\nimported_with: {tool}\n---\n\n{}\n", title.replace('"', "'"), src.display(), Utc::now().format("%Y-%m-%d"), body.trim()).as_bytes()) {
+                    if registering {
+                        let path = v.join(KB_FILE);
+                        let restored = match previous { Some(raw) => atomic_write(&path, &raw), None => fs::remove_file(&path) };
+                        if let Err(err) = restored { eprintln!("cannot restore {KB_FILE}: {err}"); }
+                    }
+                    eprintln!("cannot write {}: {e}", dst.display()); return 1;
+                }
                 println!("imported: {dest_f}/{stem}.md");
             }
-            if !cfg.declared.contains(&dest_f) { cfg.declared.push(dest_f); let _ = save_kb_config(&v, &cfg); }
-            let _ = env_flag_on("LMEMORY_KB_AUTO", true);
-            0
+            i32::from(skipped)
         }
         o => { eprintln!("unknown kb subcommand: {o}"); 2 }
     }

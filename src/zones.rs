@@ -59,33 +59,24 @@ impl ZoneTable {
         Self { lang, pairs }
     }
 
-    pub fn real(&self, default_rel: &str) -> String {
-        let clean = trim_rel(default_rel);
-        if clean.is_empty() { return String::new(); }
-        let mut sorted = self.pairs.clone();
-        sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        for (src, dst) in sorted {
-            if clean == src { return dst; }
-            if let Some(rest) = clean.strip_prefix(&(src + "/")) {
-                return format!("{dst}/{rest}");
+    fn translate(&self, rel: &str, reverse: bool) -> String {
+        let clean = trim_rel(rel);
+        // Longest directory prefix wins. Keep the first declaration on equal lengths.
+        let mut best = None;
+        let mut longest = 0;
+        for (a, b) in &self.pairs {
+            let (from, to) = if reverse { (b, a) } else { (a, b) };
+            if from.len() <= longest { continue; }
+            if let Some(rest) = clean.strip_prefix(from).filter(|s| s.is_empty() || s.starts_with('/')) {
+                best = Some((to, rest));
+                longest = from.len();
             }
         }
-        clean
+        best.map(|(to, rest)| format!("{to}{rest}")).unwrap_or(clean)
     }
 
-    pub fn canon(&self, vault_rel: &str) -> String {
-        let clean = trim_rel(vault_rel);
-        if clean.is_empty() { return String::new(); }
-        let mut sorted = self.pairs.clone();
-        sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
-        for (src, dst) in sorted {
-            if clean == dst { return src; }
-            if let Some(rest) = clean.strip_prefix(&(dst + "/")) {
-                return format!("{src}/{rest}");
-            }
-        }
-        clean
-    }
+    pub fn real(&self, rel: &str) -> String { self.translate(rel, false) }
+    pub fn canon(&self, rel: &str) -> String { self.translate(rel, true) }
 }
 
 pub fn lang(vault: &Path) -> String { ZoneTable::load(vault).lang }

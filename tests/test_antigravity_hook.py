@@ -247,6 +247,68 @@ class TestAntigravityHook(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(buf.getvalue()), {})
             self.assertTrue(popen.called)
+            cmd = popen.call_args.args[0]
+            self.assertEqual(cmd[1:], ["agy-hook", "import-bg", str(tpath), "c-stop", "", "stop"])
+
+    def test_agy_hook_stop_throttles_and_singleflights_on_real_binary(self):
+        import fcntl
+        import hashlib
+        import subprocess
+
+        rbin = os.environ.get("LMEMORY_RUST_BIN") or str(REPO / "target" / "debug" / "lmemory")
+        if not Path(rbin).is_file():
+            self.skipTest(f"debug binary not built yet: {rbin}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault = root / "vault"
+            (vault / "05 时间日志/会话摘录").mkdir(parents=True)
+            state = root / "state"
+            state.mkdir()
+            (state / "import.json").write_text(json.dumps({"consent": True, "distill": True}), encoding="utf-8")
+            tpath = root / "transcript.jsonl"
+            rows = [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "查看一下项目目录结构"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "项目根目录包含 src 与 tests 两个文件夹。"},
+            ]
+            tpath.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+            # Clear anti-capture env flags and avoid /tmp or /var/folders cwd so real capture runs in isolated vault.
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("LMEMORY_NO_QUERY_LOG", "LMEMORY_NO_CAPTURE", "ZEROGROK_CHILD_RUN", "LMEMORY_IN_DISTILL")
+            }
+            env.update({
+                "HOME": str(root),
+                "LMEMORY_VAULT": str(vault),
+                "OBSIDIAN_VAULT": str(vault),
+                "LMEMORY_STATE_DIR": str(state),
+                "LMEMORY_CACHE_DIR": str(root / "cache"),
+                "LMEMORY_EMBED": "0",
+                "LMEMORY_AUTO_SKILL_SYNC": "0",
+            })
+            # 1) Holding the per-conversation lock must make stop trigger exit immediately (non-blocking singleflight).
+            cid = "conv-stop-singleflight"
+            lock_hash = hashlib.sha256(cid.encode("utf-8")).hexdigest()[:16]
+            lock_file = state / "locks" / f"agy-import-{lock_hash}.lock"
+            lock_file.parent.mkdir(parents=True, exist_ok=True)
+            with lock_file.open("a+") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                res_busy = subprocess.run(
+                    [rbin, "--vault", str(vault), "agy-hook", "import-bg", str(tpath), cid, "", "stop"],
+                    env=env, capture_output=True, text=True, timeout=5,
+                )
+            self.assertEqual(res_busy.returncode, 0)
+            self.assertEqual(list((vault / "05 时间日志/会话摘录").glob("*.md")), [])
+
+            # 2) Once unlocked, a 1-turn ordinary stop syncs locally without calling any LLM reflection.
+            res_ok = subprocess.run(
+                [rbin, "--vault", str(vault), "agy-hook", "import-bg", str(tpath), cid, "", "stop"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res_ok.returncode, 0)
+            excerpts = list((vault / "05 时间日志/会话摘录").glob("*.md"))
+            self.assertEqual(len(excerpts), 1)
+            self.assertIn("查看一下项目目录结构", excerpts[0].read_text(encoding="utf-8"))
+            self.assertEqual(list(state.glob("agy-reflect-*.json")), [])
 
 
 if __name__ == "__main__":

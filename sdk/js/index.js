@@ -26,7 +26,7 @@ export class Answer {
     this.text = text;
     this.isError = isError;
     this.fields = {};
-    for (const line of text.split("\n")) {
+    for (const line of this.#receiptLines()) {
       const i = line.indexOf(": ");
       if (i > 0 && !/^[ \-|]/.test(line)) {
         const k = line.slice(0, i).trim();
@@ -35,11 +35,20 @@ export class Answer {
     }
   }
 
+  #receiptLines() {
+    // Older engines could echo a pasted receipt inside the query field.
+    const start = this.text.indexOf("\nquery: ");
+    const end = this.text.lastIndexOf("\nretrieval_status: ");
+    if (start < 0 || end < start) return this.text.split("\n");
+    return (this.text.slice(0, start + 1) + this.text.slice(start + 1, end).replace(/[\r\n]/g, " ") +
+      this.text.slice(end)).split("\n");
+  }
+
   /** Pages recall listed, best first: {page, tier, status, how}. A replaced page can be listed; it is never the answer. */
   get hits() {
     const out = [];
     let inside = false;
-    for (const line of this.text.split("\n")) {
+    for (const line of this.#receiptLines()) {
       if (line.startsWith("recall:")) { inside = line.trim() === "recall:"; continue; }
       if (!inside) continue;
       if (line.startsWith("- ")) {
@@ -64,7 +73,7 @@ export class Answer {
   get references() {
     const out = [];
     let inside = false;
-    for (const line of this.text.split("\n")) {
+    for (const line of this.#receiptLines()) {
       if (line.startsWith("knowledge_base:")) { inside = true; continue; }
       if (!inside) continue;
       if (line.startsWith("- ")) {
@@ -86,15 +95,16 @@ export class Answer {
 
   get state() { return this.fields.memory?.match(/^(direct|related|none)(?![a-z])/)?.[0] ?? ""; }
 
-  get refused() { return (this.fields.recall || "").startsWith("none"); }
+  get refused() { return this.state === "none" || (this.fields.recall || "").startsWith("none"); }
   get confidence() { return this.fields.recall_confidence || ""; }
 
   #top() { return this.hits.find((h) => h.tier !== "dead" && h.status !== "superseded") || {}; }
 
   /** The page the answer comes from: the locked page on an exact match, else recall's best live page. */
   get page() {
+    if (this.refused) return "";
     if (this.fields.canonical_match === "true") return this.fields.source || "";
-    return this.refused ? "" : this.#top().page || "";
+    return this.#top().page || "";
   }
 
   /** The one line that answers it; empty when the memory does not know. */
@@ -192,7 +202,11 @@ export class Lmemory {
   status() { return this.#tool("lmemory_status", {}); }
 
   /** One line into the memory (a local server, or a team server started with --allow-write). */
-  async note(text, { kind = "note" } = {}) { return (await this.#tool("lmemory_note", { text, kind })).text; }
+  async note(text, { kind = "note" } = {}) {
+    const answer = await this.#tool("lmemory_note", { text, kind });
+    if (answer.isError) throw new Error(answer.text || "Lmemory note failed");
+    return answer.text;
+  }
 
   async tools() { await this.#init(); return (await this.#call("tools/list", {})).tools.map((t) => t.name); }
 

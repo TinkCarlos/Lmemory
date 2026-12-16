@@ -50,6 +50,15 @@ said() {
   [ "$DRY" -eq 1 ] || printf '%s\n' "$*"
 }
 
+# Detach verified Python, native and shared clients before removing their launchers.
+if [ "${LMEMORY_NO_MCP:-0}" != 1 ]; then
+  if [ "$DRY" -eq 1 ]; then
+    python3 "$ROOT/scripts/bootstrap.py" --unregister-mcp --dry-run
+  else
+    python3 "$ROOT/scripts/bootstrap.py" --unregister-mcp
+  fi
+fi
+
 # 1. timer
 case "$(uname -s)" in
   Darwin)
@@ -118,25 +127,6 @@ if [ -n "$LEGACY_DST" ] && { [ -L "$LEGACY_DST" ] || [ -f "$LEGACY_DST/scripts/r
   said "removed: $LEGACY_DST"
 fi
 
-# 3b. MCP registrations and the recorded vault path (only ours: the server must be Lmemory's mcp_server.py)
-if [ "${LMEMORY_NO_MCP:-0}" != 1 ]; then
-  if command -v claude >/dev/null 2>&1 && claude mcp get lmemory 2>/dev/null | grep -q 'mcp_server.py'; then
-    run claude mcp remove --scope user lmemory >/dev/null 2>&1 || true
-    said "removed: MCP server lmemory (claude)"
-  fi
-  if command -v codex >/dev/null 2>&1 && codex mcp get lmemory 2>/dev/null | grep -q 'mcp_server.py'; then
-    run codex mcp remove lmemory >/dev/null 2>&1 || true
-    said "removed: MCP server lmemory (codex)"
-  fi
-  # The Claude Code plugin (its session hooks would keep firing) and the marketplace the installer added from a folder
-  # on this machine; desktop apps and editors the installer wired (Claude Desktop, Cursor, VS Code, Copilot CLI,
-  # Gemini CLI, Kiro, Zed, Cline): drop only our lmemory entry (the one pointing at mcp_server.py), keep the rest
-  if [ "$DRY" -eq 1 ]; then
-    python3 "$ROOT/scripts/bootstrap.py" --unregister-mcp --dry-run || true
-  else
-    python3 "$ROOT/scripts/bootstrap.py" --unregister-mcp || true
-  fi
-fi
 if [ -f "$VAULT_FILE" ]; then run rm -f "$VAULT_FILE"; said "removed: $VAULT_FILE"; fi
 
 # 4. rebuildable state

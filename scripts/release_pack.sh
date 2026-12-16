@@ -1,6 +1,6 @@
 #!/bin/sh
 # The release assets, exactly as .github/workflows/release.yml attaches them, built into OUT (default: dist-release/):
-#   dsh-lmemory-<version>.tgz, bootstrap.sh, bootstrap.ps1, Lmemory.mcpb (the Claude Desktop extension), SHA256SUMS
+#   dsh-lmemory-<version>.tgz, native engine archives, bootstrap.sh, bootstrap.ps1, Lmemory.mcpb, SHA256SUMS
 # Then checks them: every release asset README.md / README.zh.md / docs link to is here, SHA256SUMS covers them, and
 # the package holds what a release install runs (the router, the installer, the plugin, `lmemory` from sdk/, both
 # templates, the English layout). Run it locally before tagging; the workflow runs the same script.
@@ -14,14 +14,26 @@ OUT=$(CDPATH= cd -- "$OUT" && pwd)
 cd "$ROOT"
 VER=$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')
 rm -f "$OUT/dsh-lmemory-$VER.tgz" "$OUT/SHA256SUMS"
+LOCAL_TARGET=""
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${GITHUB_JOB:-}" = pack ]; then
+  python3 scripts/pack_native.py "$OUT" --reuse
+else
+  python3 scripts/pack_native.py "$OUT"
+  LOCAL_TARGET=$(python3 -c 'from scripts.pack_native import native_target; print(native_target())')
+fi
 npm pack --silent --pack-destination "$OUT" >/dev/null
 cp scripts/bootstrap.sh scripts/bootstrap.ps1 "$OUT/"   # 一行安装从 releases/latest/download/ 取这两个，不取 main 上的
 python3 scripts/build_mcpb.py --out "$OUT/Lmemory.mcpb" >/dev/null   # Claude Desktop 的一键扩展包
 cd "$OUT"
-if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum "dsh-lmemory-$VER.tgz" bootstrap.sh bootstrap.ps1 Lmemory.mcpb > SHA256SUMS
+if [ -n "${LOCAL_TARGET:-}" ]; then
+  set -- "lmemory-v$VER-$LOCAL_TARGET.tar.gz"
 else
-  shasum -a 256 "dsh-lmemory-$VER.tgz" bootstrap.sh bootstrap.ps1 Lmemory.mcpb > SHA256SUMS
+  set -- lmemory-v"$VER"-*.tar.gz
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum "dsh-lmemory-$VER.tgz" "$@" bootstrap.sh bootstrap.ps1 Lmemory.mcpb > SHA256SUMS
+else
+  shasum -a 256 "dsh-lmemory-$VER.tgz" "$@" bootstrap.sh bootstrap.ps1 Lmemory.mcpb > SHA256SUMS
 fi
 cat SHA256SUMS
 
@@ -38,7 +50,8 @@ done
 # 发布包里要有一行安装真正会跑的东西
 LIST=$(python3 -c 'import sys, tarfile; print("\n".join(tarfile.open(sys.argv[1]).getnames()))' "dsh-lmemory-$VER.tgz")  # bsdtar 会转义中文名
 for need in package/bin/lmemory-install.mjs package/scripts/bootstrap.py package/scripts/install.sh package/scripts/uninstall.sh package/scripts/lmemory package/scripts/lmemory_run.py \
-            package/extras/antigravity/lmemory-agy.py \
+            package/scripts/host_config.py package/extras/shared-mcp/install.py package/extras/shared-mcp/shared.py \
+            package/extras/antigravity/install_t3.py package/extras/antigravity/lmemory-agy.py \
             package/skill/lmemory/scripts/route_knowledge.sh package/skill/lmemory/scripts/mcp_server.py \
             package/skill/lmemory/scripts/zones_en.psv package/sdk/lmemory/cli.py package/sdk/lmemory/doctor.py \
             package/skill/lmemory/scripts/associate.py package/skill/lmemory/scripts/cocite.py \
@@ -55,7 +68,7 @@ for need in package/bin/lmemory-install.mjs package/scripts/bootstrap.py package
             package/template/Agent第二大脑.md package/template-zh/Agent第二大脑.md; do
   printf '%s\n' "$LIST" | grep -qx "$need" || { printf '%s\n' "FAIL the package has no $need" >&2; fail=1; }
 done
-# 扩展包：照 MCPB 清单规范查结构，再解开真启动一次、走一遍 MCP 握手和查询
-python3 "$ROOT/scripts/build_mcpb.py" --check "$OUT/Lmemory.mcpb" || fail=1
+# Serve the exact attachments locally and test clean installations without an injected engine.
+python3 "$ROOT/scripts/install_smoke.py" "$OUT" --tag "v$VER" || fail=1
 [ "$fail" -eq 0 ] || exit 1
 printf '%s\n' "release assets OK in $OUT (version $VER)"

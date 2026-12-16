@@ -12,19 +12,17 @@ where data goes and how to report a problem.
 | Data | Where it goes | When |
 |---|---|---|
 | Router queries and answers | Nowhere: a local SQLite cache under `~/.cache/lmemory/` and a local query log under `~/.local/state/lmemory/` | Every query |
-| Yesterday's logs and sessions | The model lane you chose (a logged-in AI coding CLI, or an API key) | The nightly job, only if you turned it on |
-| Your past Claude Code / Codex / Cursor agent sessions (questions and closing answers, redacted) | Pages in your vault, on this machine | At install and nightly, only after you said yes to the import (`import_sessions.py --consent`; `--revoke` stops it) |
-| The same session excerpts | The model lane, to write "what was decided" | Only if you also said yes to distilling; the install says how many characters first |
+| Your agent session excerpts (original text by default) | Pages in your local vault | Automatic capture/import runs only after capture consent (`lmemory import --consent`; `--revoke` stops it) |
+| Session excerpts used for reflection or daily sealing | The configured model lane, with recognized credentials masked | Automatic processing needs separate distillation consent (`lmemory import --consent --distill`). A manual import can request distillation explicitly with `--distill` |
 | claude-mem's memory (`~/.claude-mem/claude-mem.db`, opened read-only) | Pages in your vault, on this machine | Only after you said yes (`import_claude_mem.py --consent`); nightly after that |
 | One project's claude-mem decisions | The model lane, to sort what is still in force | Only with distilling on |
 | This repository's recent distilled decisions, corrections first | The new Claude Code session's context (plugin `SessionStart` hook): up to 8 lines, each with its page. Only pages whose recorded repository path is this one; a folder name never matches | Only with the plugin, and after you said yes to importing; `LMEMORY_INJECT=0` turns it off |
 | Rule and topic pages, topic excerpts, unanswered queries (with, for each, up to 4 candidate pages' first 600 characters, redacted; never secret pages or `03 资料与证据`) | The same model lane | The nightly job, only if you turned it on |
 | The whole vault, `.git` included, encrypted (AES-256, HMAC, test-restored) | The backup folders you named (`LMEMORY_BACKUP_DIR`), and from there wherever their sync client takes it. The passphrase stays in the keys file and is never inside an archive | Nightly, only after `backup.py init --dir` |
 | API keys | `~/.dsh-lmemory-keys.env` (mode 600). Never the vault, never a prompt, never printed | — |
-| Pages named or marked as secret (凭据 / 密钥 / 钥匙 / credential / secret / password, or `secret: true`) | Nowhere: never sent, never quoted | — |
+| Pages named or marked as secret (凭据 / 密钥 / 钥匙 / credential / secret / password, or `secret: true`) | Excluded from model prompts; local retrieval remains cleartext by default | — |
 
-`extras/host-daily-evolution/run.sh --dry-run` lists what the next nightly run would send, with token estimates,
-and sends nothing. The one-line install asks before it installs the nightly job; without a yes it is not installed.
+`extras/host-daily-evolution/run.sh --dry-run` estimates nightly inputs and writes without probing model providers, migrating keys, or updating the vault, state or persistent index. Retrieval estimates use only an in-memory lexical index. Automatic capture and nightly upkeep do not send material to a separately configured remote embedding endpoint. The one-line install asks before it installs the nightly job; without a yes it is not installed.
 
 **What the nightly writer can see.** It depends on the lane, and the install prompt says which one you are choosing:
 
@@ -70,7 +68,7 @@ the same keychain login and spends its single-use refresh token.
 The one-line install downloads a tagged release, never `main`, and checks the package's SHA-256 against the release's
 `SHA256SUMS` before unpacking (releases from v0.11.2 on; older tags fall back to the source archive and say so).
 `LMEMORY_TAG=vX.Y.Z` pins one release. If the release has a checksum file, a failed download or a mismatch stops the
-install; a release without one installs only with `LMEMORY_ALLOW_UNVERIFIED=1`.
+install; a release without one installs only with `LMEMORY_ALLOW_UNVERIFIED=1`. Native engine downloads are separately matched to the platform and checked against `SHA256SUMS` before the executable is used; there is no unverified fallback for the engine.
 
 What the checksum does and does not prove: it is published in the same release as the package, so it catches a
 corrupted or truncated download, not a compromised repository or release. Releases after v1.0.3 also carry a GitHub

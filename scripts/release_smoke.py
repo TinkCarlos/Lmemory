@@ -7,8 +7,7 @@ real addresses. Any one that cannot be fetched or does not start fails the check
 What it checks, each in a throwaway HOME (nothing on this machine is installed or changed):
 
 1. Every `releases/latest/download/<file>` the READMEs link downloads.
-2. The one-line install, run the way the README says (saved to a file, then `sh` on it) with `--dry-run --no-open`:
-   it looks up the latest release, downloads the package and verifies its SHA-256 (exit 0 and "sha256 verified").
+2. The one-line installer, local npm archive and standalone MCPB start and answer over stdio without an injected engine.
 3. `bootstrap.sh` and `bootstrap.ps1` as published match the release's `SHA256SUMS`.
 4. Every `git+https://…` the READMEs give, through `uvx --from … lmemory --version` and `lmemory demo`, and through
    `pipx install …` then `lmemory --version`. With `--tag`, the version must be the tag's.
@@ -22,13 +21,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
+
+from install_smoke import clean_env, verify_assets
+from pack_native import native_target
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "TinkCarlos/Lmemory"
@@ -51,20 +51,6 @@ def rewrite(url: str, rules: list[tuple[str, str]]) -> str:
 
 def fetch(url: str, dest: Path) -> subprocess.CompletedProcess:
     return subprocess.run(["curl", "-fsSL", url, "-o", str(dest)], capture_output=True, text=True, timeout=300)
-
-
-def clean_env(home: Path, **extra: str) -> dict:
-    """A throwaway HOME, no keys, no query log, no terminal questions."""
-    env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "en_US.UTF-8",
-           "TMPDIR": str(home / "tmp"), "LMEMORY_NO_QUERY_LOG": "1", "LMEMORY_NO_PROMPT": "1",
-           "XDG_CONFIG_HOME": str(home / ".config"), "UV_CACHE_DIR": str(home / "uv-cache"),
-           "PIPX_HOME": str(home / "pipx"), "PIPX_BIN_DIR": str(home / "bin"), "UV_TOOL_DIR": str(home / "uv-tools")}
-    (home / "tmp").mkdir(parents=True, exist_ok=True)
-    for k in ("LMEMORY_RUST_BIN", "LMEMORY_EMBED"):
-        if os.environ.get(k):
-            env[k] = os.environ[k]
-    env.update(extra)
-    return env
 
 
 def main() -> int:
@@ -100,24 +86,25 @@ def main() -> int:
             pkgs = [n for n in table if n.startswith("dsh-lmemory-") and n.endswith(".tgz")]
             check(len(pkgs) == 1 and (not want or pkgs[0] == f"dsh-lmemory-{want}.tgz"),
                   f"SHA256SUMS names the package for {want or 'this release'}: {pkgs}")
-        if "Lmemory.mcpb" in got:  # Claude Desktop 扩展包：结构按 MCPB 规范，解开后真能答
-            sys.path.insert(0, str(ROOT / "scripts"))
-            import build_mcpb
-
-            problems = build_mcpb.check(got["Lmemory.mcpb"])
-            check(not problems, "Lmemory.mcpb passes the MCPB structure check and answers over MCP", "\n".join(problems))
-        # 2. 一行安装，按 README 的写法（先存成文件再 sh），只预演
-        if "bootstrap.sh" in got:
-            home = work / "home-oneline"
-            extra = {"LMEMORY_RELEASE_BASE": args.release_base} if args.release_base else {}
-            if args.tag and args.release_base:
-                extra["LMEMORY_TAG"] = args.tag
-            res = subprocess.run(["sh", str(got["bootstrap.sh"]), "--dry-run", "--no-open"], env=clean_env(home, **extra),
-                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
-            check(res.returncode == 0 and "sha256 verified" in res.stdout and "Plan:" in res.stdout,
-                  "the one-line install fetches, verifies and plans (--dry-run)", res.stdout + res.stderr)
-            if want:
-                check(f"Lmemory v{want} " in res.stdout, f"the one-line install picks v{want}", res.stdout)
+            if len(pkgs) == 1 and {"Lmemory.mcpb", "bootstrap.sh"} <= got.keys():
+                tag = args.tag or "v" + pkgs[0].removeprefix("dsh-lmemory-").removesuffix(".tgz")
+                base = args.release_base or f"https://github.com/{REPO}/releases/download/{tag}"
+                dest = work / "assets" / pkgs[0]
+                res = fetch(rewrite(f"{base}/{dest.name}", rules), dest)
+                ready = check(res.returncode == 0 and dest.is_file() and
+                              hashlib.sha256(dest.read_bytes()).hexdigest() == table[dest.name],
+                              f"download and verify {dest.name}", res.stderr)
+                native = dest.parent / f"lmemory-{tag}-{native_target()}.tar.gz"
+                res = fetch(rewrite(f"{base}/{native.name}", rules), native)
+                if check(res.returncode == 0 and native.is_file() and
+                         hashlib.sha256(native.read_bytes()).hexdigest() == table.get(native.name),
+                         f"download and verify {native.name}", res.stderr) and ready:
+                    try:
+                        verify_assets(work / "assets", base, tag, work)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                        check(False, "clean installs answer via MCP", str(exc))
+                    else:
+                        check(True, "clean installs answer via MCP")
         # 4. uvx / pipx 从 git 地址装
         gits = sorted(set(re.findall(rf"git\+https://github\.com/{re.escape(REPO)}(?:\.git)?(?:@[\w.-]+)?", text)))
         check(bool(gits), f"the READMEs give {len(gits)} git install address(es)")

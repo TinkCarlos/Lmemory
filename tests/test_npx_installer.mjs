@@ -204,7 +204,7 @@ test("non-interactive --yes auto-creates primary host vault, symlinks other host
       { env, encoding: "utf8", timeout: 60_000 }
     );
     assert.equal(res.status, 0, res.stderr || res.stdout);
-    assert.ok(res.stdout.includes("[1/7] 同步本地技能文件..."), res.stdout);
+    assert.ok(res.stdout.includes("[2/7] 同步本地技能文件..."), res.stdout);
     assert.ok(res.stdout.includes("✓ [5/7] 导入并处理历史对话"), res.stdout);
     assert.ok(res.stdout.includes("✓ [7/7] 运行环境自检"), res.stdout);
     assert.ok(res.stdout.includes('"status": "done"'), res.stdout);
@@ -387,14 +387,28 @@ test("bare reinstall reuses the existing vault: no new empty vault, no host-root
     assert.equal(fs.existsSync(path.join(home, ".gemini", "lmemory")), false);
     assert.equal(fs.existsSync(path.join(home, ".gemini", "config", "hooks.json")), false);
 
-    // an explicit --vault still wins over the existing vault
+    // A switch must also include the already registered Codex client and its hooks.
     const other = path.join(home, "other-vault");
-    const ov = spawnSync(
+    const excluded = spawnSync(
       process.execPath,
       [CLI_PATH, "--yes", "--apps", "pi", "--vault", other, "--import", "none", "--rust-bin", RUST_BIN, "--lang", "zh"],
       { env: isolatedEnv(home), encoding: "utf8", timeout: 30_000 }
     );
+    assert.notEqual(excluded.status, 0);
+    assert.equal(fs.readFileSync(vaultFile, "utf8").trim(), existing);
+    assert.equal(fs.existsSync(other), false);
+    const ov = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--yes", "--apps", "pi,codex", "--vault", other, "--import", "none", "--rust-bin", RUST_BIN, "--lang", "zh"],
+      { env: isolatedEnv(home), encoding: "utf8", timeout: 30_000 }
+    );
     assert.equal(ov.status, 0, ov.stderr || ov.stdout);
+    assert.ok(fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8").includes(JSON.stringify(other)));
+    const hooks = JSON.parse(fs.readFileSync(path.join(home, ".codex", "hooks.json"), "utf8")).hooks;
+    for (const event of ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"]) {
+      assert.equal(hooks[event].length, 1);
+      assert.ok(hooks[event][0].hooks[0].command.includes(other));
+    }
     assert.ok(fs.existsSync(path.join(other, "Agent第二大脑.md")));
     assert.equal(fs.readFileSync(vaultFile, "utf8").trim(), other);
     assert.ok(fs.existsSync(`${vaultFile}.lmemory-bak`));

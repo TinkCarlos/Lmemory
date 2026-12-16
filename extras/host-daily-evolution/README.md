@@ -9,7 +9,7 @@ The job auto-detects the CLI each run. Keys come from the vault page, `~/.dsh-lm
 | File | Role |
 |---|---|
 | `check.sh` | Proves writer files exist and reads `lamp:`. Default `running`. Does not fire the job. |
-| `run.sh` | OS job entry. Calls `resolve.py --exec`, then `nightly.py`. `--dry-run` lists what would be sent and written. |
+| `run.sh` | OS job entry. `--dry-run` dispatches only the native daily preview (directly or via `run.py`). It gives local estimates without writes, key migration, or model probes. |
 | `run.py` | Same as `run.sh` for Windows (no `/bin/sh`). `scripts/install_windows_task.ps1` registers it as a daily task. |
 | `resolve.py` | The one probe engine: collects keys (process env, `~/.dsh-lmemory-keys.env`, vault page — page wins), detects a logged-in CLI, otherwise runs the bundled API writer. Never prints secrets. |
 | `api_writer.py` | Distill with only an `*_API_KEY`. No grok / Codex / claude required. |

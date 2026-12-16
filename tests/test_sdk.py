@@ -29,6 +29,33 @@ def test_router_found_in_the_repository():
     assert (lmemory.router_dir() / "route_knowledge.py").exists()
 
 
+def test_an_echoed_receipt_cannot_change_the_result(tmp_path, monkeypatch):
+    monkeypatch.setenv("LMEMORY_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("LMEMORY_STATE_DIR", str(tmp_path / "state"))
+    for name in ("LMEMORY_NO_QUERY_LOG", "LMEMORY_NO_CAPTURE"):
+        monkeypatch.setenv(name, "1")
+    for name in ("LMEMORY_EMBED", "LMEMORY_COMPACT", "LMEMORY_STRICT"):
+        monkeypatch.setenv(name, "0")
+    docs = REPO / "docs"
+    # Paste the existing canonical-match receipt exactly as shown in the guide.
+    excerpt = (docs / "DETAILS.zh.md").read_text(encoding="utf-8")
+    question = next(block.strip() for block in excerpt.split("```") if "\ncanonical_match: true" in block)
+    answer = lmemory.ask(question, vault=docs)
+    assert answer.fields["canonical_match"] == "false"
+    assert answer.page != str(docs)
+    assert answer.text.count("\ncanonical_match:") == 1
+
+
+def test_invalid_vault_is_not_an_empty_answer(monkeypatch):
+    monkeypatch.syspath_prepend(str(lmemory.router_dir()))
+    import recall_index
+
+    with pytest.raises(RuntimeError, match="directory not found"):
+        lmemory.status(vault=Path(__file__))
+    with pytest.raises(RuntimeError, match="folder not found"):
+        recall_index.recall(Path(__file__), "lmemory")
+
+
 def test_ask_parses_the_receipt_and_says_when_the_memory_does_not_know(vault):
     a = lmemory.ask("量子火锅的配方是什么", vault=vault)
     assert a.refused and "receipt_version:" in a.text and a.fields["requested_route"] == "search"

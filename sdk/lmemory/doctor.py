@@ -9,11 +9,24 @@ def run(*args, **kwargs) -> int:
         print("lmemory Rust binary not found", file=sys.stderr)
         return 1
     argv = [rbin, "doctor"]
-    if args and args[0]:
-        if "doctor" == "doctor":
-            argv.extend(["--vault", str(args[0])])
-        else:
-            argv.extend(["--lang", str(args[0])])
-    if len(args) > 1 and args[1] and "doctor" == "demo":
-        argv.append("--keep")
+    vault_kw = kwargs.get("vault")
+    i = 0
+    while i < len(args):
+        a = str(args[i])
+        if a == "--vault" and i + 1 < len(args):
+            argv.extend(["--vault", str(args[i + 1])])
+            vault_kw = None
+            i += 2
+            continue
+        if a == "--json":
+            if "--json" not in argv:
+                argv.append("--json")
+        elif i == 0 and a and not a.startswith("-"):
+            argv.extend(["--vault", a])
+            vault_kw = None
+        i += 1
+    if vault_kw:
+        argv.extend(["--vault", str(vault_kw)])
+    if kwargs.get("as_json") and "--json" not in argv:
+        argv.append("--json")
     return subprocess.run(argv).returncode

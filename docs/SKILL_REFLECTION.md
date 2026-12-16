@@ -8,17 +8,17 @@
 
 | 层级 | 存储位置（Vault 真相源） | 适用条件 | 宿主同步产物 |
 |---|---|---|---|
-| **多步骤可执行 Skill** | `02 经验与方法/技能/`（`type: lmemory-skill`, `managed: auto`, `slug: lmemory-auto-*`） | `steps.len() >= 2`，含具体命令/排错路径/验证方式 | 活跃（`status: active`）或显式开启草稿同步时，导出为 `<dest>/lmemory-auto-<slug>/SKILL.md` |
+| **多步骤可执行 Skill** | `02 经验与方法/技能/`（`type: lmemory-skill`, `managed: auto`, `slug: lmemory-auto-*`） | `steps.len() >= 2`，含具体命令/排错路径/验证方式 | 仅全局技能在活跃或显式开启草稿同步时，导出为 `<dest>/lmemory-auto-<slug>/SKILL.md` |
 | **聚合防错规则 / 红线** | `02 经验与方法/防错规则/{通用,项目/<proj>}/`（`type: guardrail`） | 1–2 句（`<= 120` 字）工程约束或单点纠错 | 全局 `active` 规则聚合写入单个 `<dest>/lmemory-auto-global-guardrails/SKILL.md`（不按条建目录） |
 | **决策 / 事实 / 偏好 / 会话内取代** | 原会话摘录页 `05 时间日志/会话摘录/*.md` 的 `## 定了什么、改了什么（模型提炼）` | 对话内配置变更、架构选型、事实 | 供 `SessionStart` 近期决策与 `lmemory_ask` 检索使用 |
 
-活跃自动 Skill 容量上限：全局 `AUTO_SKILL_GLOBAL_CAP = 15`，单项目 `AUTO_SKILL_PROJECT_CAP = 5`；达到上限后仅以 `draft` 留库，需先合并或退役旧 Skill。
+活跃自动 Skill 容量上限：全局 `AUTO_SKILL_GLOBAL_CAP = 30`，单项目 `AUTO_SKILL_PROJECT_CAP = 12`；达到上限后仅以 `draft` 留库，需先合并或退役旧 Skill。
 
 ---
 
 ## 2. 强类型 `SkillAction` 与生命周期状态机
 
-`reflect_from_turns_llm`（`src/extract.rs`）在调用模型前会注入当前库内活跃防错规则与非死亡自动托管 Skill 摘要（`active_guardrails_context_for_prompt`、`auto_skills_context_for_prompt`），强制模型输出 JSON：
+`reflect_from_turns_llm`（`src/extract.rs`）在调用模型前会注入当前库内活跃防错规则与尚未退役或被替代的自动技能（`active_guardrails_context_for_prompt`、`auto_skills_context_for_prompt`），强制模型输出 JSON：
 
 ```json
 {
@@ -31,13 +31,17 @@
 }
 ```
 
+每段对话先对照本项目和全局的活跃技能、草稿以及本次会话已提出的变更。按触发条件、目标、操作和验收方式判断是否同一流程。按对话相关性选取最多 25 条，另用有限篇幅提供完整步骤、避坑和验证命令。已覆盖就跳过，常规执行、一次性查询、静态问答不建技能。只有新目标才新建。
+
+依赖仓库、业务规则或专用服务时选项目。换一个项目仍能原样执行的流程可选全局，例如用户级软件设置。范围不确定时选项目，无法确定项目根时跳过项目技能创建。项目技能和规则保存在库中，由对应项目的会话加载，不向仓库写文件。旧版分发到全局的项目副本在下次同步时按清单清理，库内原件保留。
+
 ### 状态流转规则（`apply_skill_actions` + `skill_lifecycle_step`）
 
-1. **`Create`**：校验 `name`、`use_when`、`steps.len() >= 2` 且不含密钥格式；同作用域按 `slug` 或近义匹配去重，命中则转为原地更新；`confidence == "high"` 且未达作用域活跃上限时直接写为 `status: active`，否则先写为 `status: draft`。
+1. **`Create`**：校验 `name`、`use_when`、`steps.len() >= 2` 且不含密钥格式；同范围按标识、触发描述及实际步骤查重。重名不能覆盖原流程，原步骤顺序完整保留时可补充缺失步骤；`confidence == "high"` 且未达作用域活跃上限时直接写为 `status: active`，否则先写为 `status: draft`。
 2. **`Draft -> Active`**：自动 Skill（`managed: auto`）在夜间/生命周期检查中被用户采纳 **1 次**（`PROMOTE_ADOPTED_AUTO = 1`；经验卡长出的传统 Skill 保持 `PROMOTE_ADOPTED = 2`）或后续反思给出 `Update { promote: true }` 即转正为 `active`。
-3. **`Update`**：按 `skill_id` 或 `slug` 匹配且要求 `managed == "auto"`；增量保留原有 `steps`/`pitfalls`/`verify_cmd` 中未重传的段落，追加新坑点与出处记录，版本号 `version + 1`。
-4. **`Merge`**：将 `drop_ids`（仅限 `managed == "auto"`）的内容并入 `keep_id` 并置 `drop_ids` 为 `status: superseded`、`superseded_by: "[[...]]"`。
-5. **`Retire`**：仅对 `managed == "auto"` 生效，置为 `status: retired`；若 45 天或提出 4 次零采纳同样自动撤回。
+3. **`Update`**：按 `skill_id` 或 `slug` 匹配且要求 `managed == "auto"`；默认补充步骤和避坑，内容与状态不变时不写入。精简时必须读到完整候选，传入与当前版本一致的 `rewrite_version`、理由、完整步骤、避坑和验证命令。可用空数组和空字符串明确移除过时的避坑和验证命令。有效更新保留原 ID 和出处并递增版本。
+4. **`Merge`**：仅合并同范围的自动技能。保留原步骤顺序、避坑和验证。步骤顺序冲突时跳过合并。先写入 `keep_id` 并置 `drop_ids` 为 `status: superseded`、`superseded_by: "[[...]]"`。
+5. **`Retire`**：仅对 `managed == "auto"` 生效，置为 `status: retired`；自动草稿若达到 45 天或提出 4 次仍零采纳，同样自动撤回。
 
 所有自动 Skill 变更均写入 `90 系统文件/自动化/记忆变更记录.md` 并生成 `[lmemory-run <rid>]` Git 提交，可通过 `lmemory skills undo <rid>` 一键回滚。
 
@@ -46,12 +50,13 @@
 ## 3. 归属隔离与四道结构性防线
 
 1. **宿主目录双锁隔离（`sync_auto_skills_to_hosts`）**：
-   - 仅当目录已存在（或通过 `LMEMORY_SKILL_SYNC_DIRS` / `--dest` 显式指定）时同步；
+   - 仅分发全局技能和通用防错汇总。仅当目录已存在（或通过 `LMEMORY_SKILL_SYNC_DIRS` / `--dest` 显式指定）时同步；
    - 仅写入与清理同时满足「`lmemory-auto-` 前缀 + 不含路径穿越字符 + 登记在目标目录 `.lmemory-auto-skills.json` 清单内」的子目录；
    - 用户手工安装的 Skill 及 `lmemory skills export`（`.lmemory-skills-export.json`）托管目录**零接触、绝不误删或覆盖**。
 2. **定时 SOP 模板拦截（`is_scheduled_sop_template_session`）**：单轮/双轮（`<= 2` 轮）长定时提示词（`>= 120` 字符且命中 `>= 2` 个 SOP 信号，如 `请严格按`、`should_skip_run`、`SKILL.md`、`防限流` 等）且后续无人工纠错线索时跳过反思提炼。
 3. **跨项目防串扰硬降级（`has_project_specific_leak` & `is_container_parent_dir`）**：
-   - LLM 标为 `global` 的防错规则或 `SkillAction::Create` 若包含本机路径（`/Users/...`、`/home/...`、`~/....`、`src/...` 等）或当前项目名，代码层强制降级为 `project`；
+   - 标为 `global` 的新技能若包含当前项目名、项目路径或“本仓库”等限定词，会降为 `project`。用户级配置目录（如 `~/.config/` 和 `~/.pi/agent/`）本身不触发降级。向全局技能写入项目专用内容的更新或合并会被拒绝。
+   - 项目技能经 `lmemory_skill` 读取或采纳时传 `id` 和当前目录绝对路径 `cwd`。范围按调用者提供的目录筛选，未传目录只能匹配全局。CLI 管理员仍可按 ID 查看库内原件。
    - 非 Git 仓库的容器父目录（`projects`/`repos`/`workspace` 等）不作为具体项目名落盘。
 4. **Antigravity `agy-hook stop` 节流**：
    - `agy-hook stop` 默认仅本地同步会话摘录（`import_single_file_local`，0 次大模型调用）；

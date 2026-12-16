@@ -16,7 +16,7 @@
 
 ## 快速开始
 
-需要 Python 3.9 或更新版本，以及 SQLite FTS5。
+需要 Python 3.9 或更新版本。没有原生引擎时，首次运行实际命令会下载并校验与包版本匹配的引擎。若源码版本还没发布对应附件，请先在该源码目录执行 `cargo build --release --locked`。
 
 ```sh
 git clone https://github.com/TinkCarlos/Lmemory.git

@@ -5,7 +5,7 @@ use std::env;
 
 /// Local-first policy (REQ-02 / user decision A3):
 /// By default, all data lives strictly on the local machine and is NEVER redacted or gagged as a secret page.
-/// Setting `LMEMORY_REDACT=1` opts back into redaction & secret-page masking for external sharing or legacy tests.
+/// Setting `LMEMORY_REDACT=1` opts into masking for local compatibility. Model exports are filtered independently.
 pub fn redact_enabled() -> bool {
     matches!(
         env::var("LMEMORY_REDACT")
@@ -42,16 +42,17 @@ static ASSIGN_SECRET_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 pub fn is_secret_page(canon_rel: &str, meta: &BTreeMap<String, String>) -> bool {
-    if !redact_enabled() {
-        return false;
-    }
-    if canon_rel == "90 系统文件/自动化/自进化钥匙.md" {
+    redact_enabled() && is_outbound_secret_page(canon_rel, meta)
+}
+
+pub(crate) fn is_marked_secret(meta: &BTreeMap<String, String>) -> bool {
+    let flag = meta.get("secret").and_then(|s| s.split_whitespace().next()).unwrap_or("");
+    matches!(flag.trim_matches(['\'', '"']).to_lowercase().as_str(), "true" | "yes" | "1")
+}
+
+pub(crate) fn is_outbound_secret_page(canon_rel: &str, meta: &BTreeMap<String, String>) -> bool {
+    if canon_rel == "90 系统文件/自动化/自进化钥匙.md" || is_marked_secret(meta) {
         return true;
-    }
-    if let Some(sec) = meta.get("secret") {
-        if matches!(sec.trim().to_lowercase().as_str(), "true" | "yes" | "1") {
-            return true;
-        }
     }
     let fname = canon_rel.rsplit('/').next().unwrap_or(canon_rel);
     if SECRET_NAME_RE.is_match(fname) {
@@ -315,6 +316,9 @@ mod tests {
         let raw = "OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456 password=SuperSecret123!";
         // Default redact() respects local-first LMEMORY_REDACT=0
         assert_eq!(redact(raw), raw);
+        let meta = BTreeMap::from([("secret".into(), "true # local only".into())]);
+        assert!(!is_secret_page("notes/ordinary.md", &meta));
+        assert!(is_outbound_secret_page("notes/ordinary.md", &meta));
 
         // redact_secrets_always() masks raw credentials even when LMEMORY_REDACT is unset
         let masked = redact_secrets_always(raw);

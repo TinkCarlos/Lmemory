@@ -1,6 +1,10 @@
 # Lmemory 接口文档（CLI / MCP / HTTP / Hooks）
 
 ## 版本记录
+
+- `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已在本地工作区实施并定向验证（未提交、未替换 `~/.local/bin/lmemory`）：MCP `resources/templates/list`、`resources/list`、`resources/read`（`outline`/`section`/`lines` + `expected_sha256` CAS + `view=lines` `offset_chars`/`next_cursor` 无损分页，`tools/list` 紧凑预算零增量，实测 `wire<=1340B`/`spaced<=1463B`）、`doctor --json`（`doctor-v1` + 5 项只读检查 + 词法只读查询防模型下载）、`why` 增量 `gate_code`/`score_breakdown`/`excluded` 键及 `scope_note: project_context_unknown` → 影响 `mcp`/`doctor`/`why`/`route` → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（REG-38~REG-43，仅本地未发布）
+- `20261215-immediate-rules` · `lmemory_correct` / `correct apply` 增加可选 `lesson` / `--lesson`。显式项目要求传 project（优先绝对根）、new、when（首个是反查短句，等义短句可用 | 分隔；同一触发可有多条独立规则，撤销须用 old 指明原文或附 page）、lesson（独立提炼的通用建议）。回执 readback / experience 分别表示即时反查和经验落盘；既有单写仍支持。`why --project` 的 excluded 是字面候选排除统计，非召回排名。
+- `20261214-skill-scope` · 项目 Skill 的 MCP 读取与采纳增加 cwd 参数，同步和手动导出仅分发全局技能。仅本地。
 - `20261213-recall-phase5-f` → `2026-12-13 19:31 +08:00` → 用户续办第五阶段并暂停跨语言专项。补充中文续问、实体隔离及相对日期。 工作区 `f90cfab14d0b`，见 REG-35，仅本地。
 - `20261213-recall-phase5-e` → `2026-12-13 18:58 +08:00` → 用户要求续办第五阶段，会话续问、项目与日期和短问校正。工作区 `f90cfab14d0b`，见 REG-34，未发布。
 - `20261213-recall-phase5-d` → `2026-12-13 18:01 +08:00` → 用户要求续办第五阶段，多窗问句、上文约束和模型侧事实视图。工作区 `f90cfab14d0b`，见 REG-33，未发布。
@@ -37,21 +41,21 @@
 - `lmemory note <text> [--kind {decision,correction,note}]`：写入当日 `agent 记下.md`、记录变更台账并提交 Git `[lmemory-run <rid>]`。
 - `lmemory kb <list|add|remove|mine|unmine|suggest|import> ...`：管理 `lmemory-kb.txt` 参考资料目录与外部文档导入。
 - `lmemory demo [--lang {en,zh}] [--keep]`：在临时目录构建演示记忆库并验证决策、纠错取代与诚实拒答。
-- `lmemory mcp [--http HOST:PORT] [--token-file FILE] [--allow-origin ORIGIN] [--label LABEL] [--log-queries] [--allow-write] [--workers N] [--refresh-every SEC] [--bank NAME=PATH] [--bank-token NAME=FILE] [--users FILE]`：运行 MCP 服务（stdio 或 Streamable HTTP）。
+- `lmemory mcp [--http HOST:PORT] [--token-file FILE] [--allow-origin ORIGIN] [--label LABEL] [--log-queries] [--allow-write] [--workers N] [--refresh-every SEC] [--bank NAME=PATH] [--bank-token NAME=FILE] [--users FILE]`：运行 MCP 服务（stdio 或 Streamable HTTP）。配置 `--users` 后，用户文件不可读或没有有效用户时不降级为匿名访问；已配置的独立共享令牌仍可用。
 
 ### 1.2 全量运维、钩子与夜间维护子命令（替代原 36 个 Python 脚本）
 - `lmemory route [--compact] <route> [query]`：兼容 `route_knowledge.sh` / `.py` 调用契约。
 - `lmemory recall [--vault V] [--query Q] [--scope S] [--project P|--cwd DIR] [--limit 5] [--lines 1] [--json] [--rebuild] [--stats]`：索引刷新、统计与 JSON 检索输出（支持按项目上下文过滤防错规则）。
 - `lmemory lookup --map <PATH> --vault <PATH> [--query Q] [--suggest] [--explain] [--limit 5]`：别名锁精确查询与冲突检测。
 - `lmemory zones <real|install-path|lang> <VAULT> [REL]`：中英文目录映射解析。
-- `lmemory import [--vault V] [--days N|--all|--all-history] [--yesterday] [--agents LIST] [--distill] [--dry-run] [--consent] [--revoke] [--nightly] [--intraday] [--file PATH] [--local] [--overlap {link,skip}] [--exclude-root PATH] [--distill-max N] [--undo RUN_ID] [--cli PATH] [--model NAME]`：支持 Claude Code、Codex、Cursor、Antigravity、Pi 的全项目历史会话导入（`--all` / `--days 0` 扫全部历史；`--agents` 逗号分隔或重复过滤，自动归一化 `agy`→`antigravity`、`claude`→`claude-code`；`--distill-max 0` 不限提炼上限；返回新增 `distill_failed` 字段；`--file` 单文件反思模式返回新增 `guardrails` 与 `skills` 变更计数，受 `LMEMORY_SESSION_REFLECT=auto|local|off` 控制）与宿主匹配模型通道增量断点蒸馏。
+- `lmemory import [--vault V] [--days N|--all|--all-history] [--yesterday] [--agents LIST] [--distill] [--dry-run] [--consent] [--revoke] [--nightly] [--intraday] [--file PATH] [--local] [--overlap {link,skip}] [--exclude-root PATH] [--distill-max N] [--undo RUN_ID] [--cli PATH] [--model NAME]`：支持 Claude Code、Codex、Cursor、Antigravity、Pi 的全项目历史会话导入（`--all` / `--days 0` 扫全部历史；`--agents` 逗号分隔或重复过滤，自动归一化 `agy`→`antigravity`、`claude`→`claude-code`；`--distill-max 0` 不限提炼上限；返回新增 `distill_failed` 字段；`--file` 单文件反思模式返回新增 `guardrails` 与 `skills` 变更计数，受 `LMEMORY_SESSION_REFLECT=auto|local|off` 控制）与宿主匹配模型通道增量断点蒸馏。采集授权不等于模型提炼授权：自动反思须有 `--consent --distill`，单次导入可显式传 `--distill`；未获授权时仅在本地处理。自动钩子与夜间维护不向远程向量端点发送原文。
 - `lmemory import-claude-mem ...` / `lmemory pi-backfill [--dry-run] [--distill] ...`：兼容 `claude-mem` SQLite 导入；`pi-backfill` 复用 `import` 统一管道（默认 `--all --agents pi` 解析 Pi v3 tree JSONL 并支持大模型提炼）。
 - `lmemory capture <start|prompt|turn|end> [--agent {claude,codex,cursor,antigravity}]` & `lmemory agy-hook <start|prompt|stop|import-bg> ...` & `lmemory exec-gate`：全宿主生命周期钩子与执行门禁（stdin JSON -> stdout JSON，异常兜底退出码 `0`；在 `LMEMORY_NO_QUERY_LOG=1`、`LMEMORY_NO_CAPTURE=1`、`ZEROGROK_CHILD_RUN=1` 或 `/tmp`、`/var/folders` 等临时/评测目录下自动短路会话采集与纠错候选写入；`agy-hook stop` 仅在命中纠错线索或满足 `LMEMORY_AGY_STOP_MIN_TURNS`/`LMEMORY_AGY_STOP_COOLDOWN_SECS` 时触发大模型反思，其余轮次走快速本地摘录同步）。
 - `lmemory recollect [--vault V] [--routes ...] [--json] <text>`：提问钩子下意识触发词与高置信召回。
 - `lmemory correct [--vault V] apply --new <text> [--old <text>] [--page <rel>] [--scope {global,project}] [--project <name_or_path>] [--project-root <path>] [--when <text>] [--category <cat>] [--commit]`：当场防错规则落盘（写入 `02 经验与方法/防错规则/{通用,项目/<proj>}/`），支持同作用域合并计数与取代旧规则，并兼容旧页 `superseded` / `⚠ 已改` 标记。
-- `lmemory guardrails <list|add|extract|promote> [--vault V] ...`：独立防错规则管理与离线提取（`extract [--days N] [--all] [--dry-run] [--no-llm]` 从会话摘录与 `纠正候选.md` 增量提取人工纠正防错规则，默认启用大模型甄别且失败批次不降级写入；`promote <rel>` 将项目级防错规则提升为通用级）。
-- `lmemory experience [--vault V] [digest|learn|suggest] ...` & `lmemory skills [--vault V] [nightly|list|show|export|sync|undo] ...`：经验卡与技能生命周期管理（`sync [--dest DIR]` 将 `active` 自动 Skill 与全局防错汇总按 `.lmemory-auto-skills.json` 双锁同步到宿主目录并自动清理已退役的 `lmemory-auto-*` 目录；`undo <run>` 回滚指定运行提交）。
-- `lmemory nightly [--vault V] [--cli C] [--model M] [--steps ...] [--dry-run]`：12 步夜间自进化总编排（`import_sessions`、`import_claude_mem`、`extract_guardrails`、`compile_subconscious`、`learn_mentions`、`reconsolidate`、`consolidate_topics`、`answer_cards`、`skills`、`checkup`、`cocite`、`backup`，同时兼容连字符步名），并提供 `daily-evolution`、`hot`、`propose-aliases`、`daily-seal` 运维入口。
+- `lmemory guardrails <list|add|extract|promote> [--vault V] ...`：独立防错规则管理与离线提取（`extract [--days N] [--all] [--dry-run] [--llm|--no-llm]` 从会话摘录与 `纠正候选.md` 增量提取人工纠正防错规则，默认沿用模型提炼授权；`--llm` 单次授权，`--no-llm` 强制本地。使用模型时，失败批次不降级写入；`promote <rel>` 将项目级防错规则提升为通用级）。
+- `lmemory experience [--vault V] [digest|learn|suggest] ...` & `lmemory skills [--vault V] [nightly|list|show|export|sync|undo] ...`：经验卡与技能生命周期管理（`sync [--dest DIR]` 将全局 `active` 自动 Skill 与全局防错汇总按 `.lmemory-auto-skills.json` 双锁同步到宿主目录并清理清单中已退役或仅属于项目的 `lmemory-auto-*` 副本，`export` 也只导出全局技能；`undo <run>` 回滚指定运行提交）。
+- `lmemory nightly [--vault V] [--cli C] [--model M] [--steps ...] [--dry-run]`：12 步夜间自进化总编排（`import_sessions`、`import_claude_mem`、`extract_guardrails`、`compile_subconscious`、`learn_mentions`、`reconsolidate`、`consolidate_topics`、`answer_cards`、`skills`、`checkup`、`cocite`、`backup`，同时兼容连字符步名），并提供 `daily-evolution`、`hot`、`propose-aliases`、`daily-seal` 运维入口。`nightly` 和 `daily-evolution` 的 `--dry-run` 只估算，不探测模型、不迁移密钥、不写记忆库、状态或持久化索引。
 - `lmemory team <user-add|user-remove|changes> ...` & `lmemory backup [run|init|saved|verify|restore|status] ...` & `lmemory product ...`：团队权限审计、加密备份校验与产品问题台账。
 
 ---
@@ -60,7 +64,7 @@
 
 - 支持协议版本：`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`。
 - 默认紧凑 Schema 预算：stdio 默认核心工具下（`LMEMORY_FULL_SCHEMA != "1"`）`len(instructions) + len(json.dumps(tools)) <= 1500`（启用 `--http` / `LMEMORY_TOPICS=1` 附加工具时除外）。
-- 工具集：`lmemory_ask`（支持 `query` 及回退别名 `question`，两者均空白时返回 `query is required`，支持可选 `project`/`cwd` 过滤项目防错规则）、`lmemory_status`、`lmemory_note`、`lmemory_correct`（支持可选 `scope`/`project`/`when`/`category` 写入防错规则目录）、`lmemory_learn`、`lmemory_skill`、`lmemory_changes`（HTTP 写/多用户模式）、`lmemory_topics`（`LMEMORY_TOPICS=1`）；核心工具数与紧凑 Schema 字节预算严格保持 `<= 1500` 字节。
+- 工具集：`lmemory_ask`（支持 `query` 及回退别名 `question`，两者均空白时返回 `query is required`，支持可选 `project`/`cwd` 过滤项目防错规则）、`lmemory_status`、`lmemory_note`、`lmemory_correct`（支持可选 `scope`/`project`/`when`/`category` 写入防错规则目录）、`lmemory_learn`、`lmemory_skill`（`id` 必填，项目技能另传当前工作目录绝对路径 `cwd`，缺失时仅匹配全局。可写客户端可传 `adopt: true`，读取和采纳使用同一项目范围）、`lmemory_changes`（HTTP 写/多用户模式）、`lmemory_topics`（`LMEMORY_TOPICS=1`）；核心工具数与紧凑 Schema 字节预算严格保持 `<= 1500` 字节。
 - 回执首行状态契约：
   - `memory: direct`：仅用于 `canonical_lookup` 别名锁命中或单条已验证历史轮次直中。
   - `memory: related`：用于常规排序召回命中（紧凑模式同步输出 `open_page:` 指引，提示客户端在片段不完整时读取列出的原文件核实后再决定是否拒答）；当 `LMEMORY_STRICT=1` 时折叠为 `memory: none` + `recall: none` + `related_pages: ...`，同时保留 `knowledge_base:` 参考资料块。
@@ -127,3 +131,18 @@ REG-35 沿用同一实验开关与私有 stdio 参数。客户端在用户输入
 
 - 严格绑定 `127.0.0.1:<port>`，校验 `Host` 头（非本机回环返回 `403`），仅允许 `GET/HEAD`（其余返回 `405`），全部响应携带严格离线 `Content-Security-Policy`。
 - 静态与数据路由：`/`、`/app.js`、`/app.css`、`/favicon.ico`、`/api/config`、`/api/stats`、`/api/pages`、`/api/page`、`/api/graph`、`/api/experience`、`/api/recalled`、`/api/nightly`、`/api/why`。
+
+---
+
+## 4. Mote P0 轻量改造接口契约（`20261216-1812-mote-p0-lightweight`，已本地实现并定向验证，未部署）
+
+来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md)（REQ-01~REQ-06）。以下契约已在工作区 `target/debug/lmemory` 实施并通过本地定向验收（未提交 Git、未替换 `~/.local/bin/lmemory`）：
+
+1. **MCP Resources 分页回读（REQ-02，Stdio / 共享桥 / HTTP 通用，`tools/list` 预算增量 0 字节）**：
+   - `initialize` 的 `capabilities` 新增 `"resources": {"subscribe": false, "listChanged": false}`；不改动 `tools/list` 与 `instructions`（全组合实测 `<=1500` 字节，`wire=1340B` / `spaced=1463B`）。
+   - `resources/list` 返回 `{"resources": []}`（禁止无界枚举整库）；`resources/templates/list` 暴露 3 条 URI 模板：`lmemory://vault/{rel}?view=outline`、`?view=section&section_id={id}&expected_sha256={sha}&offset_chars={n}&max_bytes={b}`、`?view=lines&start_line={s}&end_line={e}&expected_sha256={sha}`（`view=lines` 另支持可选 `offset_chars` 并返回 `line_truncated`/`next_offset_chars`/`next_cursor`，支持超 32KiB 单行无损续读）。
+   - `resources/read`：仅允许当前已鉴权 vault/bank 内的常规 `.md` 文件（<=2 MiB），拒绝 `..`/点文件/任意路径软链（`O_NOFOLLOW` + `ELOOP -> -32003`）/逃逸路径、`自进化钥匙.md`（无条件）及 `redact_enabled()` 下的 `secret` 页（返回 `-32003` `ACCESS_DENIED`）；超大小/非 UTF-8 返回 `-32002`；`view=section` 必填 `expected_sha256` 并在切片前做 CAS，失配返回 `-32009` `STALE_OUTLINE` + `data.current_sha256`；切片按 UTF-8 字符边界无损截断（`max_bytes` 钳制 `[64, 32768]`，不插省略号），`lines` 单次跨度上限 200 行且保留前导空行。
+   - 最小成功示例：`{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"lmemory://vault/01%20%E9%A1%B9%E7%9B%AE/example.md?view=outline"}}`；代表性失败示例：`{"jsonrpc":"2.0","id":3,"error":{"code":-32009,"message":"STALE_OUTLINE","data":{"code":"STALE_OUTLINE","current_sha256":"<64hex>"}}}`。
+2. **检索隔离提示（REQ-01）**：`project_ctx` 缺失（HTTP 漏传 `project`/`cwd` 或非 Git 目录）时，项目级 `guardrail` 不再放行（含 `scoped_aliases` 防泄露且保留普通过期/缺失页 `dead`/`gone` 状态）；`route=correction|project` 且命中被排除项目规则时追加单行无正文提示 `scope_note: project_context_unknown (pass project or cwd to include project-scoped guardrails)`。
+3. **`lmemory doctor --json`（REQ-04）**：新增 `--json` 输出（`schema_version: "doctor-v1"`，`verdict: "ok"|"fail"`，`checks[]` 含 `id`/`status`/`reason_code`/`message`/`fix`/`details`），增补 `sqlite_index`、`embedding_runtime`（复用 `embed::model_cache_dir()` 与深度 `<4` 检查 `.onnx`）、`shared_mcp_bridge`、`host_hooks`、`backup_health` 只读检查；内部 `lookup` 走纯词法只读路径（`execute_route_lexical`）不建缓存不下载 ONNX；文本模式严守中文库全中文行、英文库零汉字。
+4. **`lmemory why [--json]` 与 `/api/why`（REQ-04）**：向后兼容保留 `refusal[].code` 及既有页字段，增量透传 `refusal[].gate_code` / `detail`（覆盖 Stage 3 全部 12 拒答分支）、`pages[].score_breakdown`（词法/轮次/向量/背景余弦/subword/重排/层级/日期/项目/锚点/取代/回盘重载标记）与 `excluded.project_context_unknown` / `validity_window`（仅计数不泄露正文）；`explain_lock` 统一使用 `effective_today()`。

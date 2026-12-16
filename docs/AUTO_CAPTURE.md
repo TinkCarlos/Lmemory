@@ -119,8 +119,15 @@ nothing ever took effect. In its place every run that changes something is visib
   it): each page that gained lines and its session, each added line (a change of mind shown as `取代：原来 A → 改成
   B`), each candidate's verdict, each page removed. The entry is committed separately, so undoing keeps the record.
 - **One command back:** `import_sessions.py --undo <id>` reverts that run's commit and notes the undo in the ledger.
-- The SessionStart hook brings every distilled line (corrections first), unmarked; `LMEMORY_INJECT=confirmed`
-  restores the earlier confirmed-pages-only default. A run that changes nothing writes no commit and no entry.
+- The default SessionStart mode (`focused`) retains the first six applicable guardrails and a lookup reminder.
+  No decision list, experience digest, skill catalog or alias index is sent at startup. Compaction uses the same mode.
+  The rule text takes priority over the 300–500 token target.
+- Local compact MCP calls to `lmemory_ask` with route `correction` or `project` can add one relevant recent project
+  decision, one lesson and one skill after the receipt. Supply the absolute project root for project-specific hints.
+  Hints do not change evidence, ranking or refusal. They are suppressed for strict mode, conflicts and HTTP.
+  Search and evidence routes retain their original contract.
+- Set `LMEMORY_INJECT=full` or `LMEMORY_FULL_START=1` for the previous catalog. Explicit `compact`, `confirmed` and
+  `0` modes take precedence. A run that changes nothing writes no commit and no entry.
 
 ## 3c. Every turn, in Claude Code, Codex and Cursor
 
@@ -129,7 +136,7 @@ Cursor were batch. Codex and Cursor both have documented lifecycle hooks now, so
 
 | `lmemory_capture.py` | Claude Code (plugin) | Codex (`~/.codex/hooks.json`) | Cursor (`~/.cursor/hooks.json`) | What it does |
 |---|---|---|---|---|
-| `start` | `SessionStart` | `SessionStart` → `hookSpecificOutput.additionalContext` | `sessionStart` → `additional_context` | this repository's recorded decisions, corrections first, each with its page |
+| `start` | `SessionStart` | `SessionStart` → `hookSpecificOutput.additionalContext` | `sessionStart` → `additional_context` | applicable guardrails and a short lookup reminder by default |
 | `prompt` | `UserPromptSubmit` | `UserPromptSubmit`; prints nothing unless a page is recalled (Codex adds any output to the context) | `beforeSubmitPrompt`, always `{"continue": true}` (no recall: it cannot add context) | a typed correction becomes a candidate; a page the message names comes as `additionalContext` (§3d) |
 | `turn` | `Stop` | `Stop` | `stop`, prints `{}` (a `followup_message` would be sent as your next question) | `import_sessions.py --file … --local` in the background |
 | `end` | `SessionEnd`, `PreCompact` | `SessionEnd` (Codex waits at most 3 s; the import is detached) | `sessionEnd` | the same import, distilled if you said yes to that |

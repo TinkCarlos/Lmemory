@@ -17,6 +17,7 @@
     "extras/dsh/cordis.patch.yml",
     "extras/dsh/README.md",
     "extras/host-daily-evolution",
+    "extras/shared-mcp",
     "skill/lmemory",
     "scripts",
     "template",

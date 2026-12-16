@@ -1,18 +1,18 @@
 use crate::associate;
 use crate::canonical;
-use crate::config::{state_dir, vault_path, vault_settings};
+use crate::config::{vault_path, vault_settings, vault_state_dir};
 use crate::index;
 use crate::markdown::{first_heading, in_force, split_frontmatter, DEAD_STATUSES};
 use crate::recall::{self, DEFAULT_LIMIT, DIRECT_FIRST};
 use crate::redact::redact;
 use crate::tokenize::{analyze_query, compact_norm, tokens};
 use crate::zones;
-use chrono::Local;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
 fn page_title_of(vault: &Path, rel: &str) -> String {
@@ -25,17 +25,17 @@ fn page_title_of(vault: &Path, rel: &str) -> String {
     Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel).to_string()
 }
 
-fn explain_lock(vault: &Path, q: &str) -> Value {
+fn explain_lock(vault: &Path, q: &str, ctx: Option<&recall::RecallProjectCtx>) -> Value {
     let (_, mp_exists) = canonical::map_path_for(vault);
     if q.is_empty() || !mp_exists { return json!({ "state": "none", "near": [] }); }
-    let rows = canonical::load_rows(vault);
+    let rows = crate::route::scoped_aliases(vault, q, ctx);
     if rows.is_empty() { return json!({ "state": "none", "near": [] }); }
     match canonical::try_lock(vault, q, &rows) {
         Ok(Some(hit)) if !vault.join(&hit.rel).is_file() => json!({ "state": "gone", "alias": hit.alias, "page": hit.rel, "near": [] }),
         Ok(Some(hit)) => json!({ "state": "locked", "id": hit.id, "alias": hit.alias, "kind": hit.kind, "page": hit.rel, "how": hit.anchor, "near": [] }),
         Err(tie) => json!({ "state": "tie", "left": tie.left_alias, "lp": tie.left_rel, "right": tie.right_alias, "rp": tie.right_rel, "near": [] }),
         Ok(None) => {
-            let today = Local::now().format("%Y-%m-%d").to_string();
+            let today = crate::ops::effective_today().to_string();
             for row in &rows {
                 let p = vault.join(&row.rel);
                 let st = if !p.is_file() { Some("gone") } else if fs::read_to_string(&p).ok().is_some_and(|t| !in_force(&split_frontmatter(&t).0, &today)) { Some("dead") } else { None };
@@ -86,40 +86,54 @@ fn page_facts(con: &Connection, vault: &Path, rel: &str, qtok: &[String], qname:
     json!({ "rel": rel, "score": score, "title": page_title_of(vault, rel), "tier": tier, "status": status, "how": how, "matched": matched, "boosts": boosts, "base": score, "explained": true, "ratio": ratio })
 }
 
-fn explain_cards(vault: &Path, q: &str, shown_rels: &[String]) -> Value {
-    let on = env::var("LMEMORY_CARDS").ok().as_deref() != Some("0");
-    let sys_dir = zones::path(vault, "90 系统文件");
-    let mut cards = Vec::new();
-    if sys_dir.is_dir() {
-        for e in walkdir::WalkDir::new(sys_dir).max_depth(2).into_iter().flatten() {
-            let name = e.file_name().to_string_lossy();
-            if e.file_type().is_file() && name.starts_with("下意识问答") && name.ends_with(".jsonl") {
-                if let Ok(raw) = fs::read_to_string(e.path()) {
-                    for line in raw.lines() {
-                        if let Ok(v) = serde_json::from_str::<Value>(line) {
-                            if v.get("empty").and_then(|x| x.as_bool()) != Some(true) { cards.push(v); }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let qtoks: HashSet<String> = tokens(q).into_iter().collect();
+fn explain_cards(vault: &Path, q: &str, res: &recall::RecallResult) -> Value {
+    let on = crate::config::env_flag_on("LMEMORY_CARDS", true);
+    let cards = index::load_answer_cards_map(vault);
+    let total: usize = cards.values().map(Vec::len).sum();
+    let qtoks: BTreeSet<String> = tokens(q).into_iter().collect();
+    let today = crate::ops::effective_today().to_string();
     let mut from_pages = Vec::new();
-    for rel in shown_rels {
-        if let Some(c) = cards.iter().find(|v| v.get("rel").and_then(Value::as_str) == Some(rel.as_str())) {
-            let a = c.get("a").and_then(Value::as_str).unwrap_or("");
-            let ctoks: HashSet<String> = tokens(&format!("{} {}", c.get("q").and_then(Value::as_str).unwrap_or(""), a)).into_iter().collect();
-            let overlap: Vec<String> = qtoks.intersection(&ctoks).cloned().collect();
-            if !overlap.is_empty() {
-                from_pages.push(json!({ "rel": rel, "answer": redact(a), "overlap": overlap, "status": "hit" }));
-            }
-        }
+    // Explain only the card actually selected by recall, after rechecking its current source.
+    for hit in &res.hits {
+        let Some(a) = hit.generated_answer.as_deref() else { continue; };
+        let Some(candidates) = cards.get(&hit.rel) else { continue; };
+        let Ok(text) = fs::read_to_string(vault.join(&hit.rel)) else { continue; };
+        let meta = split_frontmatter(&text).0;
+        if hit.tier == "dead" || !in_force(&meta, &today)
+            || crate::redact::is_secret_page(&zones::canon(vault, &hit.rel), &meta) { continue; }
+        let hashes = index::page_card_hashes(text.as_bytes());
+        let Some(card) = candidates.iter().find(|c| hashes.contains(&c.sha) && redact(&c.a) == a) else { continue; };
+        let ctoks: BTreeSet<String> = tokens(&format!("{} {} {}", card.q, card.alts.join(" "), a)).into_iter().collect();
+        let overlap: Vec<_> = qtoks.intersection(&ctoks).collect();
+        from_pages.push(json!({ "rel": hit.rel, "answer": a, "overlap": overlap, "status": "hit" }));
     }
-    json!({ "on": on, "total": cards.len(), "digest_max": 30, "overlap": [], "from_pages": from_pages, "hot_days": 30 })
+    json!({ "on": on, "total": total, "digest_max": 30, "overlap": [], "from_pages": from_pages, "hot_days": 30 })
 }
 
-fn explain_mention(vault: &Path, q: &str, top_rels: &[String]) -> Value {
+// Inspect the entire log for damage while keeping only the newest records in memory.
+pub(crate) fn read_recalled(vault: &Path, limit: usize) -> io::Result<(Vec<Value>, usize, usize)> {
+    let file = match fs::File::open(vault_state_dir(vault).join("recalled.jsonl")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0, 0)),
+        Err(e) => return Err(e),
+    };
+    fs2::FileExt::lock_shared(&file)?;
+    let mut rows = BTreeMap::new();
+    let (mut total, mut invalid) = (0, 0);
+    for line in io::BufReader::new(file).split(b'\n') {
+        let row = serde_json::from_slice::<Value>(&line?).ok();
+        let Some(d) = row.filter(|r| r["page"].as_str().is_some_and(|p| !p.trim().is_empty())) else {
+            invalid += 1;
+            continue;
+        };
+        total += 1;
+        rows.insert((d["ts"].as_str().unwrap_or("").to_owned(), total), d);
+        if rows.len() > limit { rows.pop_first(); }
+    }
+    Ok((rows.into_values().rev().collect(), total, invalid))
+}
+
+fn explain_mention(vault: &Path, q: &str, top_rels: &[String], include_history: bool) -> Value {
     let settings = vault_settings(vault);
     let hook_on = env::var("LMEMORY_RECALL_PROMPT").ok().as_deref() != Some("0") && settings.get("recollection").map(String::as_str) != Some("off");
     let index_on = env::var("LMEMORY_RECALL_INDEX").ok().as_deref() != Some("0");
@@ -142,21 +156,65 @@ fn explain_mention(vault: &Path, q: &str, top_rels: &[String]) -> Value {
             }
         }
     }
-    let rec_p = state_dir().join("recalled.jsonl");
-    let mut history_json = Vec::new();
-    if let Ok(raw) = fs::read_to_string(&rec_p) {
-        for line in raw.lines().rev().take(5) {
-            if let Ok(v) = serde_json::from_str::<Value>(line) { history_json.push(v); }
+    let mut mention = json!({ "hook_on": hook_on, "index_on": index_on, "hook": [], "pages": pages_json, "history": [] });
+    if include_history {
+        match read_recalled(vault, 5) {
+            Ok((rows, _, invalid)) => {
+                mention["history"] = json!(rows);
+                mention["invalid_rows"] = json!(invalid);
+            }
+            Err(e) => mention["history_error"] = json!(e.to_string()),
         }
     }
-    json!({ "hook_on": hook_on, "index_on": index_on, "hook": [], "pages": pages_json, "history": history_json })
+    mention
+}
+
+// Counts of lexical matches excluded by policy, not a list of private pages.
+fn exclusions(vault: &Path, con: &Connection, words: &[String], ctx: Option<&recall::RecallProjectCtx>) -> Value {
+    let mut counts = json!({
+        "experience_directory": 0,
+        "skill_directory": 0,
+        "project_scope": 0,
+        "project_context_unknown": 0,
+        "inactive_status": 0,
+        "validity_window": 0,
+        "access_policy": 0,
+    });
+    let Some(q) = recall::fts_or_query(words) else { return counts; };
+    let Ok(mut st) = con.prepare(
+        "SELECT d.canon_rel,d.doc_type,d.scope,d.project,d.project_root,d.status,COALESCE(i.valid_from,''),COALESCE(i.invalid_at,'')
+         FROM docs_fts JOIN docs_meta d ON d.rid=docs_fts.rowid LEFT JOIN doc_inputs i ON i.rel=d.rel WHERE docs_fts MATCH ?1"
+    ) else { return Value::Null; };
+    let Ok(rows) = st.query_map([q], |r| Ok((
+        r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?,
+        r.get::<_,String>(4)?, r.get::<_,String>(5)?, r.get::<_,String>(6)?, r.get::<_,String>(7)?,
+    ))) else { return Value::Null; };
+    let today = crate::ops::effective_today().to_string();
+    for (rel, kind, scope, project, root, status, vfrom, vuntil) in rows.flatten() {
+        let reason = if crate::redact::redact_enabled() && fs::read_to_string(zones::path(vault, &rel))
+            .is_ok_and(|raw| crate::redact::is_secret_page(&rel, &split_frontmatter(&raw).0)) { "access_policy" }
+            else if rel.starts_with("02 经验与方法/经验卡/") { "experience_directory" }
+            else if rel.starts_with("02 经验与方法/技能/") { "skill_directory" }
+            else if kind == "guardrail" && (status != "active" || !crate::markdown::in_valid_window(&vfrom, &vuntil, &today)
+                || fs::read_to_string(zones::path(vault, &rel)).is_ok_and(|raw| !in_force(&split_frontmatter(&raw).0, &today))) { "inactive_status" }
+            else if kind == "guardrail" && scope != "global" && ctx.is_none() { "project_context_unknown" }
+            else if kind == "guardrail" && scope != "global" && ctx.is_some_and(|c| !c.matches_rule(&project, &root)) { "project_scope" }
+            else if kind != "guardrail" && !crate::markdown::in_valid_window(&vfrom, &vuntil, &today) { "validity_window" }
+            else { continue };
+        counts[reason] = json!(counts[reason].as_u64().unwrap_or(0) + 1);
+    }
+    counts
 }
 
 pub fn explain_json(vault: &Path, question: &str, lang_opt: Option<&str>) -> Value {
+    explain_project(vault, question, lang_opt, None)
+}
+
+fn explain_project(vault: &Path, question: &str, lang_opt: Option<&str>, ctx: Option<&recall::RecallProjectCtx>) -> Value {
     let q = question.split_whitespace().collect::<Vec<_>>().join(" ");
     let vlang = zones::lang(vault);
     let lang = match lang_opt { Some("en") => "en", Some("zh") => "zh", _ => vlang.as_str() };
-    let lock = explain_lock(vault, &q);
+    let lock = explain_lock(vault, &q, ctx);
     let Ok(mut con) = index::connect(&index::cache_path(vault)) else {
         return json!({
             "question": q, "lang": lang, "vault_lang": vlang, "vault": vault.to_string_lossy(),
@@ -167,12 +225,13 @@ pub fn explain_json(vault: &Path, question: &str, lang_opt: Option<&str>) -> Val
             "mention": { "hook_on": false, "index_on": false, "hook": [], "pages": [], "history": [] }, "verdict": "none"
         });
     };
-    let res = if q.is_empty() {
+    let mut res = if q.is_empty() {
         let _ = index::refresh(vault, &mut con, false);
         recall::RecallResult { confidence: "none".into(), ..Default::default() }
     } else {
-        recall::recall(vault, &mut con, &q, "", DEFAULT_LIMIT, 0, true, true)
+        recall::recall_with_project(vault, &mut con, &q, "", (DEFAULT_LIMIT, DIRECT_FIRST), 0, true, true, ctx)
     };
+    res.assoc.retain(|a| !crate::route::hit_belongs_to_other_project(vault, &a.rel, &q, ctx, true));
     let qa = analyze_query(&q);
     let raw_words = if q.is_empty() { Vec::new() } else { qa.raw_tokens.clone() };
     let df = query_term_df(&con, &raw_words);
@@ -190,6 +249,9 @@ pub fn explain_json(vault: &Path, question: &str, lang_opt: Option<&str>) -> Val
             obj.insert("replaces".into(), json!(replaces));
             obj.insert("replaced_by".into(), json!(replaced_by));
             obj.insert("reordered".into(), json!(reordered));
+            if let Some(ref bd) = h.score_breakdown {
+                obj.insert("score_breakdown".into(), json!(bd));
+            }
         }
         info
     }).collect();
@@ -198,9 +260,24 @@ pub fn explain_json(vault: &Path, question: &str, lang_opt: Option<&str>) -> Val
     }).collect();
     let kb_only = (res.confidence == "none" || res.hits.is_empty()) && !res.kb.is_empty();
     let refusal = if res.confidence == "none" {
-        if !res.missing_identifiers.is_empty() { vec![json!({ "code": "r_identifier", "names": res.missing_identifiers.join(", ") })] }
-        else if raw_words.is_empty() { vec![json!({ "code": "r_no_words" })] }
-        else { vec![json!({ "code": "r_nothing", "absent": absent_words })] }
+        let legacy_code = if !res.missing_identifiers.is_empty() { "r_identifier" }
+            else if raw_words.is_empty() { "r_no_words" }
+            else { "r_nothing" };
+        if !res.refusal_reasons.is_empty() {
+            res.refusal_reasons.iter().map(|rr| {
+                let mut item = json!({ "code": legacy_code, "gate_code": rr.gate_code });
+                if !rr.detail.is_null() { item["detail"] = rr.detail.clone(); }
+                if legacy_code == "r_identifier" { item["names"] = json!(res.missing_identifiers.join(", ")); }
+                else if legacy_code == "r_nothing" { item["absent"] = json!(absent_words); }
+                item
+            }).collect()
+        } else if !res.missing_identifiers.is_empty() {
+            vec![json!({ "code": "r_identifier", "gate_code": "missing_identifiers", "names": res.missing_identifiers.join(", ") })]
+        } else if raw_words.is_empty() {
+            vec![json!({ "code": "r_no_words", "gate_code": "empty_query" })]
+        } else {
+            vec![json!({ "code": "r_nothing", "gate_code": "no_candidates", "absent": absent_words })]
+        }
     } else { Vec::new() };
     let shown_rels: Vec<String> = res.hits.iter().map(|h| h.rel.clone()).collect();
     let verdict = if lock.get("state").and_then(Value::as_str) == Some("locked") { "locked" }
@@ -212,8 +289,9 @@ pub fn explain_json(vault: &Path, question: &str, lang_opt: Option<&str>) -> Val
         "words": { "raw": raw_words, "used": used_words, "absent": absent_words },
         "pages": pages, "assoc": assoc_json, "conflict": res.conflict, "kb": res.kb, "kb_only": kb_only,
         "slots": { "n": DEFAULT_LIMIT, "k": DIRECT_FIRST }, "refusal": refusal,
-        "cards": explain_cards(vault, &q, &shown_rels),
-        "mention": explain_mention(vault, &q, &shown_rels.iter().take(1).cloned().collect::<Vec<_>>()),
+        "excluded": exclusions(vault, &con, &raw_words, ctx),
+        "cards": explain_cards(vault, &q, &res),
+        "mention": explain_mention(vault, &q, &shown_rels.iter().take(1).cloned().collect::<Vec<_>>(), ctx.is_none()),
         "verdict": verdict
     })
 }
@@ -241,6 +319,10 @@ pub fn why_blocks(exp: &Value) -> Vec<Value> {
     });
 
     h(&mut out, if en { "1. Alias lock" } else { "一、别名锁" });
+    if let Some(counts) = exp.get("excluded") {
+        let label = if en { "Excluded lexical matches (counts only)" } else { "字面命中但排除（经验卡、技能、项目范围、未生效规则、访问限制；仅计数）" };
+        p(&mut out, format!("{label}: {counts}"));
+    }
     let lock = exp.get("lock").cloned().unwrap_or_else(|| json!({}));
     let lstate = lock.get("state").and_then(Value::as_str).unwrap_or("none");
     p(&mut out, if lstate == "locked" {
@@ -259,12 +341,26 @@ pub fn why_blocks(exp: &Value) -> Vec<Value> {
             let rel = pg["rel"].as_str().unwrap_or("");
             let sc = pg["score"].as_f64().unwrap_or(0.0);
             let tier = pg["tier"].as_str().unwrap_or("");
-            li(&mut out, format!("{rel} (tier={tier}, score={sc})"), 0, rel);
+            let mut extras = Vec::new();
+            if let Some(bd) = pg.get("score_breakdown").and_then(Value::as_object) {
+                if let Some(v) = bd.get("sem_cos").and_then(Value::as_f64).filter(|v| *v > 0.0) { extras.push(format!("sem={v:.3}")); }
+                if let Some(v) = bd.get("turn_score").and_then(Value::as_f64).filter(|v| *v > 0.0) { extras.push(format!("turn={v:.1}")); }
+                if let Some(v) = bd.get("rerank_delta").and_then(Value::as_f64).filter(|v| v.abs() > 0.01) { extras.push(format!("rerank={v:+.1}")); }
+                if bd.get("stale_revalidated").and_then(Value::as_bool) == Some(true) { extras.push("stale_revalidated".into()); }
+            }
+            let detail = if extras.is_empty() { format!("tier={tier}, score={sc}") } else { format!("tier={tier}, score={sc}, {}", extras.join(", ")) };
+            li(&mut out, format!("{rel} ({detail})"), 0, rel);
         }
     }
 
     h(&mut out, if en { "4. Confidence & refusal gate" } else { "四、置信度与拒答门控" });
-    let ref_codes: Vec<&str> = exp["refusal"].as_array().map(|a| a.iter().filter_map(|r| r["code"].as_str()).collect()).unwrap_or_default();
+    let ref_codes: Vec<String> = exp["refusal"].as_array().map(|a| a.iter().filter_map(|r| {
+        let c = r["code"].as_str()?;
+        Some(match r.get("gate_code").and_then(Value::as_str) {
+            Some(gc) => format!("{c} ({gc})"),
+            None => c.to_string(),
+        })
+    }).collect()).unwrap_or_default();
     p(&mut out, if ref_codes.is_empty() { format!("confidence={conf}, margin={margin}") } else { format!("refusal={}", ref_codes.join(", ")) });
 
     h(&mut out, if en { "5. Associations" } else { "五、顺藤摸瓜关联" });
@@ -320,15 +416,90 @@ pub fn render_why_text(exp: &Value) -> String {
     lines.join("\n")
 }
 
-pub fn cli_why(vault_opt: Option<&Path>, question: &str, lang_opt: Option<&str>, as_json: bool) -> i32 {
+pub fn cli_why(vault_opt: Option<&Path>, question: &str, lang_opt: Option<&str>, as_json: bool, project: &str) -> i32 {
     let Some(v) = vault_opt.map(PathBuf::from).or_else(|| vault_path(None)) else {
         eprintln!("set LMEMORY_VAULT or pass --vault"); return 2;
     };
     if !v.is_dir() { eprintln!("memory folder does not exist: {}", v.display()); return 1; }
-    let exp = explain_json(&v, question, lang_opt);
+    let ctx = recall::RecallProjectCtx::local(project);
+    let exp = explain_project(&v, question, lang_opt, ctx.as_ref());
     println!("{}", if as_json { serde_json::to_string_pretty(&exp).unwrap_or_default() } else { render_why_text(&exp) });
     0
 }
 
 #[cfg(test)]
 pub(crate) fn force_init_regexes() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reg41_why_propagates_gate_code_score_breakdown_effective_today_and_exclusions() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-reg41-why-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(43)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/项目/SecretProj")).unwrap();
+        fs::create_dir_all(vault.join("01 项目")).unwrap();
+        fs::create_dir_all(vault.join("90 系统文件")).unwrap();
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache").to_string_lossy().into_owned());
+        _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
+        _env.set("LMEMORY_EMBED", "0");
+        _env.set("LMEMORY_TODAY", "2026-12-16");
+
+        fs::write(vault.join("01 项目/发布规范.md"), "---\ntitle: 发布规范\nstatus: active\ndate: 2026-12-16\n---\n\n# 发布规范\n\n灰度发布前必须运行定向测试并确认数据库备份完成。\n").unwrap();
+        fs::write(vault.join("01 项目/未来计划.md"), "---\ntitle: 未来计划\nstatus: active\nvalid_from: 2099-01-01\n---\n\n# 未来计划\n\n灰度发布将在未来自动切换。\n").unwrap();
+        fs::write(vault.join("02 经验与方法/防错规则/项目/SecretProj/rule.md"), "---\ntitle: SecretProj 灰度约束\ntype: guardrail\nscope: project\nproject: SecretProj\nproject_root: /opt/secret-proj\nstatus: active\nwhen: \"灰度发布\"\n---\n\n- 正确规则：SecretProj 禁止周五灰度发布。\n").unwrap();
+        fs::write(vault.join("90 系统文件/canonical_sources.psv"), "Q01|旧发版|01 项目/过期发版.md|旧规则\n").unwrap();
+        fs::write(vault.join("01 项目/过期发版.md"), "---\ntitle: 过期发版\nstatus: active\ninvalid_at: 2026-12-10\n---\n\n旧规则\n").unwrap();
+
+        // 1) Hit includes score_breakdown and exclusions without leaking SecretProj text.
+        let hit_exp = explain_json(&vault, "灰度发布 定向测试", Some("zh"));
+        assert_eq!(hit_exp["verdict"], "answer");
+        assert!(hit_exp["pages"][0]["score_breakdown"].is_object(), "missing score_breakdown: {hit_exp}");
+        assert!(hit_exp["excluded"]["project_context_unknown"].as_u64().unwrap_or(0) >= 1, "excluded={}", hit_exp["excluded"]);
+        assert!(hit_exp["excluded"]["validity_window"].as_u64().unwrap_or(0) >= 1, "excluded={}", hit_exp["excluded"]);
+        assert!(!hit_exp.to_string().contains("禁止周五灰度发布"));
+
+        // 2) Refusals preserve legacy code AND propagate exact Stage 3 gate_code (both no_candidates and hard_unseen_proper).
+        let ref_empty = explain_json(&vault, "Kubernetes Terraform EKS 升级窗口", Some("zh"));
+        assert_eq!(ref_empty["verdict"], "none");
+        assert_eq!(ref_empty["refusal"][0]["code"], "r_nothing");
+        assert_eq!(ref_empty["refusal"][0]["gate_code"], "no_candidates");
+
+        let ref_proper = explain_json(&vault, "Kubernetes Terraform EKS 灰度发布", Some("zh"));
+        assert_eq!(ref_proper["verdict"], "none");
+        assert_eq!(ref_proper["refusal"][0]["code"], "r_nothing");
+        assert_eq!(ref_proper["refusal"][0]["gate_code"], "hard_unseen_proper");
+
+        // 3) explain_lock honors LMEMORY_TODAY (2026-12-16 > invalid_at 2026-12-10 -> dead).
+        let lock_exp = explain_json(&vault, "旧发版", Some("zh"));
+        assert_eq!(lock_exp["lock"]["state"], "dead");
+
+        // 4) scoped_aliases hides project-scoped guardrail aliases when ctx=None or foreign ctx,
+        // while preserving expired ("dead") and missing ("gone") ordinary alias pages even inside a Git repo (ctx=Some).
+        fs::write(
+            vault.join("90 系统文件/canonical_sources.psv"),
+            "Q01|旧发版|01 项目/过期发版.md|旧规则\nQ02|禁令别名|02 经验与方法/防错规则/项目/SecretProj/rule.md|禁止周五灰度发布\nQ03|丢失页|01 项目/不存在.md|已删除说明\n",
+        ).unwrap();
+        let leak_exp = explain_json(&vault, "禁令别名", Some("zh"));
+        assert_eq!(leak_exp["lock"]["state"], "none", "project guardrail alias leaked when ctx=None: {leak_exp}");
+        assert!(!leak_exp.to_string().contains("禁止周五灰度发布"));
+
+        let other_ctx = recall::RecallProjectCtx { project_root: "/opt/other".into(), project_name: "OtherProj".into(), ..Default::default() };
+        let dead_with_ctx = explain_project(&vault, "旧发版", Some("zh"), Some(&other_ctx));
+        assert_eq!(dead_with_ctx["lock"]["state"], "dead", "expired alias lost dead state with ctx=Some: {dead_with_ctx}");
+        let gone_with_ctx = explain_project(&vault, "丢失页", Some("zh"), Some(&other_ctx));
+        assert_eq!(gone_with_ctx["lock"]["state"], "gone", "missing alias lost gone state with ctx=Some: {gone_with_ctx}");
+        let foreign_guardrail = explain_project(&vault, "禁令别名", Some("zh"), Some(&other_ctx));
+        assert_eq!(foreign_guardrail["lock"]["state"], "none", "foreign guardrail leaked with ctx=Some: {foreign_guardrail}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

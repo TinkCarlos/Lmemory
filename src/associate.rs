@@ -113,6 +113,11 @@ pub fn supersede_sides(con: &Connection, vault: &Path, rel: &str) -> (Vec<String
 }
 
 pub fn spread(con: &Connection, seeds: &[(String, f64)], exclude: &HashSet<String>, scope_prefix: &str, limit: usize) -> Vec<AssocHit> {
+    spread_filtered(con,seeds,exclude,scope_prefix,limit, |_| true)
+}
+
+pub(crate) fn spread_filtered(con: &Connection, seeds: &[(String, f64)], exclude: &HashSet<String>,
+    scope_prefix: &str, limit: usize, visible: impl Fn(&str)->bool) -> Vec<AssocHit> {
     if seeds.is_empty() || limit == 0 { return Vec::new(); }
     let mut accum: HashMap<String, (f64, Vec<ViaStep>)> = HashMap::new();
     let max_seed = seeds.iter().map(|(_, s)| *s).fold(0.0_f64, f64::max).max(1.0);
@@ -177,7 +182,7 @@ pub fn spread(con: &Connection, seeds: &[(String, f64)], exclude: &HashSet<Strin
         if let Ok((tier, status, how, kb_kind)) = con.query_row("SELECT tier, status, how, kb_kind FROM docs_meta WHERE rel = ?1", params![rel], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
         }) {
-            if tier == "dead" || !kb_kind.is_empty() { continue; }
+            if tier == "dead" || !kb_kind.is_empty() || !visible(&rel) { continue; }
             results.push(AssocHit { rel, tier, status, how, score: (score * 10000.0).round() / 10000.0, via });
         }
     }

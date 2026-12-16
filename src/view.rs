@@ -1,6 +1,6 @@
 use crate::associate;
 use crate::capture;
-use crate::config::{env_flag_on, env_lang, state_dir, vault_path, vault_settings, VERSION};
+use crate::config::{env_flag_on, env_lang, vault_path, vault_settings, vault_state_dir, VERSION};
 use crate::demo;
 use crate::index;
 use crate::kb;
@@ -250,23 +250,14 @@ impl ViewStore {
     fn experience(&self) -> Value {
         let on = crate::ops::experience_digest_on();
         let digest_max = 30usize;
-        #[derive(Default, Clone)]
-        struct U { offered: usize, adopted: usize, again: usize, last_offered: String, last_adopted: String, last_again: String }
-        let (mut umap, mut events): (HashMap<String, U>, Vec<Value>) = (HashMap::new(), Vec::new());
+        let umap = crate::ops::load_card_usage(&self.vault);
+        let mut events = Vec::new();
         if let Ok(raw) = fs::read_to_string(zones::path(&self.vault, "90 系统文件/自动化/经验卡使用记录.jsonl")) {
             let lines: Vec<&str> = raw.lines().collect();
-            for line in &lines {
-                let Ok(d) = serde_json::from_str::<Value>(line) else { continue; };
-                let (cid, kind, at) = (d["card"].as_str().unwrap_or(""), d["kind"].as_str().unwrap_or(""), d["at"].as_str().unwrap_or("").chars().take(19).collect::<String>());
-                if !cid.is_empty() {
-                    let u = umap.entry(cid.into()).or_default();
-                    match kind { "offered" => { u.offered += 1; if at > u.last_offered { u.last_offered = at; } } "adopted" => { u.adopted += 1; if at > u.last_adopted { u.last_adopted = at; } } "again" => { u.again += 1; if at > u.last_again { u.last_again = at; } } _ => {} }
-                }
-            }
             for line in &lines[lines.len().saturating_sub(400)..] {
                 if let Ok(d) = serde_json::from_str::<Value>(line) {
                     events.push(json!({"at": d["at"].as_str().unwrap_or("").chars().take(19).collect::<String>(), "card": d["card"].as_str().unwrap_or(""),
-                        "kind": d["kind"].as_str().unwrap_or(""), "why": redact(d["why"].as_str().unwrap_or("")), "session": d["session"].as_str().unwrap_or("").chars().take(40).collect::<String>()}));
+                        "kind": crate::ops::usage_event_kind(&d), "why": redact(d["why"].as_str().unwrap_or("")), "session": d["session"].as_str().unwrap_or("").chars().take(40).collect::<String>()}));
                 }
             }
             events.sort_by(|a, b| b["at"].as_str().unwrap_or("").cmp(a["at"].as_str().unwrap_or(""))); events.truncate(30);
@@ -305,7 +296,7 @@ impl ViewStore {
         let cards_j: Vec<Value> = cards.into_iter().enumerate().map(|(idx, c)| {
             let u = umap.get(&c.0).cloned().unwrap_or_default();
             json!({"id": c.0, "rel": c.1, "title": c.2, "lesson": c.3, "when": c.4, "status": c.5, "date": c.6, "source": c.8,
-                "offered": u.offered, "adopted": u.adopted, "again": u.again, "last_offered": u.last_offered, "last_adopted": u.last_adopted, "last_again": u.last_again, "rank": idx + 1, "in_digest": idx < digest_max})
+                "offered": u.offered, "mentioned": u.mentioned, "fetched": u.fetched, "used": u.used, "updated": u.updated, "adopted": u.adopted, "again": u.again, "last_offered": u.last_offered, "last_adopted": u.last_adopted, "last_again": u.last_again, "rank": idx + 1, "in_digest": idx < digest_max})
         }).collect();
 
         let (mut drafts_j, mut skills_j) = (Vec::new(), Vec::new());
@@ -324,29 +315,24 @@ impl ViewStore {
             let u = umap.get(&sid).cloned().unwrap_or_default();
             let item = json!({"id": sid, "rel": rel, "title": name, "use_when": uw, "status": if st == "active" { "active" } else { "draft" },
                 "drafted": meta.get("drafted").cloned().unwrap_or_default(), "promoted": meta.get("promoted").cloned().unwrap_or_default(),
-                "offered": u.offered, "adopted": u.adopted, "last_adopted": u.last_adopted, "path": rel});
+                "offered": u.offered, "mentioned": u.mentioned, "fetched": u.fetched, "used": u.used, "updated": u.updated, "adopted": u.adopted, "last_adopted": u.last_adopted, "path": rel});
             if st == "active" { skills_j.push(item); } else { drafts_j.push(item); }
         }
         json!({"on": on, "digest_max": digest_max, "cards": cards_j, "events": events, "skills_on": on && env_flag_on("LMEMORY_SKILLS", true), "drafts": drafts_j, "skills": skills_j})
     }
 
-    fn recalled(&self) -> Value {
-        let (on, ion, p) = (capture::prompt_routes_enabled(), capture::standing_index_enabled(), state_dir().join("recalled.jsonl"));
-        if !p.is_file() { return json!({"on": on, "index_on": ion, "rows": [], "file": p.to_string_lossy()}); }
-        let raw = fs::read_to_string(&p).unwrap_or_default();
-        let lines: Vec<&str> = raw.lines().collect();
-        let mut rows: Vec<(String, Value)> = lines[lines.len().saturating_sub(2000)..].iter().filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .filter_map(|d| {
-                let pg = d["page"].as_str().filter(|s| !s.is_empty())?;
-                let ts: String = d["ts"].as_str().unwrap_or("").chars().take(20).collect();
-                let notes: Vec<Value> = d["notes"].as_array().into_iter().flatten().filter(|x| x.is_array()).cloned().collect();
-                Some((ts.clone(), json!({"ts": ts, "agent": d["agent"].as_str().unwrap_or(""), "session": d["session"].as_str().unwrap_or("").chars().take(8).collect::<String>(),
-                    "route": d["route"].as_str().unwrap_or(""), "word": redact(d["word"].as_str().unwrap_or("")), "sentence": redact(d["sentence"].as_str().unwrap_or("")),
-                    "page": zones::real(&self.vault, pg), "notes": notes})))
-            }).collect();
-        let total = rows.len();
-        rows.sort_by(|a, b| b.0.cmp(&a.0));
-        json!({"on": on, "index_on": ion, "rows": rows.into_iter().take(50).map(|x| x.1).collect::<Vec<_>>(), "total": total, "file": p.to_string_lossy()})
+    fn recalled(&self) -> io::Result<Value> {
+        let (records, total, invalid) = why::read_recalled(&self.vault, 50)?;
+        let rows: Vec<_> = records.into_iter().map(|d| {
+            let pg = d["page"].as_str().unwrap_or("");
+            let notes: Vec<Value> = d["notes"].as_array().into_iter().flatten().filter(|x| x.is_array()).cloned().collect();
+            json!({"ts": d["ts"].as_str().unwrap_or("").chars().take(20).collect::<String>(), "agent": d["agent"].as_str().unwrap_or(""),
+                "session": d["session"].as_str().unwrap_or("").chars().take(8).collect::<String>(),
+                "route": d["route"].as_str().unwrap_or(""), "word": redact(d["word"].as_str().unwrap_or("")), "sentence": redact(d["sentence"].as_str().unwrap_or("")),
+                "page": zones::real(&self.vault, pg), "notes": notes})
+        }).collect();
+        Ok(json!({"on": capture::prompt_routes_enabled(), "index_on": capture::standing_index_enabled(),
+            "rows": rows, "total": total, "invalid_rows": invalid, "file": vault_state_dir(&self.vault).join("recalled.jsonl").to_string_lossy()}))
     }
 
     fn parse_nightly_report(text: &str, tr_en: bool) -> Value {
@@ -464,23 +450,24 @@ fn json_response(status: u16, val: &Value, extra: &[(&str, &str)]) -> Response<s
 }
 
 pub fn cli_view(vault_opt: Option<&Path>, port: u16, open_browser: bool, demo: bool, _verbose: bool, lang_opt: Option<&str>) -> i32 {
-    let resolved: Option<PathBuf> = if demo {
-        let root = std::env::temp_dir().join(format!("lmemory-demo-{}", std::process::id()));
-        Some(demo::build_viewer_sample_vault(&root, lang_opt.unwrap_or("en")))
+    let configured = if demo { None } else { vault_opt.map(Path::to_path_buf).or_else(|| vault_path(None)) };
+    let is_demo = configured.is_none();
+    let resolved = if let Some(path) = configured {
+        if !path.is_dir() { eprintln!("Vault directory does not exist: {}", path.display()); return 1; }
+        path
     } else {
-        let c = vault_opt.map(Path::to_path_buf).or_else(|| vault_path(None));
-        if let Some(ref p) = c { if p.is_dir() { Some(p.clone()) } else { eprintln!("Vault directory does not exist: {}", p.display()); return 1; } } else { None }
-    };
-    let resolved = match resolved {
-        Some(v) => v,
-        None => {
-            if !io::IsTerminal::is_terminal(&io::stdin()) { eprintln!("No vault configured. Run `lmemory demo --view` or set LMEMORY_VAULT."); return 2; }
+        if !demo {
+            if !io::IsTerminal::is_terminal(&io::stdin()) { eprintln!("No vault configured. Run `lmemory view --demo` or set LMEMORY_VAULT."); return 2; }
             print!("No vault found. Create a demo vault and inspect it? [Y/n] "); let _ = io::stdout().flush();
             let mut ans = String::new(); let _ = io::stdin().read_line(&mut ans);
             if !matches!(ans.trim().to_lowercase().as_str(), "" | "y" | "yes") { return 0; }
-            let root = std::env::temp_dir().join(format!("lmemory-demo-{}", std::process::id()));
-            demo::build_viewer_sample_vault(&root, lang_opt.unwrap_or("en"))
         }
+        let root = std::env::temp_dir().join(format!("lmemory-demo-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+        if let Err(e) = fs::create_dir(&root) { eprintln!("Cannot create demo directory: {e}"); return 1; }
+        std::env::set_var("LMEMORY_STATE_DIR", root.join("state"));
+        std::env::set_var("LMEMORY_CACHE_DIR", root.join("cache"));
+        std::env::set_var("LMEMORY_NO_QUERY_LOG", "1");
+        demo::build_viewer_sample_vault(&root, lang_opt.unwrap_or("en"))
     };
     let store = Arc::new(ViewStore::new(resolved.clone()));
     if let Err(e) = store.refresh(true) { eprintln!("Initial index build failed: {e}"); return 1; }
@@ -489,7 +476,7 @@ pub fn cli_view(vault_opt: Option<&Path>, port: u16, open_browser: bool, demo: b
     let url = format!("http://{BIND_HOST}:{actual_port}/");
     println!("Lmemory view -> {url}  (Ctrl+C to stop)");
     println!("vault: {}", resolved.display());
-    if demo { println!("(sample vault: generated from synthetic notes; remove it anytime)"); }
+    if is_demo { println!("(sample vault: generated from synthetic notes; remove it anytime)"); }
     let _ = io::stdout().flush();
     if open_browser {
         #[cfg(target_os = "macos")] let _ = Command::new("open").arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
@@ -516,7 +503,7 @@ pub fn cli_view(vault_opt: Option<&Path>, port: u16, open_browser: bool, demo: b
         let q_int = |k: &str, d: usize, hi: usize| qmap.get(k).and_then(|s| s.parse::<usize>().ok()).unwrap_or(d).clamp(0, hi);
         let force_r = qmap.get("refresh").map(String::as_str) == Some("1");
         let (code, body) = match path_p {
-            "/api/config" => (200, json!({"version": VERSION, "demo": demo, "lang": if !env_lang().is_empty() { env_lang().to_string() } else { store.lang.clone() }, "vault_lang": store.lang, "vault": store.vault.display().to_string()})),
+            "/api/config" => (200, json!({"version": VERSION, "demo": is_demo, "lang": if !env_lang().is_empty() { env_lang().to_string() } else { store.lang.clone() }, "vault_lang": store.lang, "vault": store.vault.display().to_string()})),
             "/api/stats" => { let _ = store.refresh(force_r); match store.stats() { Ok(v) => (200, v), Err(e) => (500, json!({"error": e})) } }
             "/api/pages" => {
                 let _ = store.refresh(force_r);
@@ -527,7 +514,9 @@ pub fn cli_view(vault_opt: Option<&Path>, port: u16, open_browser: bool, demo: b
             "/api/page" => match store.page(&q_text("rel")) { Ok(Some(v)) => (200, v), Ok(None) => (404, json!({"error": "page not found"})), Err(e) => (500, json!({"error": e})) },
             "/api/graph" => match store.neighbors(&q_text("rel")) { Ok(Some(v)) => (200, v), Ok(None) => (404, json!({"error": "page not found"})), Err(e) => (500, json!({"error": e})) },
             "/api/experience" => (200, store.experience()),
-            "/api/recalled" => (200, store.recalled()),
+            "/api/recalled" => match store.recalled() {
+                Ok(rows) => (200, rows), Err(e) => (500, json!({"error": e.to_string()})),
+            },
             "/api/nightly" => (200, store.nightly(&q_text("lang"))),
             "/api/why" => {
                 let (q, ql) = (q_text("q"), q_text("lang"));

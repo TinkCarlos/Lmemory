@@ -1,8 +1,8 @@
 use crate::config::expand_tilde;
 use crate::kb;
-use crate::markdown::{in_force, is_question_text, split_frontmatter};
+use crate::markdown::{evidence_key, in_force, is_question_text, split_frontmatter};
 use crate::redact::{is_secret_page, redact};
-use crate::tokenize::{compact_norm, literal_upper_identifiers};
+use crate::tokenize::{compact_norm, identifier_position, literal_upper_identifiers};
 use crate::zones::{self, DEFAULT_CANONICAL_PSV};
 use chrono::Local;
 use std::env;
@@ -63,6 +63,7 @@ pub fn load_rows(vault: &Path) -> Vec<AliasRow> {
 }
 
 pub fn parse_rows(raw: &str, vault: &Path) -> Vec<AliasRow> {
+    let zones = zones::ZoneTable::load(vault);
     raw.lines().filter_map(|line| {
         let s = line.trim();
         if s.is_empty() || s.starts_with('#') { return None; }
@@ -70,22 +71,25 @@ pub fn parse_rows(raw: &str, vault: &Path) -> Vec<AliasRow> {
         if parts.len() < 4 { return None; }
         let id = parts[0].trim().to_string();
         let aliases: Vec<String> = parts[1].split(';').map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
-        let rel = zones::real(vault, parts[2].trim());
+        let rel = zones.real(parts[2].trim());
         let anchor = parts[3].trim().to_string();
         (!id.is_empty() && !aliases.is_empty() && !rel.is_empty()).then_some(AliasRow { id, aliases, rel, anchor })
     }).collect()
 }
 
-fn anchor_grounded_in_body(body: &str, anchor: &str) -> bool {
-    let norm_a = compact_norm(anchor);
+pub(crate) fn anchor_grounded_in_body(body: &str, anchor: &str) -> bool {
+    let norm_a = evidence_key(anchor).trim_end_matches('.').to_owned();
     if norm_a.is_empty() { return false; }
     let lines: Vec<&str> = body.lines().collect();
     for (idx, &line) in lines.iter().enumerate() {
         let s = line.trim();
         if s.is_empty() || s.contains("⚠ 已改") || s.contains("⚠ changed") || is_question_text(s) { continue; }
         if lines.get(idx + 1).is_some_and(|nl| nl.contains("⚠ 已改") || nl.contains("⚠ changed")) { continue; }
-        let norm_l = compact_norm(s);
-        if norm_l == norm_a || (norm_a.chars().count() >= 4 && norm_l.contains(&norm_a)) { return true; }
+        let mut line = s.trim_start_matches(['#','>',' ']).trim_start();
+        if let Some(rest) = line.strip_prefix("[!").and_then(|s| s.split_once(']')) { line = rest.1.trim_start(); }
+        line = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).unwrap_or(line);
+        let same = |text: &str| evidence_key(text).trim_end_matches('.') == norm_a;
+        if same(line) || line.split('。').flat_map(|sentence| sentence.split(". ")).any(same) { return true; }
     }
     false
 }
@@ -113,7 +117,10 @@ fn page_eligible_for_lock(vault: &Path, row: &AliasRow, query: &str, today: &str
     if is_secret_page(&zones::canon(vault, &row.rel), &meta) || meta.get("type").map(String::as_str) == Some("session-excerpt") || !in_force(&meta, today) {
         return None;
     }
-    if literal_upper_identifiers(query).iter().any(|id| !text.contains(id)) || !anchor_grounded_in_body(body, &row.anchor) {
+    if meta.get("type").is_some_and(|x| x == "guardrail") && meta.get("status").is_none_or(|s| s != "active") {
+        return None;
+    }
+    if literal_upper_identifiers(query).iter().any(|id| identifier_position(body, id).is_none()) || !anchor_grounded_in_body(body, &row.anchor) {
         return None;
     }
     Some(meta.get("type").map(String::as_str) == Some("correction") || meta.contains_key("supersedes") || body.contains('→'))
@@ -121,10 +128,11 @@ fn page_eligible_for_lock(vault: &Path, row: &AliasRow, query: &str, today: &str
 
 pub fn try_lock(vault: &Path, query: &str, rows: &[AliasRow]) -> Result<Option<LockHit>, ConflictTie> {
     let today = env::var("LMEMORY_TODAY").ok().filter(|s| s.len() == 10).unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
-    let nq = compact_norm(query);
+    let nq = evidence_key(query).to_lowercase();
+    if nq.is_empty() { return Ok(None); }
     let mut scored = Vec::new();
     for row in rows {
-        if let Some(alias) = row.aliases.iter().find(|a| compact_norm(a) == nq) {
+        if let Some(alias) = row.aliases.iter().find(|a| evidence_key(a).to_lowercase() == nq) {
             if let Some(corr) = page_eligible_for_lock(vault, row, query, &today) {
                 scored.push((1000i32, row, alias.clone(), corr));
             }
@@ -132,10 +140,10 @@ pub fn try_lock(vault: &Path, query: &str, rows: &[AliasRow]) -> Result<Option<L
     }
     if scored.is_empty() { return Ok(None); }
     scored.sort_by(|a, b| b.0.cmp(&a.0));
-    if scored.len() >= 2 && scored[0].0 == scored[1].0 && scored[0].1.rel != scored[1].1.rel {
+    if let Some(other) = scored.iter().skip(1).find(|s| s.1.rel != scored[0].1.rel || s.1.anchor != scored[0].1.anchor) {
         return Err(ConflictTie {
             left_id: scored[0].1.id.clone(), left_alias: scored[0].2.clone(), left_rel: scored[0].1.rel.clone(),
-            right_id: scored[1].1.id.clone(), right_alias: scored[1].2.clone(), right_rel: scored[1].1.rel.clone(),
+            right_id: other.1.id.clone(), right_alias: other.2.clone(), right_rel: other.1.rel.clone(),
         });
     }
     let (_, row, alias, corr) = &scored[0];
@@ -143,12 +151,15 @@ pub fn try_lock(vault: &Path, query: &str, rows: &[AliasRow]) -> Result<Option<L
 }
 
 pub fn suggestions(vault: &Path, query: &str, rows: &[AliasRow], limit: usize) -> Vec<Suggestion> {
-    let today = Local::now().format("%Y-%m-%d").to_string();
+    let today = crate::ops::effective_today().to_string();
     let mut out = Vec::new();
     for row in rows {
         let p = vault.join(&row.rel);
         if !p.is_file() { continue; }
-        if fs::read_to_string(&p).ok().is_some_and(|t| !in_force(&split_frontmatter(&t).0, &today)) { continue; }
+        let Ok(t) = fs::read_to_string(&p) else { continue; };
+        let meta = split_frontmatter(&t).0;
+        if !in_force(&meta, &today) || is_secret_page(&zones::canon(vault, &row.rel), &meta)
+            || (meta.get("type").is_some_and(|s| s == "guardrail") && meta.get("status").is_none_or(|s| s != "active")) { continue; }
         let mut best = (0, String::new());
         for a in &row.aliases {
             let sc = alias_score(query, a);

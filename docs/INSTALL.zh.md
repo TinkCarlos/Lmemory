@@ -11,6 +11,8 @@ python3 scripts/bootstrap.py --minimal --apps codex --no-open
 
 Windows 可在 PowerShell 里用 `python .\scripts\bootstrap.py` 运行同一安装器。只安装命令行工具见[快速开始](../README.zh.md#快速开始)。下表选项适用于源码安装。
 
+安装器先确认原生 Rust 引擎可运行，再建库和注册 MCP。下载的引擎放在 `~/.local/share/lmemory/bin`，不会覆盖 Python 命令入口。预编译支持 macOS、Linux 的 x64/arm64，以及 Windows x64。干净账号会下载对应版本的发行附件并校验 SHA-256；Claude Desktop 扩展在首次启动且缺少引擎时执行同一步。附件缺失或校验失败会停止安装，不会用无法运行的 Python 转发器代替。未发布的源码版本可先执行 `cargo build --release --locked`。
+
 | | 默认 | `--minimal`（最小安装） |
 |---|---|---|
 | 查询带出处、库里没有就直说 | 有 | 有 |

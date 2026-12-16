@@ -64,14 +64,21 @@ def _start(tmp: Path, *argv: str):
     raise AssertionError("server did not start")
 
 
+_sessions = {}
+
+
 def _post(url: str, token: str | None, method: str, params: dict | None = None):
     req = urllib.request.Request(url, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                                                        "params": params or {}}).encode(),
                                  method="POST", headers={"Content-Type": "application/json"})
     if token:
         req.add_header("Authorization", f"Bearer {token}")
+    if method != "initialize" and (url, token) in _sessions:
+        req.add_header("Mcp-Session-Id", _sessions[url, token])
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
+            if method == "initialize":
+                _sessions[url, token] = resp.headers["Mcp-Session-Id"]
             return resp.status, json.loads(resp.read())
     except urllib.error.HTTPError as err:
         return err.code, None

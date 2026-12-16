@@ -10,12 +10,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
+sys.path.insert(0, str(REPO / "skill/lmemory/scripts"))
 ADAPTER_SRC = HERE / "lmemory-agy.py"
 SKILL_SRC = REPO / "plugin" / "skills" / "lmemory" / "SKILL.md"
 
@@ -47,11 +51,11 @@ def _write_json_atomic(path: Path, data: dict) -> None:
 
 
 def _default_lmemory_bin() -> str:
-    local = Path.home() / ".local" / "bin" / "lmemory"
-    if local.exists():
-        return str(local)
-    found = shutil.which("lmemory")
-    return found or str(local)
+    from _rust_shim import find_rust_bin
+
+    exe = "lmemory.exe" if os.name == "nt" else "lmemory"
+    local = Path.home() / ".local/share/lmemory/bin" / exe
+    return str(local) if local.is_file() else (find_rust_bin(include_path=False) or str(local))
 
 
 def _default_python_bin() -> str:
@@ -76,8 +80,11 @@ def _default_vault() -> str:
     return ""
 
 
-def _hook_entry(py_bin: str, hook_path: Path) -> dict:
-    cmd_base = f"{py_bin} {hook_path}"
+def _hook_entry(py_bin: str, hook_path: Path, vault: str, state: str, engine: str) -> dict:
+    argv = [py_bin, str(hook_path)]
+    if os.name != "nt":
+        argv = ["env", f"LMEMORY_RUST_BIN={engine}", f"LMEMORY_STATE_DIR={state}", f"LMEMORY_VAULT={vault}", *argv]
+    cmd_base = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
     return {
         "SessionStart": [{"type": "command", "command": f"{cmd_base} start", "timeout": 10}],
         "PreInvocation": [{"type": "command", "command": f"{cmd_base} prompt", "timeout": 10}],
@@ -85,12 +92,19 @@ def _hook_entry(py_bin: str, hook_path: Path) -> dict:
     }
 
 
-def _mcp_entry(lmemory_bin: str, vault: str, state_dir: str) -> dict:
-    args = ["--vault", vault, "mcp"] if vault else ["mcp"]
-    entry: dict = {"command": lmemory_bin, "args": args}
-    if state_dir:
-        entry["env"] = {"LMEMORY_STATE_DIR": state_dir}
-    return entry
+def owns_hooks(entry: object, vault: Path | None = None, state: Path | None = None) -> bool:
+    import host_config as host
+
+    if not isinstance(entry, dict) or not entry:
+        return False
+    for key, items in entry.items():
+        if key not in {"SessionStart", "PreInvocation", "Stop"} or not isinstance(items, list) or not items:
+            return False
+        for hook in items:
+            command = hook.get("command", "") if isinstance(hook, dict) else ""
+            if not host.owns_hook(command, "antigravity", vault, state or host.DEFAULT_STATE):
+                return False
+    return True
 
 
 def install_into_config(
@@ -106,8 +120,12 @@ def install_into_config(
     install_skill: bool = True,
     dry_run: bool = False,
 ) -> dict:
+    import host_config as host
+
     actions: list[str] = []
 
+    target = Path(vault).expanduser().resolve()
+    state = Path(state_dir or host.DEFAULT_STATE).expanduser().resolve()
     if install_mcp:
         mcp_file = cfg_dir / "mcp_config.json"
         data = _read_json(mcp_file)
@@ -116,7 +134,15 @@ def install_into_config(
             servers = {}
         if not isinstance(servers, dict):
             raise ValueError(f"{mcp_file}: mcpServers must be an object")
-        entry = _mcp_entry(lmemory_bin, vault, state_dir)
+        bridge = host.bridge(target, lmemory_bin, dry=dry_run)
+        if bridge and state != host.DEFAULT_STATE:
+            raise ValueError("The shared worker requires the default state directory")
+        old = servers.get("lmemory")
+        if old is not None:
+            host.validate(old, target, state, bool(bridge))
+        command = bridge or [lmemory_bin, "--vault", str(target), "mcp"]
+        entry = {**(old or {}), "command": command[0], "args": command[1:],
+                 "env": {"LMEMORY_STATE_DIR": str(state), **(old or {}).get("env", {})}}
         if servers.get("lmemory") != entry:
             actions.append(f"mcp:{mcp_file}")
             if not dry_run:
@@ -133,7 +159,9 @@ def install_into_config(
                 hook_path.chmod(0o755)
         hooks_file = cfg_dir / "hooks.json"
         data = _read_json(hooks_file)
-        entry = _hook_entry(py_bin, hook_path)
+        if "lmemory" in data and not owns_hooks(data["lmemory"], target, state):
+            raise ValueError(f"Unrecognized Antigravity hooks in {hooks_file}")
+        entry = _hook_entry(py_bin, hook_path, vault, state_dir or str(host.DEFAULT_STATE), lmemory_bin)
         if data.get("lmemory") != entry:
             actions.append(f"hooks:{hooks_file}")
             if not dry_run:
@@ -154,14 +182,20 @@ def install_into_config(
     return {"config": str(cfg_dir), "actions": actions}
 
 
-def uninstall_from_config(cfg_dir: Path, *, dry_run: bool = False) -> dict:
+def uninstall_from_config(cfg_dir: Path, *, dry_run: bool = False, vault: Path | None = None,
+                          state: Path | None = None) -> dict:
+    import host_config as host
+
     actions: list[str] = []
 
+    vault = vault or Path(_default_vault() or host.PI_VAULT).expanduser().resolve()
+    state = state or Path(os.environ.get("LMEMORY_STATE_DIR") or host.DEFAULT_STATE).expanduser().resolve()
     mcp_file = cfg_dir / "mcp_config.json"
     if mcp_file.is_file():
         data = _read_json(mcp_file)
         servers = data.get("mcpServers")
-        if isinstance(servers, dict) and "lmemory" in servers:
+        if isinstance(servers, dict) and host.ours(servers.get("lmemory")):
+            host.validate(servers["lmemory"], vault, state, host.is_bridge(servers["lmemory"]))
             actions.append(f"remove-mcp:{mcp_file}")
             if not dry_run:
                 servers.pop("lmemory", None)
@@ -170,7 +204,7 @@ def uninstall_from_config(cfg_dir: Path, *, dry_run: bool = False) -> dict:
     hooks_file = cfg_dir / "hooks.json"
     if hooks_file.is_file():
         data = _read_json(hooks_file)
-        if "lmemory" in data:
+        if owns_hooks(data.get("lmemory"), vault, state):
             actions.append(f"remove-hooks:{hooks_file}")
             if not dry_run:
                 data.pop("lmemory", None)
@@ -180,6 +214,8 @@ def uninstall_from_config(cfg_dir: Path, *, dry_run: bool = False) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import host_config as host
+
     ap = argparse.ArgumentParser(description="Configure Lmemory MCP + hooks for T3 Code's Antigravity provider.")
     ap.add_argument("--t3-dir", default="", help="T3 Code data directory (default: $T3_DATA_DIR or ~/.t3)")
     ap.add_argument("--vault", default="", help="Path to Markdown memory vault (default: auto-detected)")
@@ -210,21 +246,16 @@ def main(argv: list[str] | None = None) -> int:
         hook_path = Path(args.hook_path).expanduser() if args.hook_path else (Path.home() / ".gemini" / "config" / "hooks" / "lmemory-agy.py")
         vault = str(Path(args.vault).expanduser()) if args.vault else _default_vault()
         state_dir = args.state_dir or os.environ.get("LMEMORY_STATE_DIR", "")
-        for cfg in configs:
-            results.append(
-                install_into_config(
-                    cfg,
-                    lmemory_bin=lmemory_bin,
-                    py_bin=py_bin,
-                    hook_path=hook_path,
-                    vault=vault,
-                    state_dir=state_dir,
-                    install_mcp=not args.skip_mcp,
-                    install_hooks=not args.skip_hooks,
-                    install_skill=not args.skip_skill,
-                    dry_run=args.dry_run,
-                )
-            )
+        if not vault:
+            ap.error("No vault recorded. Use --vault or run the Lmemory installer first.")
+        if not args.dry_run and not Path(lmemory_bin).is_file():
+            ap.error("No native Lmemory engine installed. Run the installer first.")
+        options = dict(lmemory_bin=lmemory_bin, py_bin=py_bin, hook_path=hook_path,
+                       vault=str(Path(vault).resolve()), state_dir=str(Path(state_dir or host.DEFAULT_STATE).expanduser().resolve()),
+                       install_mcp=not args.skip_mcp, install_hooks=not args.skip_hooks, install_skill=not args.skip_skill)
+        results = [install_into_config(cfg, **options, dry_run=True) for cfg in configs]
+        if not args.dry_run:
+            results = [install_into_config(cfg, **options) for cfg in configs]
 
     print(json.dumps({"dryRun": args.dry_run, "configs": results}, ensure_ascii=False, indent=2))
     return 0

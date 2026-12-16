@@ -6,6 +6,8 @@ if [ -n "${LMEMORY_RUST_BIN:-}" ] && [ -x "${LMEMORY_RUST_BIN}" ]; then
   exec "${LMEMORY_RUST_BIN}" route "$@"
 elif [ -x "${REPO_BIN}" ]; then
   exec "${REPO_BIN}" route "$@"
+elif [ -n "${HOME:-}" ] && [ -x "${HOME}/.local/share/lmemory/bin/lmemory" ]; then
+  exec "${HOME}/.local/share/lmemory/bin/lmemory" route "$@"
 elif [ -n "${HOME:-}" ] && [ -x "${HOME}/.local/bin/lmemory" ]; then
   exec "${HOME}/.local/bin/lmemory" route "$@"
 fi

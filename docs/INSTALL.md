@@ -11,6 +11,8 @@ python3 scripts/bootstrap.py --minimal --apps codex --no-open
 
 On Windows run the same bootstrap with `python .\scripts\bootstrap.py` in PowerShell. The CLI-only path is in the [README](../README.md#quick-start). The options below also apply to the source installer.
 
+The installer verifies a runnable Rust engine before creating the vault or registering MCP. A downloaded engine is stored in `~/.local/share/lmemory/bin`, separate from Python CLI launchers. The prebuilt targets are macOS and Linux (x64/arm64), and Windows x64. On a clean account, the installer downloads the matching tagged engine and verifies its SHA-256; Claude Desktop does this on the first launch if needed. If the matching asset is unavailable or fails verification, installation stops instead of wiring a broken Python fallback. An unreleased checkout can use `cargo build --release --locked` locally.
+
 | | Default | `--minimal` |
 |---|---|---|
 | Lookup with the source page, "not in the memory" instead of a guess | yes | yes |

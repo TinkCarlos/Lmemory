@@ -32,8 +32,11 @@ def _out(obj: dict) -> None:
 def _find_rust_bin() -> str | None:
     if os.environ.get("LMEMORY_FORCE_PYTHON") == "1":
         return None
-    repo_bin = Path(__file__).resolve().parents[2] / "target" / "release" / "lmemory"
-    for raw in (os.environ.get("LMEMORY_RUST_BIN", ""), str(repo_bin), str(Path.home() / ".local/bin/lmemory")):
+    exe = "lmemory.exe" if os.name == "nt" else "lmemory"
+    repo_bin = Path(__file__).resolve().parents[2] / "target" / "release" / exe
+    legacy = str(Path.home() / ".local/bin" / exe) if os.name != "nt" else ""
+    for raw in (os.environ.get("LMEMORY_RUST_BIN", ""), str(repo_bin),
+                str(Path.home() / ".local/share/lmemory/bin" / exe), legacy):
         if raw and Path(raw).expanduser().is_file():
             return str(Path(raw).expanduser())
     return None
@@ -172,7 +175,7 @@ def cmd_stop(payload: dict) -> int:
     if rbin and tpath and Path(tpath).is_file() and consented and not os.environ.get("LMEMORY_IN_DISTILL") and os.environ.get("LMEMORY_NO_CAPTURE") != "1":
         env = dict(os.environ)
         env["AGY_HOOK_STATE_DIR"] = str(STATE_ROOT)
-        subprocess.Popen([rbin, "agy-hook", "import-bg", tpath, cid, cwd], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        subprocess.Popen([rbin, "agy-hook", "import-bg", tpath, cid, cwd, "stop"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     _out({})
     return 0
 

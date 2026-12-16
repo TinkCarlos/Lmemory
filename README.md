@@ -18,7 +18,7 @@ Use Lmemory to carry a project's decisions across chats, find the rule that repl
 
 ## Quick start
 
-Use Python 3.9 or newer with SQLite FTS5.
+Use Python 3.9 or newer. If no native engine is installed, the first real command downloads and verifies the engine for the package's release. For an unreleased checkout without matching release assets, run `cargo build --release --locked` first in that checkout.
 
 ```sh
 git clone https://github.com/TinkCarlos/Lmemory.git

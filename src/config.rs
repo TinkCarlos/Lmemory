@@ -2,9 +2,11 @@ use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const VERSION: &str = "2.3.3";
 pub const ROUTES: &[&str] = &[
@@ -88,6 +90,25 @@ pub fn state_dir() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".local/state/lmemory"))
 }
 
+/// Never infer a vault for legacy unscoped logs. Symlinks to the same root share state.
+pub fn vault_state_dir(vault: &Path) -> PathBuf {
+    let root = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
+    state_dir().join("vaults").join(sha256_hex(root.as_os_str().as_encoded_bytes()))
+}
+
+pub(crate) fn append_event(vault: &Path, file: &str, event: &serde_json::Value) -> std::io::Result<()> {
+    let dir = vault_state_dir(vault);
+    fs::create_dir_all(&dir)?;
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.create(true).append(true).open(dir.join(file))?;
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    f.lock_exclusive()?;
+    f.write_all(&line)
+}
+
 pub fn cache_dir() -> PathBuf {
     env::var("LMEMORY_CACHE_DIR")
         .ok()
@@ -103,7 +124,7 @@ pub fn keys_file() -> PathBuf {
         }
     }
     let h = home_dir();
-    for name in [".lmemory-keys.env", ".dsh-lmemory-keys.env", ".dsh-krouter-keys.env"] {
+    for name in [".lmemory-keys.env", ".dsh-lmemory-keys.env"] {
         let cand = h.join(name);
         if cand.is_file() {
             return cand;
@@ -492,8 +513,21 @@ pub fn env_flag_on(name: &str, default_on: bool) -> bool {
     }
 }
 
+thread_local! {
+    static NO_REQUEST_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn without_query_log<T>(f: impl FnOnce() -> T) -> T {
+    NO_REQUEST_LOG.with(|flag| {
+        let previous = flag.replace(true);
+        let result = f();
+        flag.set(previous);
+        result
+    })
+}
+
 pub fn no_query_log() -> bool {
-    matches!(
+    NO_REQUEST_LOG.get() || env_flag_on("LMEMORY_NO_CAPTURE", false) || env_flag_on("ZEROGROK_CHILD_RUN", false) || matches!(
         env::var("LMEMORY_NO_QUERY_LOG")
             .ok()
             .map(|s| s.trim().to_lowercase())
@@ -541,32 +575,289 @@ pub fn try_acquire_named_lock(lock_name: &str) -> std::io::Result<Option<FileGua
     }
 }
 
-pub fn acquire_vault_lock(vault: &Path) -> std::io::Result<FileGuard> {
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn vault_lock_key(vault: &Path) -> String {
     let canon = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
-    let hash = &sha256_hex(canon.to_string_lossy().as_bytes())[..16];
-    acquire_named_lock(hash)
+    sha256_hex(canon.to_string_lossy().as_bytes())[..16].to_string()
 }
 
-pub fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
+pub fn acquire_vault_lock(vault: &Path) -> std::io::Result<FileGuard> {
+    acquire_named_lock(&vault_lock_key(vault))
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn unique_sibling_path(path: &Path, tag: &str) -> PathBuf {
     let fname = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "tmp".to_string());
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp-{}-{}",
-        fname,
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(content)?;
-        f.flush()?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    path.with_file_name(format!(".{fname}.{tag}-{}-{seq}-{nanos}", std::process::id()))
+}
+
+fn create_synced_temp(path: &Path, tag: &str, content: &[u8], mode_0600: bool) -> std::io::Result<PathBuf> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
     }
-    fs::rename(&tmp, path)
+    let tmp = unique_sibling_path(path, tag);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if mode_0600 {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = mode_0600;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+pub fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let tmp = create_synced_temp(path, "tmp", content, false)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum CasWriteError {
+    AlreadyExists,
+    Conflict { expected: String, actual: String },
+    ConcurrentExternalEdit { recovery: PathBuf, restored: bool },
+    Io(std::io::Error),
+}
+
+impl fmt::Display for CasWriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyExists => write!(f, "target already exists (CAS ADD rejected)"),
+            Self::Conflict { expected, actual } => {
+                write!(f, "CAS mismatch: expected {expected}, found {actual}")
+            }
+            Self::ConcurrentExternalEdit { recovery, restored } => {
+                if *restored {
+                    write!(f, "concurrent external edit detected; original preserved, recovery at {}", recovery.display())
+                } else {
+                    write!(f, "concurrent external edit detected; swap-back failed, recovery at {}", recovery.display())
+                }
+            }
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<std::io::Error> for CasWriteError {
+    fn from(e: std::io::Error) -> Self { Self::Io(e) }
+}
+
+/// Atomically swap two regular files when the kernel supports it.
+/// Returns `Ok(true)` if swapped, `Ok(false)` when unsupported by OS/filesystem.
+fn atomic_exchange_files(from: &Path, to: &Path) -> std::io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int, c_uint};
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+        }
+        const RENAME_SWAP: c_uint = 0x0000_0002;
+        let c_from = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+        let c_to = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+        let rc = unsafe { renamex_np(c_from.as_ptr(), c_to.as_ptr(), RENAME_SWAP) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(45 | 78 | 22)) {
+            // ENOTSUP / ENOSYS / EINVAL on non-supporting filesystems
+            return Ok(false);
+        }
+        Err(err)
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int, c_uint};
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn renameat2(
+                olddirfd: c_int, oldpath: *const c_char,
+                newdirfd: c_int, newpath: *const c_char,
+                flags: c_uint,
+            ) -> c_int;
+        }
+        const AT_FDCWD: c_int = -100;
+        const RENAME_EXCHANGE: c_uint = 2;
+        let c_from = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+        let c_to = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+        let rc = unsafe { renameat2(AT_FDCWD, c_from.as_ptr(), AT_FDCWD, c_to.as_ptr(), RENAME_EXCHANGE) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(38 | 95 | 22)) {
+            // ENOSYS / ENOTSUP / EINVAL
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+    {
+        let _ = (from, to);
+        Ok(false)
+    }
+}
+
+fn cas_write_file_inner<F: FnOnce()>(
+    path: &Path,
+    expected_sha256: Option<&str>,
+    content: &[u8],
+    before_swap: F,
+) -> Result<(), CasWriteError> {
+    if let Ok(smeta) = fs::symlink_metadata(path) {
+        if smeta.file_type().is_symlink() {
+            return Err(CasWriteError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing CAS write to symlink",
+            )));
+        }
+    }
+    let Some(exp) = expected_sha256 else {
+        let tmp = create_synced_temp(path, "cas", content, false)?;
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                sync_parent_dir(path);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                return Err(CasWriteError::AlreadyExists);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(CasWriteError::Io(e));
+            }
+        }
+    };
+
+    let cur = fs::read(path)?;
+    let actual = sha256_hex(&cur);
+    if actual != exp {
+        return Err(CasWriteError::Conflict { expected: exp.to_string(), actual });
+    }
+    let proposal_sha = sha256_hex(content);
+    let tmp = create_synced_temp(path, "cas", content, false)?;
+    before_swap();
+    match atomic_exchange_files(&tmp, path) {
+        Ok(true) => {
+            let displaced = fs::read(&tmp)?;
+            if sha256_hex(&displaced) == exp {
+                let _ = fs::remove_file(&tmp);
+                sync_parent_dir(path);
+                return Ok(());
+            }
+            // External concurrent edit happened between pre-check and kernel swap: preserve displaced bytes and swap back.
+            let recovery = create_synced_temp(path, "recovery", &displaced, true)?;
+            let restored = match atomic_exchange_files(&tmp, path) {
+                Ok(true) => {
+                    // Only remove `tmp` if it holds our own proposal bytes; if a second external edit landed between swaps, preserve it cleanly.
+                    let second = fs::read(&tmp);
+                    match second {
+                        Ok(b) if sha256_hex(&b) == proposal_sha => {
+                            let _ = fs::remove_file(&tmp);
+                            sync_parent_dir(path);
+                            true
+                        }
+                        Ok(second_bytes) => {
+                            match create_synced_temp(path, "recovery2", &second_bytes, true) {
+                                Ok(r2) => {
+                                    let _ = fs::remove_file(&tmp);
+                                    eprintln!("lmemory: second concurrent edit preserved at {}", r2.display());
+                                }
+                                Err(e) => {
+                                    // Keep `tmp` intact so the second external edit is never lost.
+                                    eprintln!("lmemory: failed to write recovery2 ({e}); second concurrent edit preserved at {}", tmp.display());
+                                }
+                            }
+                            sync_parent_dir(path);
+                            false
+                        }
+                        Err(e) => {
+                            eprintln!("lmemory: unable to verify swap-back temp file ({e}); leaving {}", tmp.display());
+                            sync_parent_dir(path);
+                            false
+                        }
+                    }
+                }
+                _ => {
+                    // Displaced bytes are already durable in `recovery`; clean duplicate temp file.
+                    let _ = fs::remove_file(&tmp);
+                    false
+                }
+            };
+            Err(CasWriteError::ConcurrentExternalEdit { recovery, restored })
+        }
+        Ok(false) => {
+            // Platform/FS fallback without RENAME_EXCHANGE: re-check hash before rename.
+            let recheck = match fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(CasWriteError::Io(e));
+                }
+            };
+            let actual2 = sha256_hex(&recheck);
+            if actual2 != exp {
+                let _ = fs::remove_file(&tmp);
+                return Err(CasWriteError::Conflict { expected: exp.to_string(), actual: actual2 });
+            }
+            if let Err(e) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(CasWriteError::Io(e));
+            }
+            sync_parent_dir(path);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(CasWriteError::Io(e))
+        }
+    }
+}
+
+pub fn cas_write_file(path: &Path, expected_sha256: Option<&str>, content: &[u8]) -> Result<(), CasWriteError> {
+    cas_write_file_inner(path, expected_sha256, content, || {})
 }
 
 #[cfg(test)]
@@ -636,6 +927,68 @@ mod tests {
         let win_inf = infer_project_from_paths("", &[("D:\\projects\\WinSvc\\main.rs", 2)]).unwrap();
         assert_eq!(win_inf.0, "WinSvc");
         assert_eq!(win_inf.1.to_lowercase(), "d:/projects/winsvc");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cas_write_file_protects_add_update_and_concurrent_external_edit() {
+        let base = env::temp_dir().join(format!(
+            "lmemory-cas-write-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(11)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("note.md");
+
+        // 1) Strict ADD succeeds once, rejects second ADD.
+        cas_write_file(&target, None, b"v1\n").unwrap();
+        assert!(matches!(cas_write_file(&target, None, b"v2\n"), Err(CasWriteError::AlreadyExists)));
+        assert_eq!(fs::read(&target).unwrap(), b"v1\n");
+
+        // 2) Stale expected_sha256 fails closed without modifying target.
+        let sha_v1 = sha256_hex(b"v1\n");
+        let sha_bad = sha256_hex(b"other\n");
+        assert!(matches!(cas_write_file(&target, Some(&sha_bad), b"v2\n"), Err(CasWriteError::Conflict { .. })));
+        assert_eq!(fs::read(&target).unwrap(), b"v1\n");
+
+        // 3) Matching expected_sha256 updates cleanly.
+        cas_write_file(&target, Some(&sha_v1), b"v2\n").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v2\n");
+
+        // 4) Simulate external concurrent edit between pre-check and kernel swap.
+        let sha_v2 = sha256_hex(b"v2\n");
+        let target_clone = target.clone();
+        let err = cas_write_file_inner(&target, Some(&sha_v2), b"agent-v3\n", move || {
+            fs::write(&target_clone, b"obsidian-external-edit\n").unwrap();
+        })
+        .unwrap_err();
+        #[cfg(target_os = "macos")]
+        match err {
+            CasWriteError::ConcurrentExternalEdit { recovery, restored } => {
+                assert!(restored);
+                assert!(recovery.is_file(), "recovery sidecar must exist: {}", recovery.display());
+                assert_eq!(fs::read(&recovery).unwrap(), b"obsidian-external-edit\n");
+                assert_eq!(fs::read(&target).unwrap(), b"obsidian-external-edit\n");
+            }
+            other => panic!("expected ConcurrentExternalEdit on macOS, got {other:?}"),
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = err;
+            assert_eq!(fs::read(&target).unwrap(), b"obsidian-external-edit\n");
+        }
+
+        // 5) Refuses symlink target cleanly.
+        #[cfg(unix)]
+        {
+            let sym = base.join("sym.md");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            let sha_t = sha256_hex(&fs::read(&target).unwrap());
+            assert!(matches!(cas_write_file(&sym, Some(&sha_t), b"overwrite\n"), Err(CasWriteError::Io(_))));
+            assert!(fs::symlink_metadata(&sym).unwrap().file_type().is_symlink());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

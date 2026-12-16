@@ -8,11 +8,5 @@
   "repository": "https://github.com/TinkCarlos/Lmemory",
   "license": "MIT",
   "keywords": ["memory", "second-brain", "obsidian", "decisions", "corrections", "mcp"],
-  "skills": ["./plugin/skills/"],
-  "mcpServers": {
-    "lmemory": {
-      "command": "python3",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/skill/lmemory/scripts/mcp_server.py"]
-    }
-  }
+  "skills": ["./plugin/skills/"]
 }

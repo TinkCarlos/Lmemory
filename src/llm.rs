@@ -164,8 +164,7 @@ pub(crate) fn pending_key_names() -> Vec<String> {
     fs::read_to_string(keys_file()).unwrap_or_default().lines().map(str::trim).filter(|t| t.starts_with(PENDING_PREFIX))
         .filter_map(|t| t.split_once('=').map(|(k, _)| k.trim().into())).collect()
 }
-pub(crate) fn collect_keys(vault: Option<&Path>) -> BTreeMap<String, String> {
-    if let Some(v) = vault { move_page_keys(v); }
+fn collect_keys() -> BTreeMap<String, String> {
     let mut keys = read_keys_file_only();
     for (k, v) in env::vars() { if is_usable_value(&v) { keys.insert(k, v.trim().into()); } }
     keys
@@ -398,7 +397,8 @@ pub(crate) fn plan_channels(vault: Option<&Path>, cli_ov: Option<&str>, model_ov
 }
 
 pub(crate) fn plan_channels_for_agent(vault: Option<&Path>, agent_opt: Option<&str>, cli_ov: Option<&str>, model_ov: Option<&str>) -> (Vec<(String, String)>, BTreeMap<String, String>, Vec<ApiSpec>) {
-    let keys = collect_keys(vault);
+    if let Some(v) = vault { move_page_keys(v); }
+    let keys = collect_keys();
     let specs = api_specs_from_keys(&keys);
     let mut steps = Vec::new();
     let exp_raw = cli_ov.map(str::trim).filter(|s| !s.is_empty()).map(String::from)
@@ -452,6 +452,38 @@ pub fn has_model_lane(vault: Option<&Path>) -> (bool, String) {
         Some((k, d)) if k == "cli" => (true, format!("cli {}", cli_kind_and_probe(d).0)),
         Some((k, _)) => (true, k.clone()),
     }
+}
+
+pub(crate) fn preview_model_lane(vault: &Path, cli_override: Option<&str>) -> (bool, String) {
+    let mut keys = collect_keys();
+    let page = zones::path(vault, "90 系统文件/自动化/自进化钥匙.md");
+    if let Ok(raw) = fs::read_to_string(page) {
+        for line in raw.lines() {
+            let (found, leftover) = extract_keys_in_line(line);
+            if !leftover {
+                for (name, value) in found {
+                    if !name.is_empty() { keys.entry(name).or_insert(value); }
+                }
+            }
+        }
+    }
+    if let Some(spec) = api_specs_from_keys(&keys).first() {
+        return (true, format!("api:{} (not probed)", spec.name));
+    }
+    if host_cli_on() {
+        let pinned = cli_override.map(String::from)
+            .or_else(|| env::var("LMEMORY_LEARN_CLI").ok())
+            .or_else(|| keys.get("LMEMORY_LEARN_CLI").cloned())
+            .or_else(|| env::var("LMEMORY_WRITER").ok())
+            .or_else(|| keys.get("LMEMORY_WRITER").cloned())
+            .filter(|s| !s.trim().is_empty());
+        let candidate = if let Some(cli) = pinned { resolve_cli_binary(&cli) }
+            else { detect_candidates().into_iter().find(|p| is_executable_file(p)) };
+        if let Some(cli) = candidate {
+            return (true, format!("cli {} (not probed)", cli_kind_and_probe(&cli.to_string_lossy()).0));
+        }
+    }
+    (false, "none".into())
 }
 
 fn lock_flagship(ids: &[String], fallback: &str) -> String {
@@ -677,6 +709,7 @@ pub fn complete(vault: Option<&Path>, prompt: &str, step: &str, cli_ov: Option<&
 }
 
 pub fn complete_for_agent(vault: Option<&Path>, prompt: &str, step: &str, agent_opt: Option<&str>, cli_ov: Option<&str>, model_ov: Option<&str>) -> Result<String, String> {
+    let prompt = crate::redact::redact_secrets_always(prompt);
     let (steps, keys, specs) = plan_channels_for_agent(vault, agent_opt, cli_ov, model_ov);
     let smap: BTreeMap<String, ApiSpec> = specs.into_iter().map(|s| (format!("api:{}", s.name), s)).collect();
     let mov = resolve_model_override(model_ov, &keys);
@@ -688,12 +721,12 @@ pub fn complete_for_agent(vault: Option<&Path>, prompt: &str, step: &str, agent_
                 let mut locked = LOCKED_MODELS.lock().unwrap_or_else(|e| e.into_inner());
                 locked.get(&spec.name).cloned().unwrap_or_else(|| { let ch = lock_flagship(&fetch_catalog_ids(spec, ak), &spec.default_model); locked.insert(spec.name.clone(), ch.clone()); ch })
             };
-            match call_http_provider(spec, ak, &model, prompt) {
+            match call_http_provider(spec, ak, &model, &prompt) {
                 Ok((txt, ti, to)) => { record_usage_log("api", &spec.name, &model, prompt.chars().count(), txt.chars().count(), ti, to); return Ok(txt); }
                 Err(e) => errors.push(format!("{kind}: {}", e.chars().take(160).collect::<String>())),
             }
         } else if kind == "cli" {
-            match call_host_cli(vault, &detail, prompt, step, &mov, &keys) {
+            match call_host_cli(vault, &detail, &prompt, step, &mov, &keys) {
                 CliCallOutcome::Ok(t) => return Ok(t),
                 CliCallOutcome::Deferred(m) => deferred = Some(m),
                 CliCallOutcome::Failed(e) => errors.push(format!("cli: {}", e.chars().take(160).collect::<String>())),

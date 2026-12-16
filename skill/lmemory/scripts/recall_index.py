@@ -68,8 +68,8 @@ def recall(vault, query: str, scope: str = "", limit: int = 5, lines: int = 1, a
         args.extend(["--scope", scope])
     res = run_rust("recall", args)
     if res.returncode != 0:
-        return {"hits": [], "confidence": "none"}
-    return json.loads(res.stdout or "{}")
+        raise RuntimeError((res.stderr or res.stdout or f"recall exited {res.returncode}").strip()[-2000:])
+    return json.loads(res.stdout)
 
 def main(argv=None) -> int:
     return exec_rust("recall", argv)

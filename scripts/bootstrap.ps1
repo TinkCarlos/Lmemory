@@ -40,7 +40,8 @@ if (-not (Test-Path (Join-Path $Dest "scripts\bootstrap.py"))) {
     $Tmp = Join-Path $env:TEMP ("lmemory-dl-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
     $Ver = $Tag.TrimStart("v")
-    $Base = "https://github.com/$Repo/releases/download/$Tag"
+    $Base = $env:LMEMORY_RELEASE_BASE
+    if (-not $Base) { $Base = "https://github.com/$Repo/releases/download/$Tag" }
     $Pkg = Join-Path $Tmp "pkg.tgz"
     $Sums = Join-Path $Tmp "SHA256SUMS"
     $haveSums = $true
@@ -83,3 +84,4 @@ $env:PYTHONUTF8 = "1"
 # Python prints UTF-8; without this the 5.1 console decodes it in the ANSI code page and Chinese turns to garbage
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 & $Python (Join-Path $Dest "scripts\bootstrap.py") @BootArgs
+if ($LASTEXITCODE -ne 0) { throw "Lmemory bootstrap failed ($LASTEXITCODE)." }

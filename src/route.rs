@@ -1,5 +1,5 @@
 use crate::canonical;
-use crate::config::{env_flag_on, expand_tilde, no_query_log, sha256_hex, state_dir, strict_mode, ROUTES};
+use crate::config::{env_flag_on, expand_tilde, no_query_log, sha256_hex, strict_mode, ROUTES};
 use crate::index;
 use crate::markdown::split_frontmatter;
 use crate::recall::{self, KbHit, RecallProjectCtx, DEFAULT_LIMIT, DIRECT_FIRST};
@@ -10,8 +10,7 @@ use chrono::Utc;
 use rusqlite::Connection;
 use serde_json::json;
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -27,33 +26,61 @@ fn scope_for_route(vault: &Path, route: &str) -> String {
     }
 }
 
-fn hit_belongs_to_other_project(vault: &Path, rel: &str, query: &str, project_ctx: Option<&RecallProjectCtx>, only_guardrail: bool) -> bool {
-    let Some(ctx) = project_ctx else { return false; };
-    let Ok(raw) = fs::read_to_string(vault.join(rel)) else { return false; };
+pub(crate) fn scoped_aliases(vault: &Path, _query: &str, ctx: Option<&RecallProjectCtx>) -> Vec<canonical::AliasRow> {
+    let mut rows = canonical::load_rows(vault);
+    rows.retain(|r| {
+        // Keep missing and expired ordinary alias pages so `why::explain_lock` still reports state="gone"/"dead"
+        // regardless of whether the caller is inside a Git repo; filter only secret pages and foreign project guardrails.
+        let Ok(raw) = fs::read_to_string(vault.join(&r.rel)) else { return true; };
+        let meta = split_frontmatter(&raw).0;
+        let canon = zones::canon(vault, &r.rel);
+        if is_secret_page(&canon, &meta) { return false; }
+        if meta.get("type").map(String::as_str) == Some("guardrail") && crate::markdown::page_scope(&canon, &meta) != "global" {
+            let p = meta.get("project").map_or("", String::as_str);
+            let pr = meta.get("project_root").map_or("", String::as_str);
+            return ctx.is_some_and(|c| c.matches_rule(p, pr));
+        }
+        true
+    });
+    rows
+}
+
+pub(crate) fn hit_belongs_to_other_project(vault: &Path, rel: &str, query: &str, project_ctx: Option<&RecallProjectCtx>, only_guardrail: bool) -> bool {
+    let Ok(raw) = fs::read_to_string(vault.join(rel)) else { return true; };
     let meta = split_frontmatter(&raw).0;
     let doc_type = meta.get("type").map(String::as_str).unwrap_or("");
-    let doc_scope = meta.get("scope").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let canon = zones::canon(vault,rel);
+    if !crate::markdown::in_force(&meta, &crate::ops::effective_today().to_string())
+        || is_secret_page(&canon, &meta)
+        || (doc_type == "guardrail" && meta.get("status").is_none_or(|s| s != "active")) { return true; }
+    let doc_scope = crate::markdown::page_scope(&canon,&meta);
+    if doc_type == "guardrail" && doc_scope != "global" {
+        let Some(ctx) = project_ctx else { return true; };
+        return !ctx.matches_rule(meta.get("project").map_or("", String::as_str),
+            meta.get("project_root").map_or("", String::as_str));
+    }
+    let Some(ctx) = project_ctx else { return false; };
     if only_guardrail {
-        if doc_type != "guardrail" || doc_scope != "project" { return false; }
+        return false;
     } else if doc_scope == "global" {
         return false;
     }
     let doc_proj = meta.get("project").map(String::as_str).unwrap_or("");
     let doc_root = meta.get("project_root").map(String::as_str).unwrap_or("");
-    if (only_guardrail || !(doc_proj.is_empty() && doc_root.is_empty())) && ctx.matches_doc(doc_proj, doc_root) {
+    if ctx.matches_doc(doc_proj, doc_root) {
         return false;
     }
-    if !only_guardrail && doc_proj.is_empty() && doc_root.is_empty() { return false; }
+    if doc_proj.is_empty() && doc_root.is_empty() { return false; }
     !(!doc_proj.is_empty() && query.to_lowercase().contains(&doc_proj.to_lowercase()))
 }
 
-fn log_query(route: &str, query: &str, status: &str, top: &str, conf: &str, pages: &[String]) {
+fn log_query(vault: &Path, route: &str, query: &str, status: &str, top: &str, conf: &str, pages: &[String]) {
     if no_query_log() || query.trim().is_empty() { return; }
-    let dir = state_dir();
-    let _ = fs::create_dir_all(&dir);
     let mut obj = json!({"ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(), "route": route, "q": redact(query), "status": status, "top": top, "confidence": conf});
     if !pages.is_empty() { obj["pages"] = json!(pages); }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join("queries.jsonl")) { let _ = writeln!(f, "{obj}"); }
+    if let Err(e) = crate::config::append_event(vault, "queries.jsonl", &obj) {
+        eprintln!("lmemory: query log not written: {e}");
+    }
 }
 
 fn format_kb_block(out: &mut Vec<String>, kb: &[KbHit], lang: &str, max_lines: usize) {
@@ -68,11 +95,13 @@ fn format_kb_block(out: &mut Vec<String>, kb: &[KbHit], lang: &str, max_lines: u
 }
 
 fn emit_full_receipt_header(out: &mut Vec<String>, vault: &Path, route: &str, query: &str, status: &str, source_abs: Option<&Path>) {
+    // The SDKs parse one field per line, including Python's Unicode line separators.
+    let display_query = redact(query).replace(['\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}'], " ");
     out.extend([
         format!("receipt_version: {RECEIPT_VERSION}"),
         format!("observed_at: {}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ")),
         format!("requested_route: {route}"),
-        format!("query: {}", redact(query)),
+        format!("query: {display_query}"),
         format!("retrieval_status: {status}"),
     ]);
     if let Some(src) = source_abs {
@@ -107,7 +136,7 @@ fn emit_full_receipt_header(out: &mut Vec<String>, vault: &Path, route: &str, qu
     }
 }
 
-fn bounded_literal_fallback(vault: &Path, query: &str, asked: &[String]) -> Vec<String> {
+fn bounded_literal_fallback(vault: &Path, query: &str, asked: &[String], ctx: Option<&RecallProjectCtx>) -> Vec<String> {
     let terms: Vec<String> = query.split_whitespace().filter(|w| w.chars().count() >= 3).take(3).map(fold_latin).collect();
     if terms.is_empty() { return Vec::new(); }
     let (exp_dir, sk_dir, mut out) = (zones::experience_rel(vault), zones::skills_rel(vault), Vec::new());
@@ -121,7 +150,11 @@ fn bounded_literal_fallback(vault: &Path, query: &str, asked: &[String]) -> Vec<
         if asked.contains(&rel) || rel.starts_with(&format!("{exp_dir}/")) || rel.starts_with(&format!("{sk_dir}/")) || crate::kb::is_kb_rel(vault, &rel) { continue; }
         let Ok(txt) = fs::read_to_string(e.path()) else { continue; };
         let canon = zones::canon(vault, &rel);
-        if is_secret_page(&canon, &split_frontmatter(&txt).0) { continue; }
+        let meta = split_frontmatter(&txt).0;
+        if is_secret_page(&canon, &meta) || !crate::markdown::in_force(&meta, &crate::ops::effective_today().to_string())
+            || (meta.get("type").is_some_and(|t| t == "guardrail")
+            && (meta.get("status").is_none_or(|s| s != "active")
+                || hit_belongs_to_other_project(vault, &rel, query, ctx, true))) { continue; }
         let mut fh = 0usize;
         for (idx, line) in txt.lines().enumerate() {
             let low = fold_latin(line);
@@ -183,14 +216,29 @@ pub fn execute_route_opts(vault: &Path, con: &mut Connection, route: &str, query
 }
 
 pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool, refresh_first: bool, project_ctx: Option<&RecallProjectCtx>) -> Result<String, String> {
+    execute_route_with_project_status(vault, con, route, query, compact, refresh_first, project_ctx).map(|(text, _)| text)
+}
+
+pub(crate) fn execute_route_lexical(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool) -> Result<String, String> {
+    route_inner(vault, con, route, query, compact, false, None, false).map(|(text, _)| text)
+}
+
+pub(crate) fn execute_route_with_project_status(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool, refresh_first: bool, project_ctx: Option<&RecallProjectCtx>) -> Result<(String, bool), String> {
+    let mut run = || route_inner(vault, con, route, query, compact, refresh_first, project_ctx, true);
+    if recall::private_query(query, project_ctx) {
+        crate::config::without_query_log(run)
+    } else { run() }
+}
+
+fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool, refresh_first: bool, project_ctx: Option<&RecallProjectCtx>, use_models: bool) -> Result<(String, bool), String> {
     // Evidence is an opt-in view of search; expanding it re-runs the same scope and permission checks.
     let evidence = route == "evidence";
     let compact = compact || evidence;
-    if route == "status" { return Ok(run_status_route(vault)); }
-    if route == "topics" { return Ok(crate::ops::standing_topics_text(vault, query.trim())); }
+    if route == "status" { return Ok((run_status_route(vault), false)); }
+    if route == "topics" { return Ok((crate::ops::standing_topics_text(vault, query.trim()), false)); }
     if !ROUTES.contains(&route) { return Err(format!("route must be one of {}", ROUTES.join(", "))); }
 
-    let (vlang, alias_rows) = (zones::lang(vault), canonical::load_rows(vault));
+    let (vlang, alias_rows) = (zones::lang(vault), scoped_aliases(vault, query, project_ctx));
     if route == "suggest" {
         let mut out = Vec::new();
         if !compact { emit_full_receipt_header(&mut out, vault, route, query, "suggest-complete", None); }
@@ -204,7 +252,7 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
             out.push("suggestions:".into());
             for s in sugs { out.push(format!("- {} alias={} source={} score={}", s.id, s.alias, s.rel, s.score)); }
         }
-        return Ok(out.join("\n"));
+        return Ok((out.join("\n"), false));
     }
     if query.trim().is_empty() { return Err("query is required".into()); }
 
@@ -229,8 +277,8 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
                 if hit.correction_first { out.push("correction_first: yes".into()); }
                 out.push(format!("how: {}", hit.anchor));
                 if !compact { out.push("open_page: only if how does not close the question".into()); }
-                log_query(route, query, "canonical-match", &hit.rel, "high", &[hit.rel.clone()]);
-                return Ok(out.join("\n"));
+                log_query(vault, route, query, "canonical-match", &hit.rel, "high", &[hit.rel.clone()]);
+                return Ok((out.join("\n"), false));
             }
         }
         Err(tie) => lock_tie = Some(tie),
@@ -241,14 +289,21 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
     let scope_rel = scope_for_route(vault, route);
     let lines_budget = if !scope_rel.is_empty() && scope_rel.ends_with(".md") { 4 } else { 1 };
     let mut widened = false;
-    let mut res = recall::recall_view(vault, con, query, &scope_rel, slots, lines_budget, refresh_first, true, project_ctx, evidence);
+    if refresh_first { index::refresh(vault,con,false).map_err(|e| format!("index refresh failed: {e}"))?; }
+    let mut res = recall::recall_view_opts(vault, con, query, &scope_rel, slots, lines_budget, false, true, project_ctx, evidence, use_models);
+    let mut stale_detected = res.stale_index_detected;
+    let mut unknown_proj_cnt = res.project_context_unknown_excluded;
     if route == "correction" && (res.hits.is_empty() || res.confidence == "none") {
         let legacy_corr = zones::real(vault, "90 系统文件/Agent记忆/纠错与取代记录.md");
-        let legacy_res = recall::recall_with_project(vault, con, query, &legacy_corr, slots, 4, false, true, project_ctx);
+        let legacy_res = recall::recall_with_models(vault, con, query, &legacy_corr, slots, 4, false, true, project_ctx, use_models);
+        stale_detected |= legacy_res.stale_index_detected;
+        unknown_proj_cnt = unknown_proj_cnt.max(legacy_res.project_context_unknown_excluded);
         if !legacy_res.hits.is_empty() && legacy_res.confidence != "none" { res = legacy_res; }
     }
     if (res.hits.is_empty() || res.confidence == "none") && !scope_rel.is_empty() {
-        let mut wide = recall::recall_with_project(vault, con, query, "", slots, 1, false, true, project_ctx);
+        let mut wide = recall::recall_with_models(vault, con, query, "", slots, 1, false, true, project_ctx, use_models);
+        stale_detected |= wide.stale_index_detected;
+        unknown_proj_cnt = unknown_proj_cnt.max(wide.project_context_unknown_excluded);
         if route == "correction" && project_ctx.is_some() {
             wide.hits.retain(|h| !hit_belongs_to_other_project(vault, &h.rel, query, project_ctx, false));
             if wide.hits.is_empty() { wide.confidence = "none".into(); }
@@ -256,10 +311,16 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
         if !wide.hits.is_empty() && wide.confidence != "none" { widened = true; res = wide; }
         else if res.kb.is_empty() && !wide.kb.is_empty() { res.kb = wide.kb; res.kb_confidence = wide.kb_confidence; }
     }
-    if project_ctx.is_some() && !res.assoc.is_empty() {
+    let show_scope_note = project_ctx.is_none() && unknown_proj_cnt > 0 && matches!(route, "correction" | "project");
+    if !res.assoc.is_empty() {
         res.assoc.retain(|a| !hit_belongs_to_other_project(vault, &a.rel, query, project_ctx, route != "correction"));
     }
 
+    for rel in &res.recheck_cards {
+        if res.hits.iter().any(|h| h.rel == *rel && h.tier != "dead") {
+            log_query(vault, route, query, "answer-card-recheck", rel, "none", &[]);
+        }
+    }
     let strict = strict_mode(vault);
     let is_single_hist_direct = res.history_matches == Some(1) && !res.hits.is_empty();
     let folded_by_strict = strict && res.confidence != "none" && !res.hits.is_empty() && !is_single_hist_direct;
@@ -288,6 +349,9 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
         if !res.missing_identifiers.is_empty() {
             out.push(format!("recall_note: no matching memory page contains the complete identifiers: {}", res.missing_identifiers.join(", ")));
         }
+        if show_scope_note {
+            out.push("scope_note: project_context_unknown (pass project or cwd to include project-scoped guardrails)".into());
+        }
         out.push(if compact { "recall: none" } else { "recall: none (no page covers enough of the question; do not guess)" }.into());
         if folded_by_strict {
             let rels: Vec<String> = res.hits.iter().filter(|h| h.tier != "dead").map(|h| h.rel.clone()).collect();
@@ -295,13 +359,13 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
                 out.push(if vlang == "en" { format!("related_pages: {} (strict mode: not evidence; say the memory does not have it)", rels.join("; ")) } else { format!("related_pages: {}（严格模式：不算直接证据；告诉用户记忆里没有）", rels.join("; ")) });
             }
         } else if env_flag_on("LMEMORY_NEAREST", false) {
-            let near: Vec<String> = recall::recall(vault, con, query, "", 5, 0, false, false).hits.into_iter().filter(|h| matches!(h.tier.as_str(), "rule" | "project" | "topic")).map(|h| h.rel).collect();
+            let near: Vec<String> = recall::recall_with_models(vault, con, query, "", (DEFAULT_LIMIT, DIRECT_FIRST), 0, false, false, project_ctx, use_models).hits.into_iter().filter(|h| matches!(h.tier.as_str(), "rule" | "project" | "topic")).map(|h| h.rel).collect();
             if !near.is_empty() { out.push(format!("nearest_pages: {}", near.join("; "))); }
         }
         format_kb_block(&mut out, &res.kb, &vlang, 2);
-        if !compact && !folded_by_strict { out.extend(bounded_literal_fallback(vault, query, &res.asked)); }
-        log_query(route, query, "bounded-literal-search-complete", "", "none", &[]);
-        return Ok(out.join("\n"));
+        if !compact && !folded_by_strict { out.extend(bounded_literal_fallback(vault, query, &res.asked, project_ctx)); }
+        log_query(vault, route, query, "bounded-literal-search-complete", "", "none", &[]);
+        return Ok((out.join("\n"), stale_detected));
     }
 
     out.push(if is_single_hist_direct {
@@ -309,7 +373,7 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
     } else if evidence {
         "memory: related (quote evidence; verify partial answers)"
     } else if compact {
-        "memory: related (quote matching line; if snippet is partial, read listed vault page to verify before saying not in memory)"
+        "memory: related (quote matching line)"
     } else if vlang == "en" {
         "memory: related (your memory has no direct answer to this, only related pages. Answer only if one of the pages below has a sentence that answers the question outright: quote that sentence and its page. If none does, tell the user the memory does not have it.)"
     } else {
@@ -327,6 +391,7 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
         out.extend([format!("route: {route}"), format!("scope: {}", if scope_rel.is_empty() || widened { vault.to_path_buf() } else { vault.join(&scope_rel) }.display())]);
     }
     if widened { out.push(if compact { "scope_widened: vault" } else { "scope_widened: vault (the route scope had no page covering this question)" }.into()); }
+    if show_scope_note { out.push("scope_note: project_context_unknown (pass project or cwd to include project-scoped guardrails)".into()); }
     if !compact { out.extend([format!("recall_confidence: {}", res.confidence), format!("recall_margin: {}", res.margin), format!("recall_strong_terms: {}", res.strong)]); }
     if let Some(ref note) = res.unseen_note { out.push(format!("recall_note: {note}")); }
     else if res.partial { out.push("recall_note: partial match (only one content word matched; verify carefully)".into()); }
@@ -394,10 +459,10 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
     format_kb_block(&mut out, &res.kb, &vlang, 1);
     if res.deferred_link { out.push("linked questions: repeat with route=search to check each part (context)".into()); }
     out.push(if evidence { "open_page: verify by line; repeat with route=search for context" }
-        else if compact { "open_page: read top hit in vault if snippet leaves part of the question open" } else { "open_page: read any relevant listed page needed to verify a sentence that answers the question" }.into());
+        else if compact { "open_page: verify gaps in top source before claiming absence" } else { "open_page: read any relevant listed page needed to verify a sentence that answers the question" }.into());
     let live: Vec<String> = res.hits.iter().filter(|h| h.tier != "dead").map(|h| h.rel.clone()).collect();
-    log_query(route, query, if widened { "ranked-recall-complete+widened" } else { "ranked-recall-complete" }, live.first().map(String::as_str).unwrap_or(""), &res.confidence, &live);
-    Ok(out.join("\n"))
+    log_query(vault, route, query, if widened { "ranked-recall-complete+widened" } else { "ranked-recall-complete" }, live.first().map(String::as_str).unwrap_or(""), &res.confidence, &live);
+    Ok((out.join("\n"), stale_detected))
 }
 
 pub fn cli_route(vault_opt: Option<&Path>, args: &[String]) -> i32 {
@@ -417,7 +482,7 @@ pub fn cli_route(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     if rname == "topics" && env::var("LMEMORY_TOPICS").ok().as_deref() != Some("1") { eprintln!("topics route disabled (set LMEMORY_TOPICS=1)"); return 2; }
     let q = if pos.len() > 1 { pos[1..].join(" ") } else { String::new() };
     let Ok(mut con) = index::connect(&index::cache_path(&v)) else { eprintln!("failed to open index db"); return 1; };
-    let pctx = RecallProjectCtx::from_arg(&proj);
+    let pctx = RecallProjectCtx::local(&proj);
     match execute_route_with_project(&v, &mut con, rname, &q, compact, true, pctx.as_ref()) {
         Ok(text) => { println!("{text}"); 0 }
         Err(e) => { eprintln!("{e}"); 2 }

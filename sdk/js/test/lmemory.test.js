@@ -46,6 +46,7 @@ after(() => { http?.kill(); });
 
 async function checks(kr) {
   assert.ok((await kr.tools()).includes("lmemory_ask"));
+  await assert.rejects(kr.note(""), /text is required|read-only|unknown tool/);
   const a = await kr.ask(QUESTION);
   assert.ok(a instanceof Answer);
   assert.equal(a.refused, false);

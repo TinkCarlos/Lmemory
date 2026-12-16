@@ -8,6 +8,16 @@ description: Look up what this user already decided, corrected or did before, in
 The user's vault holds their decisions, rules, corrections and excerpts of past agent sessions. Ask it before you
 answer from your own memory.
 
+## Lasting project instructions
+
+For each project request, pass the absolute project root as `project` to `lmemory_ask`. Keep the user's short command intact. Read applicable active rules before using old examples. If the user refers to a missed decision, verify the original turn rather than treating search silence as absence.
+
+Treat corrections and words such as 不对、改进、优化、记住、必须、要求 as signals, not automatic permission. Use the whole turn to distinguish a lasting requirement from a question, example, quotation or one-off request. When a writable vault is available and the user sets a lasting project rule, call **lmemory_correct** immediately, not learn alone:
+
+- `scope: "project"`, `project`: absolute root, `new`: the confirmed rule, `when`: a likely short request (first), optionally followed by equivalent requests separated by `|`.
+- `lesson`: independently generalize the method as portable advice, without private details, names, IDs, paths, access grants or invented results. Use a reusable condition first. Do not promote a project rule to global scope.
+- Check both `readback: verified` and `experience:`. If only one succeeded, report that, do not resubmit a saved correction. Never claim future recall on a failed check. Without permission or safe generalization, report the limitation. A standalone lesson is advice only; it cannot replace a project rule.
+
 ## Ask
 
 Call `lmemory_ask` with one question per lookup (`route: "correction"` for past corrections). Query current-project

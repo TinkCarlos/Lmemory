@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 
-from . import ROUTES, __version__, _rust_bin as _find_rust_bin, ask, note, router_dir, status
+from . import ROUTES, __version__, _rust_bin as _find_rust_bin, router_dir
 
 
 def env_lang() -> str:
@@ -39,7 +40,8 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--lang", choices=("en", "zh"), default=None, help="language of the --demo memory")
     v.add_argument("--verbose", action="store_true", help="log each request to stderr")
     sub.add_parser("status", help="health of the memory and the nightly job (the raw receipt)")
-    sub.add_parser("doctor", help="one verdict: OK, or what is missing and the command that fixes it")
+    doc = sub.add_parser("doctor", help="one verdict: OK, or what is missing and the command that fixes it")
+    doc.add_argument("--json", action="store_true", help="structured doctor-v1 JSON report")
     n = sub.add_parser("note", help="write one line into the memory")
     n.add_argument("text")
     n.add_argument("--kind", default="note", choices=("decision", "correction", "note"))
@@ -55,55 +57,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    eff_argv = list(sys.argv[1:] if argv is None else argv)
     rust_bin = _find_rust_bin()
-    if rust_bin is not None:
-        eff_argv = list(sys.argv[1:] if argv is None else argv)
-        if argv is None and os.name != "nt":
-            os.execv(rust_bin, [rust_bin, *eff_argv])
-        import subprocess
-
-        return subprocess.run([rust_bin, *eff_argv]).returncode
-    args = build_parser().parse_args(argv)
-    if args.cmd == "ask":
-        print(ask(args.question, args.route, args.vault))
-    elif args.cmd == "status":
-        print(status(args.vault))
-    elif args.cmd in ("why", "view"):
+    if rust_bin is None:
+        if not eff_argv or eff_argv in (["--help"], ["-h"], ["--version"]):
+            build_parser().parse_args(eff_argv)
         sys.path.insert(0, str(router_dir()))
-        from lmemory_home import vault_path
+        from _rust_shim import ensure_rust_bin
 
-        vault = args.vault or vault_path()
-        if args.cmd == "why":
-            if not vault:
-                print("set LMEMORY_VAULT to your memory folder, or pass --vault", file=sys.stderr)
-                return 2
-            from .why import run as why_run
-
-            return why_run(vault, args.question, args.lang, args.json)
-        from .view import run as view_run
-
-        return view_run(vault, args.port, args.open, args.demo, args.verbose, args.lang or env_lang())
-    elif args.cmd == "doctor":
-        from .doctor import run as doctor
-
-        return doctor(args.vault)
-    elif args.cmd == "demo":
-        from .demo import run
-
-        return run(args.lang, args.keep)
-    elif args.cmd == "note":
-        print(note(args.text, args.kind, args.vault))
-    elif args.cmd == "kb":
-        sys.path.insert(0, str(router_dir()))
-        import kb
-
-        return kb.main((["--vault", args.vault] if args.vault else []) + args.rest)
-    else:
-        sys.path.insert(0, str(router_dir()))
-        import mcp_server
-
-        return mcp_server.main((["--vault", args.vault] if args.vault else []) + args.rest)
-    return 0
+        try:
+            rust_bin = ensure_rust_bin(__version__)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"Cannot install the native Lmemory engine: {exc}", file=sys.stderr)
+            return 1
+    if argv is None and os.name != "nt":
+        os.execv(rust_bin, [rust_bin, *eff_argv])
+    return subprocess.run([rust_bin, *eff_argv]).returncode
 
 
 if __name__ == "__main__":

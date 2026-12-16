@@ -1,6 +1,10 @@
 # Lmemory 项目重大注意事项
 
 ## 版本记录
+
+- `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已本地实施并定向验证改造约束（未提交、未替换 `~/.local/bin/lmemory`）：写入锁全局锁序与防 `.ok()` 吞锁、绝对化独立 `GIT_INDEX_FILE` 隔离提交与 `GIT_LITERAL_PATHSPECS=1` / 操作围栏、文件 CAS 平台边界、`doctor` 词法只读防下载与中英文零串语，以及 `intraday_capture` 历史壁钟槽位漂移说明 → 影响架构/写入/诊断/日内定时 → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
+- `20261215-immediate-rules` · 项目要求由宿主核实语义后本轮执行 correct；ask 只提示，不把一次性改进任务或文档引用直接持久化。手工纠正规则与通用建议分开；失败分别报告。未切换本机运行版本。
+- `20261214-skill-scope` · 项目 Skill 随会话加载，复用和精简规则见 [Skill 生命周期](SKILL_REFLECTION.md)，本地验证见 REG-36。仅本地。
 - `20261213-recall-phase5-f` → `2026-12-13 19:31 +08:00` → 用户续办第五阶段并暂停跨语言专项。补充分组防泄露与严格首答解释。 工作区 `f90cfab14d0b`，见 REG-35，仅本地。
 - `20261213-recall-phase5-e` → `2026-12-13 18:58 +08:00` → 用户要求续办第五阶段，独立单问与用户输入流隔离。工作区 `f90cfab14d0b`，见 REG-34，未发布。
 - `20261213-recall-phase5-d` → `2026-12-13 18:01 +08:00` → 用户要求续办第五阶段，区分实际模型输入、传输量与独立盲测。工作区 `f90cfab14d0b`，见 REG-33，未发布。
@@ -70,3 +74,14 @@ REG-35 使用原始用户消息按先后组成窗口，输入侧的项目来自�
 3. **评测零污染硬隔离**：运行 2,000 题或任何无头评测/子代理委托任务时，必须设置 `LMEMORY_NO_QUERY_LOG=1`（及 `LMEMORY_NO_CAPTURE=1`）并使用临时工作目录；`lmemory_capture`、`import_sessions`、`recollect` 与 Rust `import`/`capture` 均自动拦截上述环境变量、`ZEROGROK_CHILD_RUN=1` 及 `/tmp`、`/var/folders` 临时目录（含 `antigravity-cli/cache/conversation_metadata.json` 中的 `WorkspaceURIs`），严禁将评测或批处理会话反向导入 `/Users/libo/Documents/第二大脑`。
 4. **数据库无外键、测试不跑全量旧慢套件**：SQLite 索引表严禁使用 `FOREIGN KEY`；只运行本次改动及受影响入口的定向测试与真实端到端验收；清理任何临时 `uv.lock`，未经明确授权不执行 `git commit` 或 `git push`。
 5. 已有评测摘录通过 `skill/lmemory/scripts/isolate_evaluations.py --vault <路径>` 预览，核实清单后用 `--apply` 移入库外隔离区。回滚用 `--restore --apply`。正常测试用独立库快照、状态与缓存，保留集按完整会话划分，暴露给开发者的一批只可作为回归集。
+
+---
+
+## 4. Mote P0 轻量改造架构与兼容约束（`20261216-1812-mote-p0-lightweight`，已本地实现，未部署）
+
+来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md)（本轮已在工作区 `target/debug/lmemory` 实施并通过 3 轮独立 `/code-review`，未提交 Git、未替换 `/Users/libo/.local/bin/lmemory`）：
+
+1. **写入锁序与禁吞锁**：严禁对 `acquire_vault_lock` 使用 `.ok()` 忽略锁错；`team_record` 使用独立内层锁 `team-<v>`（因 `note_now` 持 `vault_lock` 调用 `team_record`，重入同一锁会自死锁）；`nightly`/`daily-evolution` 在入口顶部即获取非阻塞 `nightly-<v>` 锁且严禁在 LLM 网络调用期间长持 `vault_lock`。
+2. **隔离 Git 提交**：自动提交使用经 `rev-parse --absolute-git-dir` 绝对化的独立临时 `GIT_INDEX_FILE` plumbing + `GIT_LITERAL_PATHSPECS=1` + `update-ref` CAS + `git reset --quiet HEAD -- <uniq>` 同步本轮路径，确保相对路径 `--vault`、含 `[draft]` 通配符文件名与无关暂存区均不受损；遇 `MERGE_HEAD`/`rebase-merge` 等进行中 Git 操作跳过提交并如实落账。
+3. **文件 CAS 平台保证边界**：macOS APFS/HFS+ 与 Linux glibc 主流 FS 通过 `renamex_np(RENAME_SWAP)` / `renameat2(RENAME_EXCHANGE)` 消除外部编辑覆盖窗口并留 `0600` `.recovery`/`.recovery2`（二次冲突时绝不吞错删除 `tmp` 且如实返回 `restored: false`）；Windows 与不支持原子交换的 FS 退化为持锁预检 + `fs::rename`（本机仅在 macOS APFS 实测，Linux/Windows 分支仅做编译与静态核查）。
+4. **只读诊断与既有基线漂移说明**：`doctor` 内部查询走 `execute_route_lexical`（`use_models=false`）且只读打开健康缓存或走内存快照，确保 `LMEMORY_EMBED=1`/`LMEMORY_NEAREST=1` 下绝不建 `.sqlite` 或触发 HuggingFace 模型下载；文本行严守中英文零串语（`tests/test_doctor_lang.py`）。另记：`2146b73` 精简 Python shim 引发的 `tests/test_why.py`（`sdk/lmemory/why.py` 无 `explain`）、`tests/test_mcp_server.py` 3 项旧断言、`tests/test_team_concurrency.py`（`bench/team/load.py` 调用已移除 `team.add_user`）与 `tests/test_intraday_capture.py` 属基线既有漂移，本轮未篡改既有基线文件。

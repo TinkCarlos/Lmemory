@@ -198,7 +198,8 @@ def test_install_records_from_now_by_default_and_imports_past_sessions_only_when
     assert json.loads((tmp_path / "state/import.json").read_text(encoding="utf-8"))["consent"] is True  # 钩子从现在起记
     res, out = _boot(env, "--lang", "zh", "--vault", str(tmp_path / "v3"), "--no-timer", "--all")
     assert res.returncode == 0 and out["imported"] == 1 and out["distilled"] == 0, res.stdout[-1500:]
-    assert "从现在起它自己记" in res.stdout and "不调任何模型" in res.stdout
+    assert "从现在起它自己记" in res.stdout and "默认保留本地原文" in res.stdout
+    assert json.loads((tmp_path / "state/import.json").read_text(encoding="utf-8"))["distill"] is False
     assert len(list((tmp_path / "v3/05 时间日志/会话摘录").glob("*.md"))) == 1
     assert "现在就可以问你的 agent" in res.stdout
 
@@ -214,9 +215,12 @@ def test_install_offers_claude_mem_and_imports_it_on_a_yes(tmp_path):
     res, out = _boot(env, "--lang", "zh", "--vault", str(tmp_path / "v2"), "--no-timer")  # 默认：不导以前的
     assert res.returncode == 0 and out["claude_mem"] == 0, res.stdout[-1500:]
     res, out = _boot(env, "--lang", "zh", "--vault", str(tmp_path / "v2"), "--no-timer", "--all")  # --all：导
-    assert res.returncode == 0 and out["claude_mem"] == 3, res.stdout[-1500:]
-    assert "从 claude-mem 导入了 3 个会话、4 条决定和改动" in res.stdout
-    assert (tmp_path / "v2/02 经验与方法/从 claude-mem 导入/shop 的决定（claude-mem）.md").is_file()
+    assert res.returncode == 0 and out["claude_mem"] == 4, res.stdout[-1500:]
+    assert "从 claude-mem 导入了 4 条记录" in res.stdout
+    folder = tmp_path / "v2/02 经验与方法/从 claude-mem 导入"
+    for name in ("shop", "api"):
+        body = (folder / f"{name} 的决定（claude-mem）.md").read_text(encoding="utf-8")
+        assert body.count("\n- (") == 2 and "CI takes 12 minutes" not in body
 
 
 def test_default_install_asks_nothing_and_an_upgrade_keeps_what_is_on(tmp_path, monkeypatch):

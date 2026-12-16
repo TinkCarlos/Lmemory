@@ -3,7 +3,7 @@ use crate::config::{acquire_named_lock, atomic_write, env_flag_on, expand_tilde,
 use crate::import;
 use crate::index;
 use crate::kb;
-use crate::markdown::{in_force, split_frontmatter};
+use crate::markdown::{in_force, page_scope, split_frontmatter};
 use crate::recall;
 use crate::redact::{human_words, is_machine_noise, is_secret_page, redact, unwrap_user_text};
 use crate::tokenize::is_cjk;
@@ -18,7 +18,7 @@ use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use walkdir::WalkDir;
@@ -78,9 +78,7 @@ fn trunc_chars(s: &str, max_chars: usize) -> String {
 }
 fn in_distill_env() -> bool { env_flag_on("LMEMORY_IN_DISTILL", false) }
 pub fn consented() -> bool { fs::read_to_string(state_dir().join("import.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["consent"].as_bool()).unwrap_or(false) }
-fn contains_no_capture(text: &str) -> bool {
-    text.split_whitespace().any(|tok| { let l = tok.to_lowercase(); l == "#nocapture" || l.trim_end_matches(&['.', ',', '!', '?', ';', ':', ')', ']', '}', '。', '，', '！', '？'][..]) == "#nocapture" })
-}
+fn contains_no_capture(text: &str) -> bool { import::has_no_capture_marker(text) }
 fn own_words(text: &str) -> String {
     let norm = text.replace("\r\n", "\n");
     let stripped = UNCLOSED_ATTACHED_RE.replace_all(&norm, "");
@@ -114,25 +112,48 @@ fn active_prompt_routes() -> Vec<&'static str> {
 
 fn query_active_facts(vault: &Path, root: &str, strict_confirmed: bool) -> Vec<(String, String, bool)> {
     let Ok(mut con) = index::connect(&index::cache_path(vault)) else { return Vec::new(); };
-    let _ = index::refresh(vault, &mut con, false);
-    let cut = (Local::now().date_naive() - Duration::days(DAYS_WINDOW)).format("%Y-%m-%d").to_string();
-    let Ok(mut stmt) = con.prepare("SELECT entity, value, old_value, rel FROM memory_facts WHERE project_root = ?1 AND status = 'active' AND fact_kind <> 'guardrail' AND (day = '' OR day >= ?2) ORDER BY CASE WHEN value LIKE '%→%' OR old_value <> '' THEN 0 ELSE 1 END ASC, day DESC, hm DESC, fact_id DESC") else { return Vec::new(); };
-    let mut conf_cache = HashMap::new();
+    if index::refresh_with_embed(vault, &mut con, false, false).is_err() { return Vec::new(); }
+    recent_facts(&con, vault, root, strict_confirmed, None)
+}
+
+pub(crate) fn recent_facts(
+    con: &rusqlite::Connection, vault: &Path, root: &str, strict_confirmed: bool,
+    relevant: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<(String, String, bool)> {
+    let today = crate::ops::effective_today();
+    let cut = (today - Duration::days(DAYS_WINDOW)).format("%Y-%m-%d").to_string();
+    let Ok(mut stmt) = con.prepare("SELECT entity, value, old_value, rel, line_no FROM memory_facts WHERE project_root = ?1 AND status = 'active' AND fact_kind <> 'guardrail' AND (day = '' OR day >= ?2) ORDER BY CASE WHEN value LIKE '%→%' OR old_value <> '' THEN 0 ELSE 1 END ASC, day DESC, hm DESC, fact_id DESC") else { return Vec::new(); };
+    let today = today.to_string();
+    let mut verified = HashMap::new();
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
-    if let Ok(rows) = stmt.query_map(params![root, cut], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))) {
-        for (ent, val, old_val, rel) in rows.flatten() {
+    if let Ok(rows) = stmt.query_map(params![root, cut], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, usize>(4)?))) {
+        for (ent, val, old_val, rel, line) in rows.flatten() {
             let (es, vs) = (ent.split_whitespace().collect::<Vec<_>>().join(" "), val.split_whitespace().collect::<Vec<_>>().join(" "));
             if vs.is_empty() { continue; }
             let is_corr = !old_val.trim().is_empty() || vs.contains('→');
-            let ok = *conf_cache.entry(rel.clone()).or_insert_with(|| fs::read_to_string(vault.join(&rel)).ok().is_some_and(|t| {
-                let m = split_frontmatter(&t).0;
-                matches!(m.get("status").map(|s| s.to_lowercase()).as_deref(), Some("active" | "confirmed" | "adopted")) || m.get("confirmed").is_some_and(|s| s.eq_ignore_ascii_case("true"))
-            }));
-            if strict_confirmed && !ok && !is_corr { continue; }
             let fmt = if !old_val.trim().is_empty() && !es.is_empty() && !matches!(es.to_lowercase().as_str(), "general" | "rule") && !vs.to_lowercase().contains(&es.to_lowercase()) { format!("{es}：{vs}") } else { vs };
+            if relevant.is_some_and(|matches| !matches(&fmt)) { continue; }
+            // The index is only a candidate list. Verify original fields once per page in all modes.
+            let page = verified.entry(rel.clone()).or_insert_with(|| {
+                let path = zones::normalize_inside_vault(vault, &rel).ok()?;
+                let raw = fs::read_to_string(path).ok()?;
+                let meta = split_frontmatter(&raw).0;
+                let canon = zones::canon(vault, &rel);
+                if !in_force(&meta, &today) || !crate::markdown::model_source_allowed(&canon, &meta, true) { return None; }
+                let status = meta.get("status").map_or("", String::as_str);
+                let confirmed = matches!(status.to_lowercase().as_str(), "active" | "confirmed" | "adopted")
+                    || meta.get("confirmed").is_some_and(|s| s.eq_ignore_ascii_case("true"));
+                let tier = crate::markdown::tier_of(&canon, status);
+                Some((confirmed, crate::markdown::extract_facts_from_page(&rel, &canon, &meta, &raw, tier, status)))
+            });
+            let Some((ok, facts)) = page.as_ref() else { continue; };
+            if !facts.iter().any(|f| f.line_no == line && f.project_root == root && f.entity == ent
+                && f.value == val && f.old_value == old_val && f.fact_kind != "guardrail") { continue; }
+            let ok = *ok;
+            if strict_confirmed && !ok && !is_corr { continue; }
             if seen.insert(fmt.trim_end_matches(&[' ', '。', '.', '；', ';'][..]).to_lowercase()) {
                 out.push((fmt, zones::canon(vault, &rel), ok));
-                if out.len() >= MAX_LINES { break; }
+                if relevant.is_none() && out.len() >= MAX_LINES { break; }
             }
         }
     }
@@ -141,16 +162,25 @@ fn query_active_facts(vault: &Path, root: &str, strict_confirmed: bool) -> Vec<(
 
 fn query_active_guardrails(vault: &Path, root: &str) -> Vec<(String, String, String, usize)> {
     let Ok(mut con) = index::connect(&index::cache_path(vault)) else { return Vec::new(); };
-    let _ = index::refresh(vault, &mut con, false);
-    let rname = if root.is_empty() { "" } else { Path::new(root).file_name().and_then(|s| s.to_str()).unwrap_or("") };
+    if index::refresh_with_embed(vault, &mut con, false, false).is_err() { return Vec::new(); }
+    let today = crate::ops::effective_today().to_string();
+    let ctx = recall::RecallProjectCtx::from_arg(root);
     let Ok(mut stmt) = con.prepare("SELECT scope, project_root, entity, value, rel, occurrences FROM memory_facts WHERE fact_kind = 'guardrail' AND status = 'active' ORDER BY CASE WHEN scope = 'project' THEN 0 ELSE 1 END ASC, occurrences DESC, day DESC, fact_id DESC") else { return Vec::new(); };
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
     if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5).unwrap_or(1).max(1) as usize))) {
         for (sc, pr, ent, val, rel, occ) in rows.flatten() {
             let vs = val.split_whitespace().collect::<Vec<_>>().join(" ");
-            if vs.is_empty() || (sc == "project" && !((!root.is_empty() && pr.eq_ignore_ascii_case(root)) || (!rname.is_empty() && ent.eq_ignore_ascii_case(rname)))) { continue; }
+            if vs.is_empty() || (sc != "global" && !ctx.as_ref().is_some_and(|c| c.matches_rule(&ent, &pr))) { continue; }
+            let Ok(path) = zones::normalize_inside_vault(vault, &rel) else { continue; };
+            let Ok(raw) = fs::read_to_string(path) else { continue; };
+            let meta = split_frontmatter(&raw).0;
+            let canon = zones::canon(vault, &rel);
+            if meta.get("type").is_none_or(|t| t != "guardrail")
+                || !prompt_meta_visible(&canon, &meta, &today, ctx.as_ref()) { continue; }
+            let facts = crate::markdown::extract_facts_from_page(&rel, &canon, &meta, &raw, "rule", "active");
+            if !facts.iter().any(|f| f.scope == sc && f.project_root == pr && f.entity == ent && f.value == val) { continue; }
             if seen.insert(vs.trim_end_matches(&[' ', '。', '.', '；', ';'][..]).to_lowercase()) {
-                out.push((sc, vs, zones::canon(vault, &rel), occ));
+                out.push((sc, vs, canon, occ));
                 if out.len() >= MAX_LINES { break; }
             }
         }
@@ -200,13 +230,14 @@ fn compact_start_text(vault: &Path, root: &str, mode: &str) -> String {
     if standing_index_enabled() && has_own_alias_table(vault) { if v_en { t_en } else { t_zh }.into() } else { String::new() }
 }
 
-fn format_skills_digest(vault: &Path, root: &str, max_chars: usize) -> String {
+fn format_skills_digest(vault: &Path, root: &str, max_chars: usize, session: Option<&str>) -> String {
     if !crate::ops::experience_digest_on() || !env_flag_on("LMEMORY_SKILLS", true) { return String::new(); }
     let items = crate::ops::skills_listing_for_project(vault, root);
     if items.is_empty() { return String::new(); }
     let en = zones::lang(vault) == "en" || items.iter().filter(|(_, n, _, w)| !has_cjk(n) && !has_cjk(w)).count() * 2 > items.len();
-    let head = if en { "Lmemory skills (procedures grown from experience cards; fetch full steps with `lmemory_skill` by id):" } else { "Lmemory 技能（从经验卡长出来的做法；需要时用 `lmemory_skill` 按编号读取完整步骤）：" };
+    let head = if en { "Lmemory skills (use `lmemory_skill` with id and absolute cwd):" } else { "Lmemory 技能（用 `lmemory_skill` 传编号 id 和当前目录绝对路径 cwd 读取完整步骤）：" };
     let (mut lines, mut used) = (vec![head.to_string()], head.chars().count());
+    let mut shown = Vec::new();
     for (id, name, st, uw) in items {
         let dm = if st == "draft" { if en { " (draft)" } else { "（草稿）" } } else { "" };
         let row = redact(&match (en, uw.is_empty()) {
@@ -215,16 +246,21 @@ fn format_skills_digest(vault: &Path, root: &str, max_chars: usize) -> String {
         });
         let c = row.chars().count() + 1; if used + c > max_chars { break; }
         used += c; lines.push(row);
+        shown.push(id);
+    }
+    if let Some(session) = session {
+        if let Err(e) = crate::ops::record_skill_offers(vault, session, &shown) { eprintln!("lmemory: skill offers: {e}"); }
     }
     if lines.len() <= 1 { String::new() } else { lines.join("\n") }
 }
 
-fn build_standing_index(vault: &Path, room_chars: usize) -> String {
+fn build_standing_index(vault: &Path, root: &str, room_chars: usize) -> String {
     if !standing_index_enabled() || room_chars < INDEX_MIN_CHARS || !has_own_alias_table(vault) { return String::new(); }
-    let (cap, today, rows) = (room_chars.min(INDEX_MAX_CHARS), Local::now().format("%Y-%m-%d").to_string(), canonical::load_rows(vault));
+    let ctx = recall::RecallProjectCtx::from_arg(root);
+    let (cap, today, rows) = (room_chars.min(INDEX_MAX_CHARS), crate::ops::effective_today().to_string(), canonical::load_rows(vault));
     let mut by_rel: BTreeMap<String, (Vec<String>, String)> = BTreeMap::new();
     for r in rows {
-        let Some((cur, _)) = resolve_current_live_page(vault, &r.rel, &today) else { continue; };
+        let Some((cur, _)) = resolve_current_live_page(vault, &r.rel, &today, ctx.as_ref(), &r.anchor) else { continue; };
         let e = by_rel.entry(cur.clone()).or_insert_with(|| (Vec::new(), String::new()));
         for a in r.aliases { if !e.0.contains(&a) { e.0.push(a); } }
         if cur == r.rel && e.1.is_empty() { e.1 = r.anchor; }
@@ -251,7 +287,21 @@ fn build_standing_index(vault: &Path, room_chars: usize) -> String {
     let mut all = vec![head.into()]; all.extend(lines); all.push(tail); all.join("\n")
 }
 
+pub(crate) fn focused_start(mode: &str) -> bool {
+    mode.trim().eq_ignore_ascii_case("focused") || (mode.trim().is_empty() && !env_flag_on("LMEMORY_FULL_START", false))
+}
+
 pub fn start_text(vault: &Path, cwd: &str, mode: &str) -> String {
+    render_start(vault, cwd, mode, None)
+}
+
+fn hook_start(vault: &Path, cwd: &str, mode: &str, agent: &str, sid: &str) -> String {
+    let track = !focused_start(mode) && !import::capture_disabled_by_env() && consented()
+        && !import::is_eval_or_temp_cwd(cwd) && !import::excluded_project(cwd) && !session_opted_out(agent, sid);
+    render_start(vault, cwd, mode, track.then(|| format!("{agent}:{sid}")).as_deref())
+}
+
+fn render_start(vault: &Path, cwd: &str, mode: &str, session: Option<&str>) -> String {
     if !vault.is_dir() { return String::new(); }
     let raw_root = if cwd.trim().is_empty() { String::new() } else { project_root(cwd) };
     let root = if !raw_root.is_empty() && crate::config::is_container_parent_dir(Path::new(&raw_root)) {
@@ -272,6 +322,18 @@ pub fn start_text(vault: &Path, cwd: &str, mode: &str) -> String {
         }).collect();
         format!("{h}\n{}", rows.join("\n"))
     };
+    // SessionStart has no task. Keep the exact rule block, and defer optional context to local MCP.
+    if focused_start(mode) {
+        let tip = if g_en {
+            "lmemory_ask: project + correction for rules and task hints, search for history. Verify sources. No hit means unknown."
+        } else {
+            "lmemory_ask 用 project 和 correction 查规则与相关提示，search 查历史。核对原文，无命中不猜。"
+        };
+        if guardrails_part.is_empty() {
+            return if consented() || (standing_index_enabled() && has_own_alias_table(vault)) { tip.into() } else { String::new() };
+        }
+        return format!("{guardrails_part}\n{tip}");
+    }
     let facts = if consented() && !root.is_empty() { query_active_facts(vault, &root, false) } else { Vec::new() };
     let dec_part = if facts.is_empty() { String::new() } else {
         let den = zones::lang(vault) == "en" || !facts.iter().any(|(l, _, _)| has_cjk(l));
@@ -281,7 +343,7 @@ pub fn start_text(vault: &Path, cwd: &str, mode: &str) -> String {
         s
     };
     let exp_part = if crate::ops::experience_digest_on() { crate::ops::experience_digest_text(vault, EXPERIENCE_MAX_CHARS) } else { String::new() };
-    let sk_part = format_skills_digest(vault, &root, SKILLS_MAX_CHARS);
+    let sk_part = format_skills_digest(vault, &root, SKILLS_MAX_CHARS, session);
     let en = zones::lang(vault) == "en" || exp_part.contains("How to use:") || sk_part.contains("Lmemory skills") || dec_part.starts_with("Lmemory: decisions recorded");
     let (tf, tw, nl) = if en {
         ("Lmemory tools (MCP server lmemory; look them up by name if your tool list does not show them): lmemory_ask for what was decided before; when the user changes a decision or says to do something differently from now on, call lmemory_correct in that same turn (also when lmemory_ask finds nothing about the old one: leave old out); when this session met an error or a wrong result and you found the cause and fixed it, call lmemory_learn before your final reply.",
@@ -294,7 +356,7 @@ pub fn start_text(vault: &Path, cwd: &str, mode: &str) -> String {
     };
     let mut secs: Vec<String> = [guardrails_part, dec_part, exp_part, sk_part].into_iter().filter(|s| !s.is_empty()).collect();
     let head_u: usize = secs.iter().map(|s| s.chars().count() + 2).sum();
-    let idx_part = build_standing_index(vault, START_MAX_CHARS.saturating_sub(head_u + tf.chars().count().max(tw.chars().count()) + nl.chars().count() + 3));
+    let idx_part = build_standing_index(vault, &root, START_MAX_CHARS.saturating_sub(head_u + tf.chars().count().max(tw.chars().count()) + nl.chars().count() + 3));
     if secs.is_empty() && idx_part.is_empty() { return String::new(); }
     let chosen = format!("{} {nl}", if idx_part.is_empty() { tf } else { tw });
     if !idx_part.is_empty() { secs.push(idx_part); }
@@ -363,7 +425,7 @@ fn sentence_at_byte(text: &str, pos_byte: usize) -> String {
 fn resolve_vault_link(vault: &Path, target: &str, near_rel: &str, anywhere: bool) -> Option<String> {
     let raw = target.trim().trim_matches('"').trim_matches('\'');
     let inner = WIKILINK_CAPTURE_RE.captures(raw).map(|c| c[1].trim().to_string()).unwrap_or_else(|| raw.trim_start_matches("[[").trim_end_matches("]]").trim().into());
-    if inner.is_empty() { return None; }
+    if inner.is_empty() || Path::new(&inner).is_absolute() || inner.split(['/', '\\']).any(|p| p == "..") { return None; }
     let name = if inner.ends_with(".md") { inner } else { format!("{inner}.md") };
     if let Some(par) = (!near_rel.is_empty()).then(|| Path::new(near_rel).parent()).flatten() {
         let c = par.join(&name).to_string_lossy().replace('\\', "/").trim_start_matches('/').to_string();
@@ -377,14 +439,22 @@ fn resolve_vault_link(vault: &Path, target: &str, near_rel: &str, anywhere: bool
         .and_then(|e| e.path().strip_prefix(vault).ok().map(|rp| rp.to_string_lossy().replace('\\', "/")))
 }
 
-fn resolve_current_live_page(vault: &Path, start_rel: &str, today: &str) -> Option<(String, String)> {
+fn resolve_current_live_page(vault: &Path, start_rel: &str, today: &str, ctx: Option<&recall::RecallProjectCtx>, anchor: &str) -> Option<(String, String)> {
     let (mut rel, mut seen) = (start_rel.to_string(), Vec::new());
     for _ in 0..4 {
-        let p = vault.join(&rel);
+        let p = zones::normalize_inside_vault(vault, &rel).ok()?;
         if !p.is_file() || kb::is_kb_rel(vault, &rel) { return None; }
-        let meta = split_frontmatter(&fs::read_to_string(&p).ok()?).0;
+        let raw = fs::read_to_string(&p).ok()?;
+        let (meta, body) = split_frontmatter(&raw);
         let canon_rel = zones::canon(vault, &rel);
-        if in_force(&meta, today) { return (!is_secret_page(&canon_rel, &meta)).then(|| (rel, seen.first().cloned().unwrap_or_default())); }
+        if in_force(&meta, today) {
+            if !prompt_meta_visible(&canon_rel, &meta, today, ctx)
+                || (!anchor.is_empty() && !canonical::anchor_grounded_in_body(body, anchor)) { return None; }
+            return Some((rel, seen.first().cloned().unwrap_or_default()));
+        }
+        if !prompt_scope_matches(&canon_rel, &meta, ctx) || is_secret_page(&canon_rel, &meta)
+            || !crate::markdown::in_valid_window(meta.get("valid_from").map_or("", String::as_str),
+                meta.get("invalid_at").map_or("", String::as_str), today) { return None; }
         let st = meta.get("status").map(|s| s.trim().to_lowercase()).unwrap_or_default();
         if !crate::markdown::DEAD_STATUSES.contains(&st.as_str()) { return None; }
         let nxt = resolve_vault_link(vault, meta.get("superseded_by").map(String::as_str).unwrap_or(""), &rel, true)?;
@@ -394,7 +464,30 @@ fn resolve_current_live_page(vault: &Path, start_rel: &str, today: &str) -> Opti
     None
 }
 
-fn describe_recollected_page(vault: &Path, real_rel: &str, anchor: &str, older_rel: &str, today: &str, route: &'static str, word: &str, sentence: &str, provisional: bool) -> RecollectHit {
+fn prompt_page_visible(vault: &Path, rel: &str, today: &str, ctx: Option<&recall::RecallProjectCtx>) -> bool {
+    let Ok(path) = zones::normalize_inside_vault(vault, rel) else { return false; };
+    let Ok(raw) = fs::read_to_string(path) else { return false; };
+    prompt_meta_visible(&zones::canon(vault, rel), &split_frontmatter(&raw).0, today, ctx)
+}
+
+fn prompt_meta_visible(canon: &str, m: &BTreeMap<String, String>, today: &str, ctx: Option<&recall::RecallProjectCtx>) -> bool {
+    if !in_force(m, today) || is_secret_page(canon, m) { return false; }
+    let rule = m.get("type").is_some_and(|t| t == "guardrail");
+    if rule && m.get("status").is_none_or(|s| s != "active") { return false; }
+    prompt_scope_matches(canon, m, ctx)
+}
+
+fn prompt_scope_matches(canon: &str, m: &BTreeMap<String, String>, ctx: Option<&recall::RecallProjectCtx>) -> bool {
+    let rule = m.get("type").is_some_and(|t| t == "guardrail");
+    let scope = page_scope(canon, m);
+    if scope == "project" || (rule && scope != "global") {
+        return ctx.is_some_and(|c| c.matches_rule(m.get("project").map_or("", String::as_str),
+            m.get("project_root").map_or("", String::as_str)));
+    }
+    true
+}
+
+fn describe_recollected_page(vault: &Path, ctx: Option<&recall::RecallProjectCtx>, real_rel: &str, anchor: &str, older_rel: &str, today: &str, route: &'static str, word: &str, sentence: &str, provisional: bool) -> RecollectHit {
     let raw = fs::read_to_string(vault.join(real_rel)).unwrap_or_default();
     let (meta, body) = split_frontmatter(&raw);
     let canon_rel = zones::canon(vault, real_rel);
@@ -408,16 +501,13 @@ fn describe_recollected_page(vault: &Path, real_rel: &str, anchor: &str, older_r
         notes.push(("changed".into(), format!("{}: {}", lc[1].trim(), WIKILINK_CAPTURE_RE.replace_all(lc[2].trim(), "$1").trim())));
     }
     let old_tgt = (!older_rel.is_empty()).then(|| older_rel.to_string()).or_else(|| meta.get("supersedes").and_then(|s| resolve_vault_link(vault, s, real_rel, true)));
-    if let Some(ref or) = old_tgt { notes.push(("older".into(), zones::canon(vault, or))); }
+    if let Some(or) = old_tgt.as_ref().filter(|r| prompt_page_visible(vault, r, today, ctx)) { notes.push(("older".into(), zones::canon(vault, or))); }
     let mut related = Vec::new();
     for c in WIKILINK_CAPTURE_RE.captures_iter(body) {
         if let Some(r) = resolve_vault_link(vault, &c[1], real_rel, false).filter(|r| r != real_rel && old_tgt.as_deref() != Some(r.as_str())) {
-            if let Ok(lt) = fs::read_to_string(vault.join(&r)) {
-                let lm = split_frontmatter(&lt).0;
-                if in_force(&lm, today) && !is_secret_page(&zones::canon(vault, &r), &lm) {
-                    let rs = Path::new(&r).file_stem().and_then(|s| s.to_str()).unwrap_or(&r).to_string();
-                    if !related.contains(&rs) { related.push(rs); }
-                }
+            if prompt_page_visible(vault, &r, today, ctx) {
+                let rs = Path::new(&r).file_stem().and_then(|s| s.to_str()).unwrap_or(&r).to_string();
+                if !related.contains(&rs) { related.push(rs); }
             }
         }
         if related.len() >= 2 { break; }
@@ -437,7 +527,7 @@ pub fn recollect_hits_with_project(vault: &Path, text: &str, routes_filter: Opti
     if said.is_empty() || said.chars().count() > PROSE_MAX { return Vec::new(); }
     let (norm_s, bo, cuts) = squash_with_boundaries(&said);
     if norm_s.is_empty() { return Vec::new(); }
-    let (s_chars, today) = (norm_s.chars().count(), Local::now().format("%Y-%m-%d").to_string());
+    let (s_chars, today) = (norm_s.chars().count(), crate::ops::effective_today().to_string());
 
     let mut phrases = Vec::new();
     for r in canonical::load_rows(vault) {
@@ -459,11 +549,7 @@ pub fn recollect_hits_with_project(vault: &Path, text: &str, routes_filter: Opti
         }
     }
 
-    let guardrail_ok = |real_rel: &str| project_ctx.is_none_or(|ctx| fs::read_to_string(vault.join(real_rel)).ok().is_none_or(|raw| {
-        let m = split_frontmatter(&raw).0;
-        m.get("type").map(String::as_str) != Some("guardrail") || m.get("scope").map(|s| s.trim().to_lowercase()).as_deref() != Some("project")
-            || ctx.matches_doc(m.get("project").map(String::as_str).unwrap_or(""), m.get("project_root").map(String::as_str).unwrap_or(""))
-    }));
+    let guardrail_ok = |rel: &str| prompt_page_visible(vault, rel, &today, project_ctx);
 
     #[derive(Clone)]
     struct RM { entry: PhraseEntry, real_rel: String, older_rel: String, span: (usize, usize) }
@@ -473,8 +559,7 @@ pub fn recollect_hits_with_project(vault: &Path, text: &str, routes_filter: Opti
         if !use_routes.contains(&entry.route) || !(entry.learned || entry.norm_phrase == norm_s || ac >= 4 || ac * 2 >= s_chars) || !norm_s.contains(&entry.norm_phrase) { continue; }
         let spans = find_word_spans(&entry.norm_phrase, &norm_s, &cuts);
         if spans.is_empty() { continue; }
-        let Some((cur, older)) = resolve_current_live_page(vault, &entry.rel, &today) else { continue; };
-        if !guardrail_ok(&cur) { continue; }
+        let Some((cur, older)) = resolve_current_live_page(vault, &entry.rel, &today, project_ctx, &entry.anchor) else { continue; };
         if cur != entry.rel { entry.anchor.clear(); }
         for span in spans { live_m.push(RM { entry: entry.clone(), real_rel: cur.clone(), older_rel: older.clone(), span }); }
     }
@@ -491,23 +576,28 @@ pub fn recollect_hits_with_project(vault: &Path, text: &str, routes_filter: Opti
     chosen.sort_by(|a, b| (a.entry.route != "alias").cmp(&(b.entry.route != "alias")).then_with(|| (b.span.1 - b.span.0).cmp(&(a.span.1 - a.span.0))).then_with(|| a.span.0.cmp(&b.span.0)));
 
     let (db_p, gate_on) = (index::cache_path(vault), env_flag_on("LMEMORY_RECALL_GATE", true));
-    let r_opt = ((!chosen.is_empty() && gate_on) || use_routes.contains(&"recall")).then(|| db_p.is_file().then(|| index::connect(&db_p).ok().map(|mut con| recall::recall_with_project(vault, &mut con, &said, "", (recall::DEFAULT_LIMIT, recall::DIRECT_FIRST), 0, false, true, project_ctx))).flatten()).flatten();
+    let r_opt = if db_p.is_file() && ((!chosen.is_empty() && gate_on) || use_routes.contains(&"recall")) {
+        index::connect(&db_p).ok().map(|mut con| recall::recall_with_models(
+            vault, &mut con, &said, "", (recall::DEFAULT_LIMIT, recall::DIRECT_FIRST), 0, false, true, project_ctx,
+            !crate::embed::remote_embedding_configured(),
+        ))
+    } else { None };
     if !chosen.is_empty() && gate_on && r_opt.as_ref().is_none_or(|r| r.confidence != "none" || r.strong >= GATE_STRONG).then_some(()).is_none() {
         chosen.clear(); seen_p.clear();
     }
 
     let mut out: Vec<RecollectHit> = chosen.into_iter().take(PER_PROMPT).map(|m| {
-        describe_recollected_page(vault, &m.real_rel, &m.entry.anchor, &m.older_rel, &today, m.entry.route, &m.entry.word, &sentence_at_byte(&said, bo.get(m.span.0).copied().unwrap_or(0)), m.entry.provisional)
+        describe_recollected_page(vault, project_ctx, &m.real_rel, &m.entry.anchor, &m.older_rel, &today, m.entry.route, &m.entry.word, &sentence_at_byte(&said, bo.get(m.span.0).copied().unwrap_or(0)), m.entry.provisional)
     }).collect();
 
     if use_routes.contains(&"recall") && out.len() < PER_PROMPT {
         if let Some(ref res) = r_opt.as_ref().filter(|r| !(crate::config::strict_mode(vault) && r.history_matches != Some(1)) && !r.partial && matches!(r.confidence.as_str(), "medium" | "high") && r.margin >= RECALL_MARGIN) {
             if let Some(top) = res.hits.first().filter(|t| !matches!(t.tier.as_str(), "log" | "dead")) {
-                if let Some((cur, older)) = resolve_current_live_page(vault, &zones::real(vault, &top.rel), &today).filter(|(c, _)| !seen_p.contains(c) && guardrail_ok(c)) {
+                if let Some((cur, older)) = resolve_current_live_page(vault, &zones::real(vault, &top.rel), &today, project_ctx, "").filter(|(c, _)| !seen_p.contains(c)) {
                     let dtype = split_frontmatter(&fs::read_to_string(vault.join(&cur)).unwrap_or_default()).0.get("type").map(|s| s.to_lowercase()).unwrap_or_default();
                     if !matches!(dtype.as_str(), "log" | "daily-log" | "session" | "session-excerpt" | "correction-candidates") {
                         let old_eff = if !older.is_empty() { older } else { res.conflict.as_ref().filter(|c| c.newer == top.rel).map(|c| zones::real(vault, &c.older)).filter(|o| !o.is_empty() && o != &cur).unwrap_or_default() };
-                        out.push(describe_recollected_page(vault, &cur, "", &old_eff, &today, "recall", &res.query_tokens.iter().take(4).cloned().collect::<Vec<_>>().join(" "), &sentence_at_byte(&said, 0), false));
+                        out.push(describe_recollected_page(vault, project_ctx, &cur, "", &old_eff, &today, "recall", &res.query_tokens.iter().take(4).cloned().collect::<Vec<_>>().join(" "), &sentence_at_byte(&said, 0), false));
                     }
                 }
             }
@@ -517,11 +607,7 @@ pub fn recollect_hits_with_project(vault: &Path, text: &str, routes_filter: Opti
     let ptoks: HashSet<String> = crate::tokenize::tokens(&said).into_iter().filter(|t| t.chars().count() >= 2).collect();
     if !ptoks.is_empty() {
         let mut gcands: Vec<(usize, crate::ops::GuardrailRecord)> = crate::ops::list_guardrails(vault, "", "").into_iter().filter_map(|g| {
-            if g.scope == "project" {
-                let exp = !g.project.is_empty() && said.to_lowercase().contains(&g.project.to_lowercase());
-                if !project_ctx.map_or(exp, |c| c.matches_doc(&g.project, &g.project_root) || exp) { return None; }
-            }
-            if seen_p.contains(&g.rel) { return None; }
+            if seen_p.contains(&g.rel) || !guardrail_ok(&g.rel) { return None; }
             let htoks: HashSet<String> = crate::tokenize::tokens(&format!("{} {} {}", g.when, g.wrong, g.rule)).into_iter().filter(|t| t.chars().count() >= 2).collect();
             let hits: Vec<_> = ptoks.intersection(&htoks).collect();
             let strong = hits.iter().filter(|t| !(t.is_ascii() && t.len() < 4)).count();
@@ -531,7 +617,7 @@ pub fn recollect_hits_with_project(vault: &Path, text: &str, routes_filter: Opti
         for (_, g) in gcands.into_iter().take(2) {
             if out.len() >= PER_PROMPT + 1 { break; }
             let st = if g.scope == "global" { "[通用]" } else { "[项目]" };
-            let mut hit = describe_recollected_page(vault, &g.rel, "", "", &today, "guardrail", &format!("防错规则{st}"), &sentence_at_byte(&said, 0), false);
+            let mut hit = describe_recollected_page(vault, project_ctx, &g.rel, "", "", &today, "guardrail", &format!("防错规则{st}"), &sentence_at_byte(&said, 0), false);
             hit.how = trunc_chars(&redact(&format!("{st} {}", g.rule)), HOW_MAX);
             seen_p.insert(g.rel); out.insert(0, hit);
         }
@@ -547,16 +633,54 @@ fn safe_session_key(agent: &str, session_id: &str) -> String {
 #[derive(Serialize, Deserialize, Default)]
 struct SessionRecalledState { #[serde(default)] given: BTreeMap<String, String>, #[serde(default)] n: usize }
 
-fn reset_session_recalled(agent: &str, sid: &str) {
+fn reset_session_recalled(vault: &Path, agent: &str, sid: &str) {
     if sid.is_empty() { return; }
-    let sf = state_dir().join("recalled").join(format!("{}.json", safe_session_key(agent, sid)));
+    let sf = crate::config::vault_state_dir(vault).join("recalled").join(format!("{}.json", safe_session_key(agent, sid)));
     if sf.exists() { let _ = atomic_write(&sf, br#"{"given":{},"n":0}"#); }
 }
 
+fn opt_out_path(agent: &str, sid: &str) -> Result<PathBuf, String> {
+    if sid.is_empty() { return Err("missing session id".into()); }
+    let agent = if agent == "claude-code" { "claude" } else { agent };
+    Ok(state_dir().join("recalled").join(format!("{}.last.nocapture", safe_session_key(agent, sid))))
+}
+
+fn opt_out_fallback(path: &Path) -> PathBuf {
+    state_dir().join(format!("nocapture-{}", sha256_hex(path.as_os_str().as_encoded_bytes())))
+}
+
+pub(crate) fn session_opt_out_status(agent: &str, sid: &str) -> Result<bool, String> {
+    let path = opt_out_path(agent, sid)?;
+    for marker in [&path, &opt_out_fallback(&path)] {
+        match fs::symlink_metadata(marker) {
+            Ok(meta) if meta.is_file() => return fs::File::open(marker).map(|_| true).map_err(|e| e.to_string()),
+            Ok(_) => return Err("invalid session opt-out marker".into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn persist_session_opt_out(agent: &str, sid: &str) -> Result<(), String> {
+    if session_opt_out_status(agent, sid)? { return Ok(()); }
+    let path = opt_out_path(agent, sid)?;
+    // A read-only recalled/ must not leave pending candidates eligible for a later run.
+    crate::import::write_verified(&path, b"").or_else(|primary| {
+        crate::import::write_verified(&opt_out_fallback(&path), b"")
+            .map_err(|secondary| format!("{primary}; fallback failed: {secondary}"))
+    })
+}
+
+pub(crate) fn session_opted_out(agent: &str, sid: &str) -> bool {
+    session_opt_out_status(agent, sid).unwrap_or(true)
+}
+
 fn session_nocapture(agent: &str, sid: &str, now_has: bool) -> bool {
-    if sid.is_empty() { return now_has; }
-    let f = state_dir().join("recalled").join(format!("{}.last.nocapture", safe_session_key(agent, sid)));
-    if now_has { if let Some(p) = f.parent() { let _ = fs::create_dir_all(p); } let _ = OpenOptions::new().create(true).write(true).open(&f); true } else { f.exists() }
+    if now_has {
+        if let Err(e) = persist_session_opt_out(agent, sid) { eprintln!("lmemory: cannot persist session opt-out: {e}"); }
+        true
+    } else { session_opted_out(agent, sid) }
 }
 
 pub fn render_recollected_hits(hits: &[RecollectHit]) -> String {
@@ -586,10 +710,16 @@ pub fn recollect_prompt(vault: &Path, text: &str, agent: &str, session_id: &str,
 }
 
 pub fn recollect_prompt_for_cwd(vault: &Path, text: &str, agent: &str, session_id: &str, cwd: &str, quiet: bool) -> String {
-    let pctx = recall::RecallProjectCtx::from_arg(cwd);
-    let mut hits = recollect_hits_with_project(vault, text, None, pctx.as_ref());
-    if !hits.is_empty() && !session_id.is_empty() {
-        let sf = state_dir().join("recalled").join(format!("{}.json", safe_session_key(agent, session_id)));
+    let remote = if !quiet && (cwd.is_empty() || Path::new(cwd).is_absolute()) && text.len() <= 32_768 {
+        crate::mcp::shared_prompt(vault, text, cwd)
+    } else { None };
+    let shared = remote.is_some();
+    let mut hits = remote.unwrap_or_else(|| {
+        let pctx = recall::RecallProjectCtx::from_arg(cwd);
+        recollect_hits_with_project(vault, text, None, pctx.as_ref())
+    });
+    if !quiet && !hits.is_empty() && !session_id.is_empty() {
+        let sf = crate::config::vault_state_dir(vault).join("recalled").join(format!("{}.json", safe_session_key(agent, session_id)));
         let mut st: SessionRecalledState = fs::read_to_string(&sf).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let mut kept = Vec::new();
         for h in hits {
@@ -600,14 +730,15 @@ pub fn recollect_prompt_for_cwd(vault: &Path, text: &str, agent: &str, session_i
         if !kept.is_empty() { if let Ok(js) = serde_json::to_string(&st) { let _ = atomic_write(&sf, js.as_bytes()); } }
         hits = kept;
     }
-    if !hits.is_empty() && !import::capture_disabled_by_env() {
-        let (dir, ts, ss) = (state_dir(), Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(), session_id.chars().take(8).collect::<String>());
-        let _ = fs::create_dir_all(&dir);
-        if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(dir.join("recalled.jsonl")) {
-            for h in &hits {
-                let mut o = json!({"ts": ts, "agent": agent, "session": ss, "route": h.route, "word": h.word, "sentence": if quiet { "" } else { &h.sentence }, "page": h.rel});
-                if !h.notes.is_empty() { o["notes"] = json!(h.notes.iter().map(|(k, v)| vec![k.clone(), v.clone()]).collect::<Vec<_>>()); }
-                let _ = writeln!(fh, "{o}");
+    if !quiet && !hits.is_empty() && !import::capture_disabled_by_env() && !crate::config::no_query_log() {
+        let ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let ss = session_id.chars().take(8).collect::<String>();
+        for h in &hits {
+            let mut o = json!({"ts":ts, "agent":agent, "session":ss, "route":h.route, "word":h.word, "sentence":h.sentence, "page":h.rel});
+            if !h.notes.is_empty() { o["notes"] = json!(h.notes); }
+            if let Err(e) = crate::config::append_event(vault, "recalled.jsonl", &o) {
+                eprintln!("lmemory: recall log not written: {e}");
+                break;
             }
         }
     }
@@ -620,6 +751,7 @@ pub fn recollect_prompt_for_cwd(vault: &Path, text: &str, agent: &str, session_i
             let _ = fs::write(&stamp, b"1");
             if let Ok(exe) = env::current_exe() {
                 let mut cmd = Command::new(exe); cmd.args(["recall", "--stats", "--vault"]).arg(vault).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                if shared || crate::embed::remote_embedding_configured() { cmd.env("LMEMORY_EMBED", "0"); }
                 detach_command(&mut cmd); let _ = cmd.spawn();
             }
         }
@@ -650,37 +782,64 @@ pub fn cli_recollect(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     0
 }
 
-fn append_correction_candidate(vault: &Path, agent: &str, session_id: &str, cwd: &str, text: &str, quiet: bool) {
-    if quiet || text.chars().count() > PROMPT_MAX || contains_no_capture(text) || !consented() || !vault.is_dir() { return; }
-    let Some(cue) = correction_cue(text) else { return; };
-    let now = Local::now();
-    let (day, hm, en) = (now.format("%Y-%m-%d").to_string(), now.format("%H:%M").to_string(), zones::lang(vault) == "en");
-    let folder = zones::path(vault, "05 时间日志/会话摘录");
-    let sfx = if en { "Correction candidates" } else { "纠正候选" };
-    let page = folder.join(format!("{day}｜{sfx}.md"));
-    let mut said = redact(text).split_whitespace().collect::<Vec<_>>().join(" ");
-    if said.chars().count() > CANDIDATE_MAX { said = format!("{} …", said.chars().take(CANDIDATE_MAX).collect::<String>().trim_end()); }
-    let proj = if cwd.trim().is_empty() {
-        String::new()
-    } else {
-        let r = project_root(cwd);
-        if crate::config::is_container_parent_dir(Path::new(&r)) {
-            String::new()
-        } else {
-            Path::new(&r).file_name().and_then(|s| s.to_str()).unwrap_or("").into()
-        }
-    };
-    let id: String = if agent == "codex" && !session_id.is_empty() && session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { session_id.into() } else { session_id.chars().take(8).collect() };
-    let sess = format!("{agent}:{}", if id.is_empty() { "?" } else { &id });
-    let line = if en { format!("- ({hm}) {said} — project {}, session `{sess}`, cue \"{cue}\", pending the next distill\n", if proj.is_empty() { "unknown" } else { &proj }) }
-        else { format!("- （{hm}）{said} — 项目 {}，会话 `{sess}`，命中「{cue}」，待下次蒸馏判定\n", if proj.is_empty() { "未知" } else { &proj }) };
-    let _ = fs::create_dir_all(&folder);
-    if !page.exists() {
-        let intro = if en { "What you said in a session that reads like a correction, noted on the spot by the hook (redacted). The next distill settles each one: one that holds goes into that session's digest, one that does not is marked here; both are listed in the memory changes page.\n\n" }
-            else { "你在会话里说过、读起来像纠正的话，hook 当场照录（已脱敏）。下一次增量蒸馏自动判定：成立的写进那个会话的提炼，不成立的就地标掉，两种都记进「记忆变更记录」。\n\n" };
-        let _ = fs::write(&page, format!("---\ntitle: \"{day} {sfx}\"\ntype: correction-candidates\nstatus: provisional\ndate: {day}\nsource: lmemory-hook\n---\n\n# {day} {sfx}\n\n{intro}"));
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct CorrectionCandidate {
+    pub id: String,
+    pub agent: String,
+    pub session: String,
+    pub project: String,
+    pub project_root: String,
+    pub text: String,
+    pub time: String,
+    pub cue: String,
+}
+
+impl CorrectionCandidate {
+    fn digest(&self) -> String {
+        let key = (&self.agent, &self.session, &self.project, &self.project_root, &self.time, &self.text, &self.cue);
+        sha256_hex(serde_json::to_string(&key).expect("string tuple").as_bytes())
     }
-    if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&page) { let _ = fh.write_all(line.as_bytes()); }
+}
+
+pub(crate) fn parse_candidate(line: &str) -> Option<CorrectionCandidate> {
+    let c: CorrectionCandidate = serde_json::from_str(line.strip_prefix("- lmemory-candidate ")?).ok()?;
+    (c.id == c.digest() && !c.session.is_empty() && !c.project.is_empty()
+        && Path::new(&c.project_root).is_absolute()).then_some(c)
+}
+
+fn append_correction_candidate(vault: &Path, agent: &str, session_id: &str, cwd: &str, text: &str, quiet: bool) {
+    if quiet || session_id.is_empty() || text.chars().count() > PROMPT_MAX || !consented() || !vault.is_dir() { return; }
+    let Some(cue) = correction_cue(text) else { return; };
+    let (project, project_root) = crate::ops::resolve_proj_pair(None, Some(cwd));
+    if project.is_empty() || !Path::new(&project_root).is_absolute() { return; }
+    let now = Local::now();
+    let mut candidate = CorrectionCandidate {
+        id: String::new(), agent: agent.into(), session: session_id.into(), project, project_root, cue,
+        time: now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, false),
+        text: redact(text).split_whitespace().collect::<Vec<_>>().join(" "),
+    };
+    // A truncated correction can reverse a condition. Keep the original in the transcript only.
+    if candidate.text.chars().count() > CANDIDATE_MAX { return; }
+    candidate.id = candidate.digest();
+    let day = now.format("%Y-%m-%d").to_string();
+    let sfx = if zones::lang(vault) == "en" { "Correction candidates" } else { "纠正候选" };
+    let page = zones::path(vault, "05 时间日志/会话摘录").join(format!("{day}｜{sfx}.md"));
+    let save = || -> io::Result<()> {
+        let _lock = crate::config::acquire_vault_lock(vault)?;
+        let mut raw = match fs::read_to_string(&page) {
+            Ok(raw) if {
+                let meta = split_frontmatter(&raw).0;
+                meta.get("type").is_some_and(|s| s == "correction-candidates")
+                    && meta.get("source").is_some_and(|s| s == "lmemory-hook")
+            } => raw,
+            Ok(_) => return Err(io::Error::other("unmanaged candidate page")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => format!("---\ntitle: \"{day} {sfx}\"\ntype: correction-candidates\nstatus: provisional\ndate: {day}\nsource: lmemory-hook\n---\n\n# {day} {sfx}\n"),
+            Err(e) => return Err(e),
+        };
+        raw.push_str(&format!("\n- lmemory-candidate {}\n", serde_json::to_string(&candidate)?));
+        atomic_write(&page, raw.as_bytes())
+    };
+    if let Err(e) = save() { eprintln!("lmemory: candidate not saved: {e}"); }
 }
 
 fn detach_command(cmd: &mut Command) {
@@ -855,11 +1014,11 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     match which.as_str() {
         "start" => {
             if !sid.is_empty() {
-                if matches!(pl["source"].as_str().unwrap_or("").to_lowercase().as_str(), "compact" | "clear") { reset_session_recalled(&agent, &sid); }
+                if matches!(pl["source"].as_str().unwrap_or("").to_lowercase().as_str(), "compact" | "clear") { if let Some(v) = &res_v { reset_session_recalled(v, &agent, &sid); } }
                 if !tstr.is_empty() && Path::new(&tstr).is_file() { let (sc, _) = scan_agent_transcript(&agent, &sid, Path::new(&tstr)); mark_rehyd(sc.compacts); }
             }
             let mode = env::var("LMEMORY_INJECT").unwrap_or_default();
-            if mode != "0" { if let Some(v) = res_v.filter(|p| p.is_dir()) { let t = start_text(&v, &cwd, &mode); if !t.is_empty() {
+            if mode != "0" { if let Some(v) = res_v.filter(|p| p.is_dir()) { let t = hook_start(&v, &cwd, &mode, &agent, &sid); if !t.is_empty() {
                 if agent == "cursor" { println!("{}", json!({"additional_context": t})); }
                 else { println!("{}", json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": t}})); }
             } } }
@@ -868,12 +1027,13 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             let text = own_words(&human_words(pl["prompt"].as_str().unwrap_or("")));
             if !text.trim().is_empty() { if let Some(ref v) = res_v.filter(|p| p.is_dir()) {
                 let sc_opt = (!tstr.is_empty() && Path::new(&tstr).is_file()).then(|| scan_agent_transcript(&agent, &sid, Path::new(&tstr)));
-                let quiet = session_nocapture(&agent, &sid, contains_no_capture(&text) || sc_opt.as_ref().is_some_and(|(s, _)| s.nocapture));
-                if !import::capture_disabled_by_env() && !import::is_eval_or_temp_cwd(&cwd) && !import::is_eval_prompt_text(&text) { append_correction_candidate(v, &agent, &sid, &cwd, &text, quiet); }
+                let quiet = session_nocapture(&agent, &sid, contains_no_capture(&text) || sc_opt.as_ref().is_some_and(|(s, _)| s.nocapture))
+                    || import::excluded_project(&cwd) || import::is_eval_or_temp_cwd(&cwd) || import::is_eval_prompt_text(&text);
+                if !import::capture_disabled_by_env() { append_correction_candidate(v, &agent, &sid, &cwd, &text, quiet); }
                 if agent != "cursor" {
                     let mode = env::var("LMEMORY_INJECT").unwrap_or_default();
                     if mode != "0" {
-                        let rehyd = if let Some((ref sc, true)) = sc_opt { reset_session_recalled(&agent, &sid); mark_rehyd(sc.compacts); start_text(v, &cwd, &mode) } else { String::new() };
+                        let rehyd = if let Some((ref sc, true)) = sc_opt { reset_session_recalled(v, &agent, &sid); mark_rehyd(sc.compacts); start_text(v, &cwd, &mode) } else { String::new() };
                         let rec = recollect_prompt_for_cwd(v, &text, &agent, &sid, &cwd, quiet);
                         let comb = match (!rehyd.is_empty(), !rec.is_empty()) { (true, true) => format!("{rehyd}\n\n{rec}"), (true, false) => rehyd, (false, true) => rec, _ => String::new() };
                         if !comb.is_empty() { println!("{}", json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": comb}})); }
@@ -1058,7 +1218,12 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             rest.get(3).map(String::as_str).unwrap_or("end"),
         );
         if import::is_eval_or_temp_cwd(cwd) { return 0; }
-        let Ok(Some(_bg_guard)) = try_acquire_named_lock(&agy_import_lock_name(cid, &rest[0])) else { return 0; };
+        let lock_name = agy_import_lock_name(cid, &rest[0]);
+        let Ok(Some(_bg_guard)) = (if trigger == "stop" {
+            try_acquire_named_lock(&lock_name)
+        } else {
+            acquire_named_lock(&lock_name).map(Some)
+        }) else { return 0; };
         let cand = tp.with_file_name("transcript_full.jsonl");
         let ftp = if cand.is_file() { cand } else { tp };
         if ftp.is_file() {
@@ -1103,7 +1268,7 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if in_distill_env() { println!("{{}}"); return 0; }
             if !cid.is_empty() && !ts.is_empty() && Path::new(ts).is_file() { let (sc, _) = agy_scan_transcript(Path::new(ts), cid); if sc.latest_checkpoint_step >= 0 { mark_rehyd(sc.latest_checkpoint_step); } }
             let mode = env::var("LMEMORY_INJECT").unwrap_or_default();
-            let text = if mode != "0" { res_v.filter(|p| p.is_dir()).map(|v| start_text(&v, &cwd, &mode)).unwrap_or_default() } else { String::new() };
+            let text = if mode != "0" { res_v.filter(|p| p.is_dir()).map(|v| hook_start(&v, &cwd, &mode, "antigravity", cid)).unwrap_or_default() } else { String::new() };
             if text.is_empty() { println!("{{}}"); } else { println!("{}", json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})); }
         }
         "prompt" => {
@@ -1112,7 +1277,7 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             let sc_opt = (!ts.is_empty() && Path::new(ts).is_file()).then(|| agy_scan_transcript(Path::new(ts), cid));
             let (vdir, mode, mut steps) = (res_v.filter(|p| p.is_dir()), env::var("LMEMORY_INJECT").unwrap_or_default(), Vec::new());
             if let Some((ref sc, true)) = sc_opt {
-                reset_session_recalled("antigravity", cid);
+                if let Some(v) = &vdir { reset_session_recalled(v, "antigravity", cid); }
                 if let Some(ref v) = vdir { if mode != "0" { let rt = start_text(v, &cwd, &mode); if !rt.is_empty() { steps.push(json!({"systemMessage": {"systemMessage": rt}})); } } }
                 mark_rehyd(sc.latest_checkpoint_step);
             }
@@ -1132,9 +1297,10 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 let _ = atomic_write(&st_f, json!({"stepKey": skey, "initKey": ikey, "digest": dig, "metaDigest": mdig, "fallbackKey": fkey}).to_string().as_bytes());
                 let text = own_words(&human_words(&unwr));
                 if let Some(ref v) = vdir.filter(|_| !text.trim().is_empty()) {
-                    let quiet = session_nocapture("antigravity", cid, contains_no_capture(&unwr) || sc_opt.as_ref().is_some_and(|(s, _)| s.nocapture));
-                    if !import::capture_disabled_by_env() && !is_eval_cwd && !import::is_eval_prompt_text(&unwr) { append_correction_candidate(v, "antigravity", cid, &cwd, &text, quiet); }
-                    let inj = recollect_prompt_for_cwd(v, &text, "antigravity", cid, &cwd, quiet);
+                    let quiet = session_nocapture("antigravity", cid, contains_no_capture(&unwr) || sc_opt.as_ref().is_some_and(|(s, _)| s.nocapture))
+                        || import::excluded_project(&cwd) || is_eval_cwd || import::is_eval_prompt_text(&unwr);
+                    if !import::capture_disabled_by_env() { append_correction_candidate(v, "antigravity", cid, &cwd, &text, quiet); }
+                    let inj = if mode == "0" { String::new() } else { recollect_prompt_for_cwd(v, &text, "antigravity", cid, &cwd, quiet) };
                     if !inj.is_empty() { steps.push(json!({"systemMessage": {"systemMessage": inj}})); }
                 }
             }
@@ -1149,7 +1315,7 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 }
                 bg_args.extend([std::ffi::OsStr::new("import-bg"), std::ffi::OsStr::new(ts), std::ffi::OsStr::new(cid), std::ffi::OsStr::new(&cwd), std::ffi::OsStr::new(&sub)]);
                 let lock_name = agy_import_lock_name(cid, ts);
-                if !matches!(try_acquire_named_lock(&lock_name), Ok(None)) {
+                if sub == "end" || !matches!(try_acquire_named_lock(&lock_name), Ok(None)) {
                     spawn_detached_args(&bg_args);
                 }
             }
@@ -1232,7 +1398,7 @@ mod tests {
         let guard = try_acquire_named_lock(&lock_name).unwrap().unwrap();
         let rc_locked = cli_agy_hook(
             Some(&vault),
-            &["import-bg".into(), tf_str.clone(), cid.into(), "/work/demo".into()],
+            &["import-bg".into(), tf_str.clone(), cid.into(), "/work/demo".into(), "stop".into()],
         );
         assert_eq!(rc_locked, 0);
         assert!(!excerpt_dir.exists() || fs::read_dir(&excerpt_dir).unwrap().count() == 0);

@@ -36,10 +36,10 @@ USAGE:
 
 CORE SUBCOMMANDS:
   ask <question> [--route <route>] [--compact]   Query memory vault
-  why <question> [--lang en|zh] [--json]         Explain how a lookup ranked & gated
+  why <question> [--project P] [--lang en|zh] [--json]         Explain how a lookup ranked & gated
   view [--port 0] [--open] [--demo] [--lang ..]  Read-only loopback web viewer (127.0.0.1)
   status                                         Vault & nightly upkeep health receipt
-  doctor                                         One-verdict environment & lookup check
+  doctor [--json]                                One-verdict environment & lookup check
   note <text> [--kind decision|correction|note]  Record a 1-line note with git audit trail
   kb <list|add|remove|mine|unmine|suggest|import> Manage reference knowledge-base folders
   demo [--lang en|zh] [--keep]                   Run throwaway decision/correction/refusal demo
@@ -57,10 +57,10 @@ OPERATIONS, HOOKS & NIGHTLY SUBCOMMANDS:
   agy-hook <start|prompt|stop|import-bg> ...     Antigravity lifecycle hook
   exec-gate                                      Pre-tool Clippings & Obsidian safety gate
   recollect [--json] <text>                      Prompt-time subconscious recollection
-  correct apply --new <text> [--old ..] [--page] [--scope ..] [--project ..] [--when ..]
+  correct apply --new <text> [--old ..] [--page] [--scope ..] [--project ..] [--when ..] [--lesson ..]
   guardrails <list|add|extract|promote> ...      Dedicated AI mistake & guardrail manager
   experience [digest|learn|suggest] ...          Experience card manager
-  skills [nightly|list|show|export|sync|undo] ...  Skill lifecycle & exporter
+  skills [nightly|list|show|use|adopt|promote|export|sync|undo] ...  Skill lifecycle & exporter
   nightly [--steps ...] [--dry-run]              12-step nightly self-evolution runner
   daily-evolution [--dry-run]                    Daily seal + nightly runner
   backup [status|init|run|verify|restore|saved]  Encrypted restore-verified archive manager
@@ -169,7 +169,7 @@ fn run_cli() -> i32 {
                 eprintln!("failed to open recall index");
                 return 1;
             };
-            let proj_ctx = recall::RecallProjectCtx::from_arg(&proj_arg);
+            let proj_ctx = recall::RecallProjectCtx::local(&proj_arg);
             match route::execute_route_with_project(
                 &v,
                 &mut con,
@@ -202,6 +202,7 @@ fn run_cli() -> i32 {
             0
         }
         "why" => {
+            let mut project = String::new();
             let mut lang_opt: Option<String> = None;
             let mut as_json = false;
             let mut vault = global_vault.clone();
@@ -209,6 +210,10 @@ fn run_cli() -> i32 {
             let mut j = 0;
             while j < rest.len() {
                 match rest[j].as_str() {
+                    "--project" | "--cwd" if j + 1 < rest.len() => {
+                        project = rest[j + 1].clone();
+                        j += 2;
+                    }
                     "--lang" if j + 1 < rest.len() => {
                         lang_opt = Some(rest[j + 1].clone());
                         j += 2;
@@ -227,7 +232,7 @@ fn run_cli() -> i32 {
                     }
                 }
             }
-            why::cli_why(vault.as_deref(), &q_parts.join(" "), lang_opt.as_deref(), as_json)
+            why::cli_why(vault.as_deref(), &q_parts.join(" "), lang_opt.as_deref(), as_json, &project)
         }
         "view" => {
             let mut port: u16 = 0;
@@ -277,16 +282,20 @@ fn run_cli() -> i32 {
         }
         "doctor" => {
             let mut vault = global_vault.clone();
+            let mut as_json = false;
             let mut j = 0;
             while j < rest.len() {
                 if rest[j] == "--vault" && j + 1 < rest.len() {
                     vault = Some(expand_tilde(&rest[j + 1]));
                     j += 2;
+                } else if rest[j] == "--json" {
+                    as_json = true;
+                    j += 1;
                 } else {
                     j += 1;
                 }
             }
-            doctor::cli_doctor(vault.as_deref())
+            doctor::cli_doctor(vault.as_deref(), as_json)
         }
         "demo" => {
             let mut lang = env_lang().to_string();
@@ -791,7 +800,7 @@ mod tests {
             &vault,
             &ops::GuardrailInput {
                 new_text: "修改 ProjectA 的 src/route.rs 时必须保留 fallback 在 guard 之后并先跑路由单测",
-                old_text: Some("只保留 fallback 没有跑路由单测"),
+                old_text: Some("修改 ProjectA 的 src/route.rs 时必须保留 fallback 在 guard 之后"),
                 when: Some("修改路由回退逻辑"),
                 scope: Some("project"),
                 project: Some(proj_a.to_str().unwrap()),
@@ -991,21 +1000,21 @@ mod tests {
 
         // --days 30 dry-run skips 2026-01-01 older file and filters one-off/self-corr/interrogative turns
         let dry_30 = ops::extract_guardrails_from_vault(&vault, true, true, false, 30, None, None);
-        assert_eq!(dry_30.get("candidates").and_then(|v| v.as_u64()), Some(5), "dry_30={dry_30}");
+        assert_eq!(dry_30.get("candidates").and_then(|v| v.as_u64()), Some(3), "dry_30={dry_30}");
 
         let rep1 = ops::extract_guardrails_from_vault(&vault, false, false, false, 30, None, None);
         let created = rep1.get("created").and_then(|v| v.as_u64()).unwrap_or(0);
-        assert!(created >= 5, "expected >=5 guardrails extracted (no false supersede on generic when), got {rep1}");
+        assert_eq!(created, 3, "only attributable excerpts should become rules: {rep1}");
 
         let all_rules = ops::list_guardrails(&vault, "", "");
         assert!(!all_rules.iter().any(|r| r.rule.contains("admin123") || r.rule.contains("我说错了") || r.rule.contains("对不对") || r.rule.contains("旧版接口")), "noise leaked: {all_rules:?}");
         assert!(all_rules.iter().any(|r| r.category == "wrong_edit" && r.scope == "project" && r.project == "DemoApp"), "rules={all_rules:?}");
         assert!(all_rules.iter().any(|r| r.category == "bad_advice"), "rules={all_rules:?}");
         assert!(all_rules.iter().any(|r| r.category == "missing_test" && r.scope == "global"), "rules={all_rules:?}");
-        assert!(all_rules.iter().any(|r| r.rule.contains("仓库根目录")) && all_rules.iter().any(|r| r.rule.contains("隐式默认值")), "generic when caused false supersede: {all_rules:?}");
+        assert!(!all_rules.iter().any(|r| r.rule.contains("仓库根目录") || r.rule.contains("隐式默认值")), "unbound legacy candidates leaked: {all_rules:?}");
 
         let cand_after = fs::read_to_string(vault.join("05 时间日志/会话摘录/2026-12-05｜纠正候选.md")).unwrap();
-        assert!(cand_after.contains("判定：成立 → [[02 经验与方法/防错规则/"), "cand_after={cand_after}");
+        assert_eq!(cand_after.matches("待下次蒸馏判定").count(), 2, "legacy candidates must remain untouched");
 
         // Second incremental run with unchanged files must be idempotent (0 scanned)
         let rep2 = ops::extract_guardrails_from_vault(&vault, false, false, false, 30, None, None);

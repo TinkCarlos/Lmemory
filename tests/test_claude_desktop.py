@@ -14,7 +14,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 import bootstrap  # noqa: E402
 
-SERVER = ["/usr/bin/python3", "/home/u/.agents/skills/lmemory/scripts/mcp_server.py"]
+SERVER = [sys.executable, str(REPO / "skill/lmemory/scripts/mcp_server.py")]
 
 
 @pytest.fixture()
@@ -72,6 +72,13 @@ def test_uninstall_takes_out_only_our_entry(cfg, tmp_path):
            "LMEMORY_VAULT_FILE": str(tmp_path / "vf"),
            "LMEMORY_CLAUDE_DESKTOP_RUNNING": "0"}  # 本机开着的 Claude Desktop 不算：这里测的是它关着时
     (tmp_path / "home").mkdir()
+    res = subprocess.run(["/bin/sh", str(REPO / "scripts/uninstall.sh")], env=env, capture_output=True, text=True,
+                         timeout=120)
+    assert res.returncode == 0, res.stderr
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    assert data["mcpServers"]["lmemory"]["args"] == ["/a/mcp_server.py"]  # foreign script with same basename
+    data["mcpServers"]["lmemory"] = {"command": SERVER[0], "args": SERVER[1:]}
+    cfg.write_text(json.dumps(data), encoding="utf-8")
     res = subprocess.run(["/bin/sh", str(REPO / "scripts/uninstall.sh")], env=env, capture_output=True, text=True,
                          timeout=120)
     assert res.returncode == 0, res.stderr

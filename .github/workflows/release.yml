@@ -13,7 +13,39 @@ permissions:
   attestations: write
 
 jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, target: linux-x64}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64}
+          - {runner: macos-15-intel, target: darwin-x64}
+          - {runner: macos-latest, target: darwin-arm64}
+          - {runner: windows-latest, target: win32-x64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev g++
+      - run: cargo build --release --locked
+      - run: python scripts/pack_native.py native-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: native-assets/lmemory-v*-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
   pack:
+    needs: native
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -49,35 +81,28 @@ jobs:
               sys.exit("release v" + tag + " refused: " + "; ".join(problems))
           print("release v" + tag + ": versions, changelog and status block agree")
           CHECK
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Rust build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev g++
-      - name: Build Rust release binary
-        run: cargo build --release --locked
-      - name: Pack and checksum
-        # 和本地发版前跑的是同一个脚本：打包、算校验和，并检查 README 引用的每个附件都在、包里有安装要跑的东西
-        env:
-          LMEMORY_EMBED: "0"
-          LMEMORY_RUST_BIN: ${{ github.workspace }}/target/release/lmemory
-        run: sh scripts/release_pack.sh .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: lmemory-release-smoke-bin
-          path: target/release/lmemory
-          retention-days: 1
+          pattern: native-*
+          merge-multiple: true
+          path: dist-release
+      - name: Pack, checksum and test the attachments in clean environments
+        run: sh scripts/release_pack.sh dist-release
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            dsh-lmemory-*.tgz
-            bootstrap.sh
-            bootstrap.ps1
-            Lmemory.mcpb
+            dist-release/dsh-lmemory-*.tgz
+            dist-release/lmemory-v*.tar.gz
+            dist-release/bootstrap.sh
+            dist-release/bootstrap.ps1
+            dist-release/Lmemory.mcpb
+            dist-release/SHA256SUMS
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" dsh-lmemory-*.tgz bootstrap.sh bootstrap.ps1 Lmemory.mcpb SHA256SUMS --clobber
+        working-directory: dist-release
+        run: gh release upload "${{ github.event.release.tag_name }}" dsh-lmemory-*.tgz lmemory-v*.tar.gz bootstrap.sh bootstrap.ps1 Lmemory.mcpb SHA256SUMS --clobber
 
   publish-npm:
     # Publish to npmjs automatically after Release assets pass pack checks.
@@ -120,16 +145,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.release.tag_name }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/setup-node@v4
         with:
-          name: lmemory-release-smoke-bin
-          path: target/release
-      - run: chmod +x target/release/lmemory
+          node-version: "22"
       - uses: astral-sh/setup-uv@v5
       - name: Every install command in the README works against the published release
-        env:
-          LMEMORY_EMBED: "0"
-          LMEMORY_RUST_BIN: ${{ github.workspace }}/target/release/lmemory
         run: |
           pipx --version || python3 -m pip install --user pipx
           python3 scripts/release_smoke.py --tag "${{ github.event.release.tag_name }}"

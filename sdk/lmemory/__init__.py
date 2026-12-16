@@ -49,7 +49,7 @@ class Answer:
         (tier `dead`, status `superseded`) so you see it was replaced; it is never the answer."""
         out: list[dict] = []
         inside = False
-        for line in self.text.splitlines():
+        for line in _receipt_lines(self.text):
             if line.startswith("recall:"):
                 inside = line.strip() == "recall:"
                 continue
@@ -71,14 +71,16 @@ class Answer:
         wrote, never the answer to what you decided. `{"page", "kb", "title", "source"}`, best first."""
         out: list[dict] = []
         inside = False
-        for line in self.text.splitlines():
+        for line in _receipt_lines(self.text):
             if line.startswith("knowledge_base:"):
                 inside = True
                 continue
             if not inside:
                 continue
             if line.startswith("- "):
-                head, _, rest = line[2:].partition(" kb=")
+                head, sep, rest = line[2:].rpartition(" kb=")
+                if not sep:
+                    head, rest = rest, ""
                 out.append({"page": head.strip(), "kb": rest.split()[0] if rest else "", "title": "", "source": ""})
             elif line.startswith("  title: ") and out:
                 out[-1]["title"] = line[len("  title: "):].strip()
@@ -109,9 +111,11 @@ class Answer:
     @property
     def page(self) -> str:
         """The page the answer comes from: the locked page on an exact match, else recall's best live page."""
+        if self.refused:
+            return ""
         if self.fields.get("canonical_match") == "true":
             return self.fields.get("source", "")
-        return "" if self.refused else self._top().get("page", "")
+        return self._top().get("page", "")
 
     @property
     def how(self) -> str:
@@ -120,7 +124,7 @@ class Answer:
 
     @property
     def refused(self) -> bool:
-        return self.fields.get("recall", "").startswith("none")
+        return self.memory_none or self.fields.get("recall", "").startswith("none")
 
     @property
     def confidence(self) -> str:
@@ -130,9 +134,18 @@ class Answer:
         return self.text
 
 
+def _receipt_lines(text: str) -> list[str]:
+    # Older engines echoed the whole question, including pasted receipts, before retrieval_status.
+    before, start, rest = text.partition("\nquery: ")
+    query, end, result = rest.rpartition("\nretrieval_status: ")
+    if start and end:
+        text = before + start + " ".join(query.splitlines()) + end + result
+    return text.splitlines()
+
+
 def _parse(text: str) -> dict:
     out: dict = {}
-    for line in text.splitlines():
+    for line in _receipt_lines(text):
         if ": " in line and not line.startswith((" ", "-", "|")):
             k, v = line.split(": ", 1)
             out.setdefault(k.strip(), v.strip())
@@ -151,7 +164,9 @@ def _rust_bin() -> str | None:
         return None
     exe = "lmemory.exe" if os.name == "nt" else "lmemory"
     repo_bin = Path(__file__).resolve().parents[2] / "target" / "release" / exe
-    for raw in (os.environ.get("LMEMORY_RUST_BIN", ""), str(repo_bin), str(Path.home() / ".local/bin" / exe)):
+    legacy = str(Path.home() / ".local/bin" / exe) if os.name != "nt" else ""
+    for raw in (os.environ.get("LMEMORY_RUST_BIN", ""), str(repo_bin),
+                str(Path.home() / ".local/share/lmemory/bin" / exe), legacy):
         if not raw:
             continue
         p = Path(raw).expanduser()
@@ -166,10 +181,7 @@ def _rust_bin() -> str | None:
     return None
 
 
-def ask(question: str, route: str = "search", vault: str | os.PathLike | None = None, timeout: float = 120) -> Answer:
-    """Look the question up in the memory. `route` narrows where it looks (see ROUTES)."""
-    if route not in ROUTES:
-        raise ValueError(f"route must be one of {', '.join(ROUTES)}")
+def _route(route: str, question: str, vault: str | os.PathLike | None, timeout: float) -> Answer:
     rbin = _rust_bin()
     cmd = [rbin, "route", route, question] if rbin else [sys.executable, str(router_dir() / "route_knowledge.py"), route, question]
     proc = subprocess.run(cmd,
@@ -179,13 +191,16 @@ def ask(question: str, route: str = "search", vault: str | os.PathLike | None = 
     return Answer(proc.stdout.strip(), _parse(proc.stdout))
 
 
+def ask(question: str, route: str = "search", vault: str | os.PathLike | None = None, timeout: float = 120) -> Answer:
+    """Look the question up in the memory. `route` narrows where it looks (see ROUTES)."""
+    if route not in ROUTES:
+        raise ValueError(f"route must be one of {', '.join(ROUTES)}")
+    return _route(route, question, vault, timeout)
+
+
 def status(vault: str | os.PathLike | None = None) -> Answer:
     """Health of the memory and of the nightly job, with what to do when something is off."""
-    rbin = _rust_bin()
-    cmd = [rbin, "route", "status"] if rbin else [sys.executable, str(router_dir() / "route_knowledge.py"), "status", ""]
-    proc = subprocess.run(cmd, env=_env(vault),
-                          capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
-    return Answer(proc.stdout.strip(), _parse(proc.stdout))
+    return _route("status", "", vault, 120)
 
 
 def note(text: str, kind: str = "note", vault: str | os.PathLike | None = None) -> str:

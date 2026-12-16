@@ -1,6 +1,10 @@
 # Lmemory 现有功能与回归清单
 
 ## 版本记录
+
+- `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已在本地工作区完成 P0 轻量改造与 2 处现网钩子修复（REQ-01~REQ-06）并通过 `REG-38`~`REG-43` 定向验证与 3 轮独立 `/code-review`（未提交 Git、未替换 `~/.local/bin/lmemory`）→ 影响 `F01/F02/F05/F06/F07/F08` → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
+- `20261215-immediate-rules` · REG-37：`python3 tests/test_immediate_rules.py` 使用独立 HOME、状态和索引执行 Rust CLI 与 MCP，覆盖项目短指令、热读进程、跨会话、作用域、候选排除和非强制建议。
+- `20261214-skill-scope` · F07 增加项目隔离、重复流程复用和有版本校验的精简，见 REG-36。仅本地。
 - `20261213-recall-phase5-f` → `2026-12-13 19:31 +08:00` → 用户续办第五阶段并暂停跨语言专项。942 问原回归与中文上一版、关闭、自动三组对照。 工作区 `f90cfab14d0b`，见 REG-35，仅本地。
 - `20261213-recall-phase5-e` → `2026-12-13 18:58 +08:00` → 用户要求续办第五阶段，REG-34 自动继承、跨语短问与模型输入。工作区 `f90cfab14d0b`，见 REG-34，未发布。
 - `20261213-recall-phase5-d` → `2026-12-13 18:01 +08:00` → 用户要求续办第五阶段，REG-33 多窗、同问冲突、事实视图及真实预填。工作区 `f90cfab14d0b`，见 REG-33，未发布。
@@ -37,7 +41,7 @@
 | `F04` | 多端历史会话导入（`import` / `import-claude-mem` / `pi-backfill`） | 原生解析 Claude Code、Codex、Cursor、Antigravity、Pi 转录与 `claude-mem`；剥离 `# Files mentioned` / `<USER_REQUEST>` 包装头，过滤机器噪声；支持 `#不记` 清理、分叉会话去重、长回答保留与断点蒸馏 | 已实现并本地验证（纯 Rust） |
 | `F05` | MCP 服务（`mcp` stdio & Streamable HTTP） | 支持 `lmemory_ask`（含 `project`/`cwd`）、`lmemory_status`、`lmemory_note`、`lmemory_correct`（含 `scope`/`project`/`when`/`category`）、`lmemory_learn`、`lmemory_skill`、`lmemory_changes`、`lmemory_topics`；紧凑 Schema `<=1500` 字节；HTTP 支持 Bearer/多用户分库、`/healthz`、`/metrics` | 已实现并本地验证（纯 Rust） |
 | `F06` | 宿主生命周期钩子（`capture` / `agy-hook` / `exec-gate` / `recollect`） | 会话启动优先注入当前项目 + 通用高频防错规则（无 30 天过期）、项目过滤后的技能列表及 `memory_facts`、提问前按 `cwd` 作用域防错提醒与纠正候选捕获、上下文压缩自动重注入、`agy-hook stop` 默认本地同步并按纠错线索/冷却阈值节流反思、`Clippings` 与 Obsidian 进程保护 | 已实现并本地验证（纯 Rust） |
-| `F07` | 纠错、防错规则、笔记、经验卡与技能（`correct` / `guardrails` / `note` / `experience` / `skills`） | 当场与对话后分层沉淀：防错规则落盘至 `02 经验与方法/防错规则/{通用,项目/<proj>}/`（含近义合并、路径硬降级与全局汇总），可复用多步骤流程通过 `SkillAction`（`create|update|merge|retire`）在 `02 经验与方法/技能/` 全生命周期维护，并通过 `lmemory-auto-*` + `.lmemory-auto-skills.json` 双锁安全同步/删除至宿主目录，全程支持 `[lmemory-run]` 一键回滚 | 已实现并本地验证（纯 Rust） |
+| `F07` | 纠错、防错规则、笔记、经验卡与技能（`correct` / `guardrails` / `note` / `experience` / `skills`） | 当场与对话后分层沉淀：防错规则落盘至 `02 经验与方法/防错规则/{通用,项目/<proj>}/`（含近义合并、路径硬降级与全局汇总），可复用多步骤流程通过 `SkillAction`（`create|update|merge|retire`）在 `02 经验与方法/技能/` 全生命周期维护。项目流程按根目录提供，全局流程通过 `lmemory-auto-*` + `.lmemory-auto-skills.json` 双锁同步至宿主目录，全程支持 `[lmemory-run]` 一键回滚 | 已实现并本地验证（纯 Rust） |
 | `F08` | 只读可视化、诊断与演示（`view` / `why` / `doctor` / `demo` / `kb`） | `127.0.0.1` 只读 Web 界面（含 CSP 与 Host 校验）、8 段中英文检索解释、环境自检、无依赖演示与参考资料库管理 | 已实现并本地验证（纯 Rust） |
 | `F09` | 模型通道与夜间 12 步维护（`llm` / `nightly`） | 支持 21 家 HTTP API 与已登录本地 CLI（配额上限 + 连续 2 次失败 15 分钟熔断）、钥匙页自动迁移、夜间 12 步（含 `extract_guardrails`）串联及桌面通知、OpenSSL 加密备份与恢复校验 | 已实现并本地验证（纯 Rust） |
 
@@ -123,6 +127,25 @@ Token 按 o200k_base，计请求、响应、问题、固定核实、实际展开
 
 另取完整会话互斥的 34 个真实中文会话，英 34、法 17、西 17；首次译问出分前已封存。两版均 62/68 首位、前五与完整，英文完整 32/34；候选 P95 102.06 / 115.17 ms。独立样本的质量与时延未过线。合并 942 题的实际 MLX 输入 770249→758710 Token，不能替代独立验收。历史输入流另外验证 30 个对话中 62 条续问：33 条带出历史行号，首答匹配无净变化。证据保存于忽略目录 `reports/recall-phase5-20261213/dialogue/`。CI 定向入口 `tests/test_mcp_server.py::test_local_delta_roundtrip_reset_and_http_isolation` 涵盖日期继承、换日、换项目、换会话、重置及 HTTP 明文隔离。
 
+### REG-36 · 自动技能范围与精简（本地）
+
+旧版把项目流程和项目防错汇总同步到全局，且重复创建可能覆盖原步骤。14 项定向测试通过，覆盖项目采纳、跨项目拒绝、改名复用、精简与过期版本、合并时保留校验顺序、手工技能保护和 MCP 字节预算。用同一份技能和规则副本运行 `skills sync --dest`，全局目录从 89 个变为 3 个，重复同步内容不变。15 个项目根及空目录参数的 `capture start` 均未提供其他项目的自动技能，MCP 按相同范围完成 32 次读取核对。在隔离目录中拒绝删除已导出的项目副本时，`sync` 和 `export` 均返回错误、保留原清单，恢复写权限后重试成功。同轮还新增全局技能时，先登记新旧两代目录，再清理过期副本。显式目标和默认目录均经权限恢复、重试及后续撤回验证。此结果只验证分发与受控动作，未评估真实模型长期新增率。
+
 ### 真实问答证据回放
 
 `python3 bench/real_questions/replay_evidence.py --vault <冻结副本> --index <对应的v6索引副本> --cases <私有cases.jsonl> --binary <本地可执行文件>`。使用本机缓存的 E5 和 tiktoken / o200k_base，离线运行，正式库、密钥和远程嵌入不要传给回放进程。输入为只读、稳定的同一库与同一索引，脚本将索引复制到临时缓存。会话原问从索引按页面哈希、问行及原问哈希定位；标注变化时报错，不丢题。机器试验不能冒充盲测，标记命中不等于大模型回答正确。私有清单和结果留在忽略的 `reports/`，不纳入 Git。
+
+---
+
+## 3. Mote P0 轻量改造回归项（`20261216-1812-mote-p0-lightweight`，已本地验证 / 未提交 / 未部署）
+
+来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md)（关联现有功能 `F01/F02/F05/F06/F07/F08`）：
+
+| 回归 ID | 对应 REQ / 缺口 | 定向验收命令与实测结果（`target/debug/lmemory`，`LMEMORY_EMBED=0` 或隔离模型目录） | 状态 |
+|---|---|---|---|
+| `REG-38` | `REQ-01`（`F01/F02`）冷却期普通页未回盘核验 & `project_ctx == None` 跨项目泄露项目防错规则 | `cargo test --bin lmemory -- recall::tests::reg38` 通过、`python3 tests/test_immediate_rules.py` 13/13 通过、常驻 `mcp --refresh-every 60` 实跑改写即时重读/删除即时拒答 + 非 Git 目录 `ask --route correction` 输出无正文 `scope_note: project_context_unknown` | 已实现并本地定向验证（未部署） |
+| `REG-39` | `REQ-02`（`F05`）MCP 缺分页回读能力且需守住紧凑 Schema `<=1500B` | `cargo test --bin lmemory -- mcp::tests:: markdown::tests::` 全部通过（含 `reg39`、`compact_schema_budget_within_1500_all_combinations` 全组合 `wire<=1340B`/`spaced<=1463B`）、`sdk/js/test/lmemory.test.js` 7/7 通过、Streamable HTTP 多 bank 越界 `-32003` 与 105KB UTF-8 单行 `view=lines` 4 跳无损重拼通过；`tests/test_mcp_server.py` 受影响 8/8 通过（另 3 条属 `2146b73` 既有基线漂移） | 已实现并本地定向验证（未部署） |
+| `REG-40` | `REQ-03`（`F07`）`git add` 污染暂存区、4 处 `.ok()` 吞锁/无锁写、无文件 CAS 防并发外部覆盖 | `cargo test --bin lmemory -- config::tests:: ops::tests:: nightly::tests::` 全部通过（含相对 `--vault ./my-vault`、通配文件名 `[draft]`、Unborn HEAD、`MERGE_HEAD` 围栏与 `RENAME_SWAP` `.recovery`/`.recovery2`）、10 进程并发 `lmemory note` 10/10 写入且无关 `keep_me.md` 暂存完好、`nightly`/`daily-evolution` 持锁 0 写盘秒跳（`tests/test_team_concurrency.py` 因既有 `bench/team/load.py` 调用已移除 `team.add_user` 未跑通，已由 10 进程 CLI + 多线程 HTTP 探针补验） | 已实现并本地定向验证（未部署） |
+| `REG-41` | `REQ-04`（`F08`）`doctor` 缺 `--json` 与派生状态体检、`why` 拒答码过粗且漏报向量/重排得分 | `cargo test --bin lmemory -- doctor::tests:: why::tests::` 通过、`tests/test_doctor_lang.py` 2/2 与直调新二进制中英 12/12 行零串语通过、`LMEMORY_EMBED=1 LMEMORY_NEAREST=1` 0.07s 返回且对 mock `HF_ENDPOINT` 零请求、真实 `~/.cache/lmemory/models` 深度 3 检出 `OK`、Git 目录内 `why --json` 保 `dead`/`gone` 并透传 12 种 `gate_code` + `score_breakdown`、`tests/test_view.py::test_try_a_sentence_shows_what_why_shows` 通过（`tests/test_why.py` 属 `2146b73` 精简 `sdk/lmemory/why.py` 既有基线漂移） | 已实现并本地定向验证（未部署） |
+| `REG-42` | `REQ-05`（`F06`）`extras/antigravity/lmemory-agy.py:178` 漏传 `"stop"` 绕过节流与单飞锁 | `python3 -m unittest tests.test_antigravity_hook.TestAntigravityHook.test_cmd_stop_uses_recollect_state_dir tests.test_antigravity_hook.TestAntigravityHook.test_agy_hook_stop_throttles_and_singleflights_on_real_binary` 2/2 通过，真实二进制确认第 4 参数 `"stop"`、普通单轮零模型调用与单飞持锁跳过（外部 `~/.gemini/config/hooks.json` 零修改） | 已实现并本地定向验证（未部署） |
+| `REG-43` | `REQ-06`（`F06`）`extras/host-daily-evolution/intraday_capture.py:9` 漏传 `--intraday` 绕过同意与 2 天窗口门禁 | `python3 tests/test_intraday_wrapper.py -v` 2/2 通过：未同意返回 `{"import":"off","reason":"no consent recorded"}` 且零写盘；已同意 `--dry-run` 不重复叠加 `--intraday` 并过滤 5 天前旧会话仅保留 2 天窗口内会话 | 已实现并本地定向验证（未部署） |

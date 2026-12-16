@@ -2,6 +2,7 @@ use crate::redact::{is_secret_page, redact};
 use crate::tokenize::compact_norm;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -113,9 +114,41 @@ pub fn tier_of(canon_rel: &str, status: &str) -> &'static str {
 pub fn in_force(meta: &BTreeMap<String, String>, today: &str) -> bool {
     let st = meta.get("status").map(|s| s.trim().to_lowercase()).unwrap_or_default();
     if DEAD_STATUSES.iter().any(|d| *d != "generated" && *d == st) { return false; }
-    if meta.get("valid_from").is_some_and(|v| v.trim().len() == 10 && v.trim() > today) { return false; }
-    if meta.get("invalid_at").is_some_and(|v| v.trim().len() == 10 && v.trim() <= today) { return false; }
-    true
+    in_valid_window(meta.get("valid_from").map_or("",String::as_str),meta.get("invalid_at").map_or("",String::as_str),today)
+}
+
+pub(crate) fn in_valid_window(from: &str, until: &str, today: &str) -> bool {
+    let valid_date = |s: &str| s.len() == 10 && chrono::NaiveDate::parse_from_str(s,"%Y-%m-%d").is_ok();
+    (from.is_empty() || (valid_date(from) && from <= today))
+        && (until.is_empty() || (valid_date(until) && until > today))
+}
+
+pub(crate) fn model_source_allowed(rel: &str, meta: &BTreeMap<String, String>, allow_sessions: bool) -> bool {
+    let field = |key: &str| meta.get(key).map_or("", String::as_str);
+    if rel.starts_with("03 资料与证据/") || rel.starts_with("Clippings/")
+        || field("type") == "correction-candidates"
+        || crate::redact::is_outbound_secret_page(rel, meta)
+        || (!field("project_root").is_empty() && crate::import::excluded_project(field("project_root")))
+    { return false; }
+    let session = rel.starts_with("05 时间日志/会话摘录/") || field("type") == "session-excerpt";
+    let sid = field("session");
+    (!session || allow_sessions) && (sid.is_empty() || !crate::capture::session_opted_out(field("agent"), sid))
+}
+
+pub(crate) fn page_scope(canon_rel: &str, meta: &BTreeMap<String, String>) -> String {
+    if let Some(scope) = meta.get("scope").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        return scope;
+    }
+    if canon_rel.starts_with("02 经验与方法/防错规则/通用/") { "global".into() }
+    else if meta.get("type").is_some_and(|s| s == "guardrail")
+        || canon_rel.starts_with("02 经验与方法/防错规则/项目/")
+        || meta.get("project_root").is_some_and(|s| !s.is_empty()) { "project".into() }
+    else { String::new() }
+}
+
+// Exact evidence must preserve numbers, operators, negation and word boundaries.
+pub(crate) fn evidence_key(text: &str) -> String {
+    text.trim().trim_end_matches(['?', '？', '。']).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn first_heading(body: &str) -> String {
@@ -437,8 +470,7 @@ pub fn extract_facts_from_page(
     let day = meta.get("date").cloned().unwrap_or_default();
 
     if doc_type == "guardrail" {
-        let scope = meta.get("scope").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
-            .unwrap_or_else(|| if canon_rel.starts_with("02 经验与方法/防错规则/通用/") { "global".into() } else { "project".into() });
+        let scope = page_scope(canon_rel, meta);
         let (eff_root, eff_entity) = if scope == "global" { (String::new(), String::new()) } else { (project_root, project) };
         let occ = meta.get("occurrences").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).max(1);
         let (mut rule_val, mut wrong_val, mut rule_line) = (String::new(), String::new(), 1usize);
@@ -495,7 +527,7 @@ pub fn extract_facts_from_page(
                     let aliases = v.get("aliases").and_then(Value::as_str).unwrap_or("").trim().to_string();
                     out.push(ExtractedFact {
                         project_root: project_root.clone(), entity: ent,
-                        slot: if slot.is_empty() { compact_norm(&val_s).chars().take(24).collect() } else { compact_norm(&slot) },
+                        slot: evidence_key(&slot),
                         value: val_s, old_value: old_s, status: "active".into(), confidence: "high".into(),
                         day: day.clone(), hm: if ts.is_empty() { "00:00".into() } else { ts },
                         rel: rel.into(), line_no: lno, scope: sc, fact_kind: kind, occurrences: 1, aliases,
@@ -510,10 +542,9 @@ pub fn extract_facts_from_page(
         if let Some(caps) = ARROW_FACT_RE.captures(&bullet) {
             let (old_v, new_v) = (caps[1].trim().to_string(), caps[2].trim().to_string());
             let hm = caps.get(3).map_or_else(|| "00:00".to_string(), |m| m.as_str().to_string());
-            let slot_k: String = compact_norm(&old_v).chars().take(24).collect();
             out.push(ExtractedFact {
                 project_root: project_root.clone(), entity: project.clone(),
-                slot: if slot_k.is_empty() { compact_norm(&new_v).chars().take(24).collect() } else { slot_k },
+                slot: String::new(),
                 value: format!("原来 {old_v} → 改成 {new_v}"), old_value: old_v, status: "active".into(),
                 confidence: "high".into(), day: day.clone(), hm, rel: rel.into(), line_no: lno,
                 scope: "project".into(), fact_kind: "fact".into(), occurrences: 1, aliases: String::new(),
@@ -522,7 +553,7 @@ pub fn extract_facts_from_page(
             let slot_k: String = compact_norm(&bullet).chars().take(24).collect();
             if slot_k.len() >= 4 {
                 out.push(ExtractedFact {
-                    project_root: project_root.clone(), entity: project.clone(), slot: slot_k,
+                    project_root: project_root.clone(), entity: project.clone(), slot: String::new(),
                     value: bullet, old_value: String::new(), status: "active".into(), confidence: "medium".into(),
                     day: day.clone(), hm: "00:00".into(), rel: rel.into(), line_no: lno,
                     scope: "project".into(), fact_kind: "fact".into(), occurrences: 1, aliases: String::new(),
@@ -533,6 +564,144 @@ pub fn extract_facts_from_page(
     out
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct OutlineSection {
+    pub section_id: String,
+    pub level: usize,
+    pub title: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub char_len: usize,
+    pub byte_len: usize,
+}
+
+/// Parse ATX H1-H6 headings outside YAML frontmatter and fenced code blocks.
+/// Returns `(OutlineSection, byte_start, byte_end)` slices referencing `raw` directly.
+pub fn parse_markdown_outline(raw: &str) -> Vec<(OutlineSection, usize, usize)> {
+    let scan_from = if raw.starts_with('\u{feff}') { 3 } else { 0 };
+    let mut body_start = scan_from;
+    let mut start_line_no = 1usize;
+    let rest = &raw[scan_from..];
+    if rest.starts_with("---\n") || rest.starts_with("---\r\n") {
+        let open_len = if rest.starts_with("---\r\n") { 5 } else { 4 };
+        let mut pos = open_len;
+        let mut fm_lines = 1usize;
+        for line in rest[open_len..].split_inclusive('\n') {
+            fm_lines += 1;
+            if line.trim_end_matches(&['\r', '\n'][..]) == "---" {
+                body_start = scan_from + pos + line.len();
+                start_line_no = fm_lines + 1;
+                break;
+            }
+            pos += line.len();
+        }
+    }
+
+    let mut headings: Vec<(usize, usize, usize, String)> = Vec::new(); // (byte_offset, line_no, level, title)
+    let (mut pos, mut line_no, mut in_fence, mut fence_char, mut fence_len) = (body_start, start_line_no, false, '\0', 0usize);
+    for line in raw[body_start..].split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        let lead = trimmed.trim_start();
+        let lead_fc = lead.chars().next().filter(|&c| c == '`' || c == '~');
+        let run_len = lead_fc.map_or(0, |fc| lead.chars().take_while(|&c| c == fc).count());
+        if let Some(fc) = lead_fc.filter(|_| run_len >= 3) {
+            let rest_after = lead[run_len..].trim();
+            if !in_fence {
+                // CommonMark: backtick fence info strings cannot contain backtick characters (avoids inline ```code``` false fence).
+                if fc != '`' || !rest_after.contains('`') {
+                    in_fence = true;
+                    fence_char = fc;
+                    fence_len = run_len;
+                }
+            } else if fc == fence_char && run_len >= fence_len && rest_after.is_empty() {
+                in_fence = false;
+                fence_len = 0;
+            }
+        } else if !in_fence && trimmed.starts_with('#') {
+            let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&level) {
+                let after = &trimmed[level..];
+                if after.starts_with(' ') || after.starts_with('\t') {
+                    let mut title = after.trim();
+                    let stripped = title.trim_end_matches('#');
+                    if stripped.len() < title.len() && (stripped.is_empty() || stripped.ends_with(' ') || stripped.ends_with('\t')) {
+                        title = stripped.trim_end();
+                    }
+                    headings.push((pos, line_no, level, title.to_string()));
+                }
+            }
+        }
+        pos += line.len();
+        line_no += 1;
+    }
+
+    let total_lines = raw.lines().count().max(1);
+    let mut out = Vec::new();
+    let first_h_byte = headings.first().map_or(raw.len(), |h| h.0);
+    if first_h_byte > body_start && !raw[body_start..first_h_byte].trim().is_empty() {
+        let slice = &raw[body_start..first_h_byte];
+        let l_end = headings.first().map_or(total_lines, |h| h.1.saturating_sub(1)).max(start_line_no);
+        out.push((
+            OutlineSection {
+                section_id: "s0000".into(),
+                level: 0,
+                title: String::new(),
+                line_start: start_line_no,
+                line_end: l_end,
+                char_len: slice.chars().count(),
+                byte_len: slice.len(),
+            },
+            body_start,
+            first_h_byte,
+        ));
+    }
+
+    for (idx, (b_start, l_start, level, title)) in headings.iter().enumerate() {
+        let b_end = headings.get(idx + 1).map_or(raw.len(), |h| h.0);
+        let l_end = headings.get(idx + 1).map_or(total_lines, |h| h.1.saturating_sub(1)).max(*l_start);
+        let slice = &raw[*b_start..b_end];
+        out.push((
+            OutlineSection {
+                section_id: format!("s{:04}", idx + 1),
+                level: *level,
+                title: title.clone(),
+                line_start: *l_start,
+                line_end: l_end,
+                char_len: slice.chars().count(),
+                byte_len: slice.len(),
+            },
+            *b_start,
+            b_end,
+        ));
+    }
+    out
+}
+
+/// Lossless UTF-8 character-offset paging bounded by `max_bytes` (no ellipsis injected).
+pub fn slice_utf8_lossless(text: &str, offset_chars: usize, max_bytes: usize) -> Result<(String, usize, bool), &'static str> {
+    let total_chars = text.chars().count();
+    if offset_chars > total_chars {
+        return Err("offset_chars out of range");
+    }
+    if offset_chars == total_chars {
+        return Ok((String::new(), total_chars, false));
+    }
+    let start_byte = text.char_indices().nth(offset_chars).map_or(text.len(), |(i, _)| i);
+    let mut end_byte = start_byte;
+    let mut taken = 0usize;
+    let cap = max_bytes.max(4);
+    for ch in text[start_byte..].chars() {
+        let clen = ch.len_utf8();
+        if taken > 0 && (end_byte - start_byte) + clen > cap {
+            break;
+        }
+        end_byte += clen;
+        taken += 1;
+    }
+    let next_offset = offset_chars + taken;
+    Ok((text[start_byte..end_byte].to_string(), next_offset, next_offset < total_chars))
+}
+
 #[cfg(test)]
 pub(crate) fn force_init_regexes() {
     for re in [
@@ -540,4 +709,39 @@ pub(crate) fn force_init_regexes() {
         &*QUESTION_CUE_RE, &*EXPLICIT_VAULT_REFUSAL_RE, &*SHORT_REFUSAL_RE,
         &*NON_ANSWER_RE, &*STATUS_WORD_RE, &*WIKILINK_RE, &*ARROW_FACT_RE, &*INLINE_CHANGE_RE, &*ITEM_META_RE,
     ] { let _ = re.as_str(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outline_ignores_frontmatter_and_fences_and_lossless_paging_reassembles() {
+        let doc = "---\ntitle: 测试文档\nstatus: active\n---\n\n前置简介。\n\n# 第一章\n\n```bash\n# 代码注释不是标题\n```\n\n中文多字节内容测试一二三四五六七八九十，第二段继续补充细节。\n\n## 子节 1.1\n\n结束行。\n";
+        let secs = parse_markdown_outline(doc);
+        let ids: Vec<&str> = secs.iter().map(|(s, _, _)| s.section_id.as_str()).collect();
+        assert_eq!(ids, vec!["s0000", "s0001", "s0002"]);
+        assert_eq!(secs[1].0.title, "第一章");
+        assert_eq!(secs[2].0.title, "子节 1.1");
+
+        let sec1 = &doc[secs[1].1..secs[1].2];
+        let mut rebuilt = String::new();
+        let mut off = 0usize;
+        loop {
+            let (chunk, next, more) = slice_utf8_lossless(sec1, off, 32).unwrap();
+            assert!(chunk.len() <= 32);
+            rebuilt.push_str(&chunk);
+            off = next;
+            if !more { break; }
+        }
+        assert_eq!(rebuilt, sec1);
+        assert!(slice_utf8_lossless(sec1, sec1.chars().count() + 1, 32).is_err());
+
+        // UTF-8 BOM without frontmatter, 4-backtick fence containing 3-backtick, and `# C#` title.
+        let bom_doc = "\u{feff}# C#\n\n````md\n```\n# FakeInside4Fence\n```\n````\n\n## RealAfter\nbody\n";
+        let bom_secs = parse_markdown_outline(bom_doc);
+        assert_eq!(bom_secs.len(), 2, "bom_secs={bom_secs:?}");
+        assert_eq!(bom_secs[0].0.title, "C#");
+        assert_eq!(bom_secs[1].0.title, "RealAfter");
+    }
 }

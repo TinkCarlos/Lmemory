@@ -1,10 +1,12 @@
-use crate::config::{expand_tilde, home_dir, keys_file, vault_path};
+use crate::config::{env_flag_on, expand_tilde, home_dir, keys_file, sha256_hex, vault_path, without_query_log};
 use crate::index;
 use crate::kb;
 use crate::markdown::split_frontmatter;
 use crate::route;
 use crate::zones;
-use serde_json::Value;
+use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
+use serde_json::{json, Value};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -142,93 +144,511 @@ fn parse_lookup_receipt(receipt: &str, vault: &Path) -> (bool, String) {
     if refused { (true, String::new()) } else { (false, top_page) }
 }
 
-pub fn cli_doctor(vault_opt: Option<&Path>) -> i32 {
+#[derive(Debug, Clone, Serialize)]
+struct DoctorCheck {
+    id: &'static str,
+    status: &'static str, // "ok" | "note" | "fail"
+    reason_code: &'static str,
+    message: String,
+    fix: String,
+    details: Value,
+}
+
+fn check_sqlite_index(vault: &Path, zh: bool) -> DoctorCheck {
+    let db_p = index::cache_path(vault);
+    if !db_p.is_file() {
+        return DoctorCheck {
+            id: "sqlite_index",
+            status: "note",
+            reason_code: "INDEX_NOT_BUILT",
+            message: if zh { "索引：尚未建缓存（首次查询将自动构建）".into() } else { "index: cache not built yet (builds on first lookup)".into() },
+            fix: String::new(),
+            details: json!({"path": db_p.display().to_string(), "exists": false}),
+        };
+    }
+    let Ok(con) = Connection::open_with_flags(&db_p, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return DoctorCheck {
+            id: "sqlite_index",
+            status: "fail",
+            reason_code: "SQLITE_OPEN_FAILED",
+            message: if zh { "索引：无法以只读方式打开缓存数据库".into() } else { "index: failed to open sqlite cache read-only".into() },
+            fix: "lmemory recall --rebuild".into(),
+            details: json!({"path": db_p.display().to_string()}),
+        };
+    };
+    let qc: String = con.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).unwrap_or_else(|_| "error".into());
+    let schema: String = con.query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0)).unwrap_or_default();
+    let docs: i64 = con.query_row("SELECT COUNT(*) FROM docs_meta", [], |r| r.get(0)).unwrap_or(0);
+    let embed_dirty: String = con.query_row("SELECT v FROM meta WHERE k = 'embed_dirty'", [], |r| r.get(0)).unwrap_or_default();
+    let vector_profile: String = con.query_row("SELECT v FROM meta WHERE k = 'vector_profile'", [], |r| r.get(0)).unwrap_or_default();
+    let details = json!({
+        "path": db_p.display().to_string(),
+        "quick_check": qc,
+        "schema": schema,
+        "docs": docs,
+        "embed_dirty": embed_dirty == "1",
+        "vector_profile": vector_profile,
+    });
+    if qc != "ok" {
+        return DoctorCheck {
+            id: "sqlite_index",
+            status: "fail",
+            reason_code: "SQLITE_INTEGRITY_FAILED",
+            message: if zh { format!("索引：数据库完整性检查失败（{qc}）") } else { format!("index: sqlite quick_check failed ({qc})") },
+            fix: "lmemory recall --rebuild".into(),
+            details,
+        };
+    }
+    if schema != index::SCHEMA_VERSION {
+        return DoctorCheck {
+            id: "sqlite_index",
+            status: "note",
+            reason_code: "SCHEMA_VERSION_MISMATCH",
+            message: if zh { format!("索引：缓存版本为 {schema}（期望 {}），下次查询将重建", index::SCHEMA_VERSION) } else { format!("index: schema {schema} (expected {}), will rebuild on next query", index::SCHEMA_VERSION) },
+            fix: "lmemory recall --rebuild".into(),
+            details,
+        };
+    }
+    if embed_dirty == "1" && env_flag_on("LMEMORY_EMBED", true) {
+        return DoctorCheck {
+            id: "sqlite_index",
+            status: "note",
+            reason_code: "EMBED_DIRTY_BACKLOG",
+            message: if zh { format!("索引：{schema}，{docs} 页，完整性正常（有待补向量队列）") } else { format!("index: {schema}, {docs} pages, integrity ok (embedding backlog pending)") },
+            fix: "lmemory recall --rebuild".into(),
+            details,
+        };
+    }
+    DoctorCheck {
+        id: "sqlite_index",
+        status: "ok",
+        reason_code: "OK",
+        message: if zh { format!("索引：{schema}，{docs} 页，完整性正常") } else { format!("index: {schema}, {docs} pages, integrity ok") },
+        fix: String::new(),
+        details,
+    }
+}
+
+fn dir_has_onnx_model(dir: &Path) -> bool {
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else { continue; };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("onnx") {
+                return true;
+            }
+            if depth < 4 && p.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+fn check_embedding_runtime(zh: bool) -> DoctorCheck {
+    let enabled = env_flag_on("LMEMORY_EMBED", true);
+    let model_dir = crate::embed::model_cache_dir();
+    let mut cached_models = 0usize;
+    if let Ok(rd) = fs::read_dir(&model_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && !e.file_name().to_string_lossy().starts_with('.') && dir_has_onnx_model(&p) {
+                cached_models += 1;
+            }
+        }
+    }
+    let details = json!({
+        "enabled": enabled,
+        "model_dir": model_dir.display().to_string(),
+        "cached_models": cached_models,
+    });
+    if !enabled {
+        return DoctorCheck {
+            id: "embedding_runtime",
+            status: "note",
+            reason_code: "EMBED_DISABLED",
+            message: if zh { "本地向量：已关闭（当前使用纯词法召回）".into() } else { "local embeddings: disabled (lexical mode active)".into() },
+            fix: String::new(),
+            details,
+        };
+    }
+    if cached_models == 0 {
+        return DoctorCheck {
+            id: "embedding_runtime",
+            status: "note",
+            reason_code: "EMBED_MODEL_MISSING",
+            message: if zh { "本地向量：已开启但模型目录暂无本地 ONNX 文件（首次查询将自动下载或降级词法）".into() } else { "local embeddings: enabled but no local ONNX model files found (will download on first run or fall back to lexical)".into() },
+            fix: String::new(),
+            details,
+        };
+    }
+    DoctorCheck {
+        id: "embedding_runtime",
+        status: "ok",
+        reason_code: "OK",
+        message: if zh { format!("本地向量：已开启（缓存目录已就绪 {cached_models} 套模型）") } else { format!("local embeddings: enabled ({cached_models} cached model dir(s))") },
+        fix: String::new(),
+        details,
+    }
+}
+
+#[cfg(unix)]
+fn check_shared_mcp_bridge(home: &Path, zh: bool) -> Option<DoctorCheck> {
+    use std::io::{BufRead, Write};
+    use std::os::unix::{fs::{FileTypeExt, MetadataExt}, net::UnixStream};
+    use std::time::Duration;
+
+    let sock = env::var_os("LMEMORY_SHARED_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share/lmemory-shared/mcp.sock"));
+    let meta = fs::symlink_metadata(&sock).ok()?;
+    let dir_meta = sock.parent().and_then(|p| fs::symlink_metadata(p).ok());
+    let unsafe_perms = !meta.file_type().is_socket()
+        || (meta.mode() & 0o077) != 0
+        || dir_meta.as_ref().is_some_and(|d| (d.mode() & 0o077) != 0);
+    if unsafe_perms {
+        return Some(DoctorCheck {
+            id: "shared_mcp_bridge",
+            status: "fail",
+            reason_code: "SOCKET_PERMS_UNSAFE",
+            message: if zh { format!("共享服务：套接字权限过宽（{}）", sock.display()) } else { format!("shared mcp bridge: unsafe socket permissions ({})", sock.display()) },
+            fix: format!("chmod 700 \"{}\" && chmod 600 \"{}\"", sock.parent().unwrap_or(home).display(), sock.display()),
+            details: json!({"socket": sock.display().to_string(), "mode": format!("{:o}", meta.mode() & 0o777)}),
+        });
+    }
+    let probe = (|| -> Option<Value> {
+        let mut s = UnixStream::connect(&sock).ok()?;
+        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+        writeln!(s, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"lmemory/bridgeStatus\"}}").ok()?;
+        let mut line = String::new();
+        std::io::BufReader::new(s).read_line(&mut line).ok()?;
+        serde_json::from_str(&line).ok()
+    })();
+    let Some(resp) = probe else {
+        return Some(DoctorCheck {
+            id: "shared_mcp_bridge",
+            status: "note",
+            reason_code: "SHARED_BRIDGE_UNREACHABLE",
+            message: if zh { "共享服务：套接字存在但探活无响应".into() } else { "shared mcp bridge: socket present but unreachable".into() },
+            fix: String::new(),
+            details: json!({"socket": sock.display().to_string(), "reachable": false}),
+        });
+    };
+    let live_sha = resp.pointer("/result/sha256").and_then(Value::as_str).unwrap_or("").to_string();
+    let bin_path = home.join(".local/bin/lmemory");
+    let disk_sha = fs::read(&bin_path).ok().map(|b| sha256_hex(&b)).unwrap_or_default();
+    let details = json!({
+        "socket": sock.display().to_string(),
+        "reachable": true,
+        "pid": resp.pointer("/result/pid").cloned().unwrap_or(Value::Null),
+        "worker_sha256": live_sha,
+        "installed_sha256": disk_sha,
+    });
+    if !live_sha.is_empty() && !disk_sha.is_empty() && live_sha != disk_sha {
+        return Some(DoctorCheck {
+            id: "shared_mcp_bridge",
+            status: "note",
+            reason_code: "SHARED_BRIDGE_STALE",
+            message: if zh { "共享服务：运行中进程与本机已安装版本哈希不一致".into() } else { "shared mcp bridge: running worker binary hash differs from installed binary".into() },
+            fix: String::new(),
+            details,
+        });
+    }
+    Some(DoctorCheck {
+        id: "shared_mcp_bridge",
+        status: "ok",
+        reason_code: "OK",
+        message: if zh { "共享服务：本地共享套接字运行正常".into() } else { "shared mcp bridge: local socket healthy".into() },
+        fix: String::new(),
+        details,
+    })
+}
+
+#[cfg(not(unix))]
+fn check_shared_mcp_bridge(_home: &Path, _zh: bool) -> Option<DoctorCheck> { None }
+
+fn collect_managed_hook_scripts(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => {
+            if s.contains("lmemory_capture.py") || s.contains("lmemory-agy.py") {
+                for tok in s.split_whitespace() {
+                    let clean = tok.trim_matches(&['"', '\''][..]);
+                    if clean.ends_with("lmemory_capture.py") || clean.ends_with("lmemory-agy.py") {
+                        out.push(clean.to_string());
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => for it in arr { collect_managed_hook_scripts(it, out); },
+        Value::Object(map) => for (_, val) in map { collect_managed_hook_scripts(val, out); },
+        _ => {}
+    }
+}
+
+fn check_host_hooks(home: &Path, zh: bool) -> DoctorCheck {
+    let codex_home = env::var("CODEX_HOME").ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)).unwrap_or_else(|| home.join(".codex"));
+    let t3_base = env::var("T3_DATA_DIR").ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)).unwrap_or_else(|| home.join(".t3")).join("userdata/providers/antigravity");
+    let mut cfg_paths = vec![
+        codex_home.join("hooks.json"),
+        home.join(".cursor/hooks.json"),
+        home.join(".gemini/config/hooks.json"),
+        home.join(".claude/settings.json"),
+    ];
+    let mut agy_scripts = vec![home.join(".gemini/config/hooks/lmemory-agy.py")];
+    if let Ok(rd) = fs::read_dir(&t3_base) {
+        let mut dirs: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for d in dirs {
+            cfg_paths.push(d.join("config/hooks.json"));
+            agy_scripts.push(d.join("config/hooks/lmemory-agy.py"));
+        }
+    }
+
+    let mut managed = 0usize;
+    let mut missing_scripts: Vec<String> = Vec::new();
+    let mut missing_stop_arg: Vec<String> = Vec::new();
+    for cfg_p in &cfg_paths {
+        let Ok(raw) = fs::read_to_string(cfg_p) else { continue; };
+        if raw.contains("lmemory_capture") || raw.contains("lmemory-agy") || raw.contains("lmemory@lmemory") {
+            managed += 1;
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                let mut scripts = Vec::new();
+                collect_managed_hook_scripts(&val, &mut scripts);
+                for sp in scripts {
+                    let p = expand_tilde(&sp);
+                    if p.is_absolute() && !p.is_file() && !missing_scripts.contains(&sp) {
+                        missing_scripts.push(sp);
+                    }
+                }
+            }
+        }
+    }
+    for agy_hook in agy_scripts {
+        if agy_hook.is_file() {
+            if let Ok(src) = fs::read_to_string(&agy_hook) {
+                if src.contains("\"import-bg\", tpath, cid, cwd]") && !src.contains("\"import-bg\", tpath, cid, cwd, \"stop\"]") {
+                    missing_stop_arg.push(agy_hook.display().to_string());
+                }
+            }
+        }
+    }
+    let details = json!({
+        "managed_configs": managed,
+        "missing_scripts": missing_scripts,
+        "missing_stop_arg": missing_stop_arg,
+    });
+    if !missing_scripts.is_empty() {
+        return DoctorCheck {
+            id: "host_hooks",
+            status: "note",
+            reason_code: "HOST_HOOK_SCRIPT_MISSING",
+            message: if zh { format!("宿主钩子：检测到 {} 个钩子引用的脚本不存在", missing_scripts.len()) } else { format!("host hooks: {} referenced hook script(s) missing on disk", missing_scripts.len()) },
+            fix: String::new(),
+            details,
+        };
+    }
+    if !missing_stop_arg.is_empty() {
+        return DoctorCheck {
+            id: "host_hooks",
+            status: "note",
+            reason_code: "AGY_HOOK_MISSING_STOP_ARG",
+            message: if zh { "宿主钩子：检测到旧版 Antigravity 钩子漏传 stop 参数".into() } else { "host hooks: outdated Antigravity hook missing stop arg".into() },
+            fix: String::new(),
+            details,
+        };
+    }
+    if managed == 0 {
+        return DoctorCheck {
+            id: "host_hooks",
+            status: "note",
+            reason_code: "NO_HOST_HOOKS",
+            message: if zh { "宿主钩子：未检测到已安装的宿主生命周期钩子".into() } else { "host hooks: none detected".into() },
+            fix: String::new(),
+            details,
+        };
+    }
+    DoctorCheck {
+        id: "host_hooks",
+        status: "ok",
+        reason_code: "OK",
+        message: if zh { format!("宿主钩子：已检测到 {managed} 处受管配置，状态正常") } else { format!("host hooks: {managed} managed config(s) verified") },
+        fix: String::new(),
+        details,
+    }
+}
+
+fn check_backup_health(zh: bool) -> DoctorCheck {
+    let st = crate::ops::backup_status_json();
+    if st["backup"].as_str() != Some("on") {
+        return DoctorCheck {
+            id: "backup_health",
+            status: "note",
+            reason_code: "BACKUP_OFF",
+            message: if zh { "加密备份：未开启".into() } else { "encrypted backup: off".into() },
+            fix: "lmemory backup init --dir <folder>".into(),
+            details: st,
+        };
+    }
+    let last_good = st["last_good"].as_str().unwrap_or("never");
+    let archives = st["archives"].as_u64().unwrap_or(0);
+    let host_action = st["host_action"].as_str().map(|s| s.replace(['\r', '\n'], " ").trim().to_string()).unwrap_or_default();
+    if host_action.is_empty() {
+        return DoctorCheck {
+            id: "backup_health",
+            status: "ok",
+            reason_code: "OK",
+            message: if zh { format!("加密备份：正常（最近验证 {last_good}，共 {archives} 个归档）") } else { format!("encrypted backup: ok (last good {last_good}, {archives} archive(s))") },
+            fix: String::new(),
+            details: st,
+        };
+    }
+    DoctorCheck {
+        id: "backup_health",
+        status: "note",
+        reason_code: "BACKUP_ATTENTION",
+        message: if zh { format!("加密备份：需要关注（{host_action}）") } else { format!("encrypted backup: needs attention ({host_action})") },
+        fix: "lmemory backup status".into(),
+        details: st,
+    }
+}
+
+pub fn cli_doctor(vault_opt: Option<&Path>, as_json: bool) -> i32 {
     let home = home_dir();
     let vault = vault_opt.map(Path::to_path_buf).or_else(|| vault_path(None));
     let zh = vault.as_ref().filter(|v| v.is_dir()).is_some_and(|v| zones::lang(v) == "zh");
     let t = |zh_s: String, en_s: String| if zh { zh_s } else { en_s };
     let boot = bootstrap_hint(&home);
-    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    let mut checks: Vec<DoctorCheck> = Vec::new();
+    let push = |list: &mut Vec<DoctorCheck>, id: &'static str, status: &'static str, reason_code: &'static str, message: String, fix: String, details: Value| {
+        list.push(DoctorCheck { id, status, reason_code, message, fix, details });
+    };
 
     match vault {
-        None => rows.push(("FAIL", t(format!("记忆文件夹：没有记录。修复：{boot}"), format!("memory folder: none recorded. Fix: {boot}")))),
-        Some(ref v) if !v.is_dir() => rows.push(("FAIL", t(format!("记忆文件夹：{} 不存在。修复：{boot} --vault <文件夹>", v.display()), format!("memory folder: {} does not exist. Fix: {boot} --vault <folder>", v.display())))),
+        None => push(&mut checks, "vault", "fail", "VAULT_NOT_RECORDED", t(format!("记忆文件夹：没有记录。修复：{boot}"), format!("memory folder: none recorded. Fix: {boot}")), boot.clone(), json!({})),
+        Some(ref v) if !v.is_dir() => push(&mut checks, "vault", "fail", "VAULT_MISSING", t(format!("记忆文件夹：{} 不存在。修复：{boot} --vault <文件夹>", v.display()), format!("memory folder: {} does not exist. Fix: {boot} --vault <folder>", v.display())), format!("{boot} --vault <folder>"), json!({"vault": v.display().to_string()})),
         Some(ref v) => {
             let v_en = zones::lang(v) == "en";
-            rows.push(("ok", t(format!("记忆文件夹：{}（{}）", v.display(), if v_en { "英文名字" } else { "默认的中文名字" }), format!("memory folder: {} ({})", v.display(), if v_en { "English names" } else { "default names" }))));
+            push(&mut checks, "vault", "ok", "OK", t(format!("记忆文件夹：{}（{}）", v.display(), if v_en { "英文名字" } else { "默认的中文名字" }), format!("memory folder: {} ({})", v.display(), if v_en { "English names" } else { "default names" })), String::new(), json!({"vault": v.display().to_string(), "lang": if v_en { "en" } else { "zh" }}));
             let home_page = zones::path(v, "Agent第二大脑.md");
             if !home_page.is_file() {
-                rows.push(("FAIL", t(format!("首页不见了：{}。修复：{boot} --vault \"{}\"", home_page.display(), v.display()), format!("home page missing: {}. Fix: {boot} --vault \"{}\"", home_page.display(), v.display()))));
+                push(&mut checks, "home_page", "fail", "HOME_PAGE_MISSING", t(format!("首页不见了：{}。修复：{boot} --vault \"{}\"", home_page.display(), v.display()), format!("home page missing: {}. Fix: {boot} --vault \"{}\"", home_page.display(), v.display())), format!("{boot} --vault \"{}\"", v.display()), json!({"path": home_page.display().to_string()}));
             }
-            let prev = env::var("LMEMORY_NO_QUERY_LOG").ok();
-            env::set_var("LMEMORY_NO_QUERY_LOG", "1");
+            // Run read-only SQLite integrity inspection BEFORE lookup so corruption is reported rather than masked.
+            let idx_chk = check_sqlite_index(v, zh);
+            let can_open_ro = idx_chk.status == "ok" || idx_chk.reason_code == "EMBED_DIRTY_BACKLOG";
+            checks.push(idx_chk);
+
+            // Keep doctor strictly read-only: use read-only existing cache when healthy, or in-memory preview snapshot otherwise.
             let t0 = Instant::now();
-            let outcome = index::connect(&index::cache_path(v)).map_err(|e| e.to_string()).and_then(|mut c| route::execute_route(v, &mut c, "search", "home", false));
+            let outcome = without_query_log(|| {
+                let con_res = if can_open_ro {
+                    Connection::open_with_flags(&index::cache_path(v), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                } else {
+                    index::preview_snapshot(v)
+                };
+                con_res
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut c| route::execute_route_lexical(v, &mut c, "search", "home", false))
+            });
             let took = t0.elapsed().as_secs_f64();
-            if let Some(p) = prev { env::set_var("LMEMORY_NO_QUERY_LOG", p); } else { env::remove_var("LMEMORY_NO_QUERY_LOG"); }
             match outcome {
                 Ok(rcp) => {
                     let (refused, page) = parse_lookup_receipt(&rcp, v);
-                    if !page.is_empty() { rows.push(("ok", t(format!("查询：{took:.2} 秒答出，出处 {page}"), format!("lookup: answered in {took:.2} s from {page}")))); }
-                    else if refused { rows.push(("ok", t(format!("查询：{took:.2} 秒答出（库里没有）"), format!("lookup: answered in {took:.2} s (not in memory)")))); }
-                    else { rows.push(("FAIL", t(format!("查询：无回执。修复：{boot}"), format!("lookup: no receipt. Fix: {boot}")))); }
+                    if !page.is_empty() {
+                        push(&mut checks, "lookup", "ok", "OK", t(format!("查询：{took:.2} 秒答出，出处 {page}"), format!("lookup: answered in {took:.2} s from {page}")), String::new(), json!({"seconds": (took * 1000.0).round() / 1000.0, "page": page}));
+                    } else if refused {
+                        push(&mut checks, "lookup", "ok", "OK", t(format!("查询：{took:.2} 秒答出（库里没有）"), format!("lookup: answered in {took:.2} s (not in memory)")), String::new(), json!({"seconds": (took * 1000.0).round() / 1000.0, "refused": true}));
+                    } else {
+                        push(&mut checks, "lookup", "fail", "LOOKUP_NO_RECEIPT", t(format!("查询：无回执。修复：{boot}"), format!("lookup: no receipt. Fix: {boot}")), boot.clone(), json!({}));
+                    }
                 }
-                Err(e) => rows.push(("FAIL", t(format!("查询出错：{e}"), format!("lookup failed: {e}")))),
+                Err(e) => push(&mut checks, "lookup", "fail", "LOOKUP_ERROR", t(format!("查询出错：{e}"), format!("lookup failed: {e}")), String::new(), json!({"error": e})),
             }
 
             let alias_p = zones::path(v, "90 系统文件/canonical_sources.psv");
-            rows.push(if alias_p.is_file() {
-                ("ok", t(format!("别名表：{}", alias_p.display()), format!("alias table: {}", alias_p.display())))
+            if alias_p.is_file() {
+                push(&mut checks, "alias_table", "ok", "OK", t(format!("别名表：{}", alias_p.display()), format!("alias table: {}", alias_p.display())), String::new(), json!({"path": alias_p.display().to_string()}));
             } else {
-                ("note", t(format!("别名表：使用样例表。修复：{boot} --vault \"{}\"", v.display()), format!("alias table: sample used. Fix: {boot} --vault \"{}\"", v.display())))
-            });
+                push(&mut checks, "alias_table", "note", "ALIAS_SAMPLE_USED", t(format!("别名表：使用样例表。修复：{boot} --vault \"{}\"", v.display()), format!("alias table: sample used. Fix: {boot} --vault \"{}\"", v.display())), format!("{boot} --vault \"{}\"", v.display()), json!({}));
+            }
 
             let hmeta = fs::read_to_string(zones::path(v, "90 系统文件/自动化/日更健康.md")).ok().map(|s| split_frontmatter(&s).0).unwrap_or_default();
             let kf = keys_file();
             if hmeta.get("self_evolution_key").map(String::as_str) == Some("present") || has_usable_keys_file(&kf) {
-                rows.push(("ok", t("模型：已接上（提炼和夜间整理可运行）".into(), "model: connected".into())));
+                push(&mut checks, "model_lane", "ok", "OK", t("模型：已接上（提炼和夜间整理可运行）".into(), "model: connected".into()), String::new(), json!({"connected": true}));
             } else {
-                rows.push(("note", t(format!("模型：未配置外部 key（本地语义向量/词法召回照常）；可登录 CLI 或配置 {}", kf.display()), format!("model: no external key (local embeddings/lexical still active); configure {}", kf.display()))));
+                push(&mut checks, "model_lane", "note", "NO_EXTERNAL_KEY", t(format!("模型：未配置外部 key（本地语义向量/词法召回照常）；可登录 CLI 或配置 {}", kf.display()), format!("model: no external key (local embeddings/lexical still active); configure {}", kf.display())), String::new(), json!({"connected": false, "keys_file": kf.display().to_string()}));
             }
+            checks.push(check_embedding_runtime(zh));
             let kbs = kb::declared(v);
-            if !kbs.is_empty() { rows.push(("ok", t(format!("知识库：{}", kbs.join(", ")), format!("knowledge base: {}", kbs.join(", "))))); }
+            if !kbs.is_empty() {
+                push(&mut checks, "knowledge_base", "ok", "OK", t(format!("知识库：{}", kbs.join(", ")), format!("knowledge base: {}", kbs.join(", "))), String::new(), json!({"folders": kbs}));
+            }
             for sug in kb::suggest_folders(v, 3) {
-                rows.push(("note", t(format!("知识库建议：{}（{} 页），声明：lmemory kb add \"{}\"", sug.folder, sug.pages, sug.folder), format!("kb suggestion: {} ({} pages) -> lmemory kb add \"{}\"", sug.folder, sug.pages, sug.folder))));
+                push(&mut checks, "kb_suggestion", "note", "KB_SUGGESTED", t(format!("知识库建议：{}（{} 页），声明：lmemory kb add \"{}\"", sug.folder, sug.pages, sug.folder), format!("kb suggestion: {} ({} pages) -> lmemory kb add \"{}\"", sug.folder, sug.pages, sug.folder)), format!("lmemory kb add \"{}\"", sug.folder), json!({"folder": sug.folder, "pages": sug.pages}));
             }
             let job = nightly_installed(&home);
             let lamp = hmeta.get("lamp").map(String::as_str).unwrap_or("");
-            if job { rows.push(("ok", t("夜间任务：已装".into(), "nightly job: installed".into()))); }
-            else if lamp == "running" { rows.push(("FAIL", t(format!("夜间任务：健康页显示 running 但未安装。修复：{boot} --timer"), format!("nightly job: missing. Fix: {boot} --timer")))); }
-            else { rows.push(("note", t(format!("夜间任务：未装。开启：{boot} --timer"), format!("nightly job: not installed. Enable: {boot} --timer")))); }
+            if job {
+                push(&mut checks, "nightly_job", "ok", "OK", t("夜间任务：已装".into(), "nightly job: installed".into()), String::new(), json!({"installed": true}));
+            } else if lamp == "running" {
+                push(&mut checks, "nightly_job", "fail", "NIGHTLY_MISSING", t(format!("夜间任务：健康页显示 running 但未安装。修复：{boot} --timer"), format!("nightly job: missing. Fix: {boot} --timer")), format!("{boot} --timer"), json!({"installed": false, "lamp": lamp}));
+            } else {
+                push(&mut checks, "nightly_job", "note", "NIGHTLY_NOT_INSTALLED", t(format!("夜间任务：未装。开启：{boot} --timer"), format!("nightly job: not installed. Enable: {boot} --timer")), format!("{boot} --timer"), json!({"installed": false}));
+            }
+            checks.push(check_backup_health(zh));
         }
     }
 
+    if let Some(bridge) = check_shared_mcp_bridge(&home, zh) {
+        checks.push(bridge);
+    }
+    checks.push(check_host_hooks(&home, zh));
+
     let d_cfg = env::var("LMEMORY_CLAUDE_DESKTOP_CONFIG").ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)).unwrap_or_else(|| claude_desktop_dir(&home).join("claude_desktop_config.json"));
     if d_cfg.parent().is_some_and(Path::is_dir) || d_cfg.exists() {
-        rows.push(if has_mcp_lmemory(&d_cfg) {
-            ("ok", format!("Claude Desktop: {}", d_cfg.display()))
+        if has_mcp_lmemory(&d_cfg) {
+            push(&mut checks, "claude_desktop", "ok", "OK", t(format!("桌面客户端 Claude Desktop：{}", d_cfg.display()), format!("Claude Desktop: {}", d_cfg.display())), String::new(), json!({"path": d_cfg.display().to_string()}));
         } else {
-            ("note", t(format!("Claude Desktop：已安装但未配置 Lmemory。修复：{boot} --connect claude-desktop"), format!("Claude Desktop: installed without Lmemory. Fix: {boot} --connect claude-desktop")))
-        });
+            push(&mut checks, "claude_desktop", "note", "CLAUDE_DESKTOP_UNCONFIGURED", t(format!("Claude Desktop：已安装但未配置 Lmemory。修复：{boot} --connect claude-desktop"), format!("Claude Desktop: installed without Lmemory. Fix: {boot} --connect claude-desktop")), format!("{boot} --connect claude-desktop"), json!({"path": d_cfg.display().to_string()}));
+        }
     }
     let old_cfgs = legacy_configs(&home);
     if !old_cfgs.is_empty() {
         let link = home.join(".agents/skills").join(LEGACY_SKILL_DIR);
         let works = fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) && link.exists();
-        rows.push((if works { "note" } else { "FAIL" }, t(format!("旧路径：{} 仍指向 {LEGACY_SKILL_DIR}。修复：{boot}", old_cfgs.join(", ")), format!("old path: {} -> {LEGACY_SKILL_DIR}. Fix: {boot}", old_cfgs.join(", ")))));
+        push(&mut checks, "legacy_configs", if works { "note" } else { "fail" }, "LEGACY_PATH_REF", t(format!("旧路径：{} 仍指向 {LEGACY_SKILL_DIR}。修复：{boot}", old_cfgs.join(", ")), format!("old path: {} -> {LEGACY_SKILL_DIR}. Fix: {boot}", old_cfgs.join(", "))), boot.clone(), json!({"files": old_cfgs, "symlink_ok": works}));
     }
     let apps = connected_apps(&home);
-    rows.push(if !apps.is_empty() {
-        ("ok", t(format!("已接上：{}", apps.join(", ")), format!("connected: {}", apps.join(", "))))
+    if !apps.is_empty() {
+        push(&mut checks, "connected_apps", "ok", "OK", t(format!("已接上：{}", apps.join(", ")), format!("connected: {}", apps.join(", "))), String::new(), json!({"apps": apps}));
     } else {
-        ("note", t(format!("已接上：无。修复：{boot} --apps claude,codex,cursor,pi"), format!("connected: none. Fix: {boot} --apps claude,codex,cursor,pi")))
-    });
+        push(&mut checks, "connected_apps", "note", "NO_CONNECTED_APPS", t(format!("已接上：无。修复：{boot} --apps claude,codex,cursor,pi"), format!("connected: none. Fix: {boot} --apps claude,codex,cursor,pi")), format!("{boot} --apps claude,codex,cursor,pi"), json!({"apps": []}));
+    }
 
-    let width = rows.iter().map(|(s, _)| s.len()).max().unwrap_or(4);
+    let ok_cnt = checks.iter().filter(|c| c.status == "ok").count();
+    let note_cnt = checks.iter().filter(|c| c.status == "note").count();
+    let fail_cnt = checks.iter().filter(|c| c.status == "fail").count();
+
+    if as_json {
+        let payload = json!({
+            "schema_version": "doctor-v1",
+            "verdict": if fail_cnt > 0 { "fail" } else { "ok" },
+            "lang": if zh { "zh" } else { "en" },
+            "vault": vault.as_ref().map(|p| p.display().to_string()),
+            "summary": { "ok": ok_cnt, "note": note_cnt, "fail": fail_cnt },
+            "checks": checks,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        return i32::from(fail_cnt > 0);
+    }
+
+    let lbl = |st: &'static str| -> &'static str { if st == "fail" { "FAIL" } else { st } };
+    let width = checks.iter().map(|c| lbl(c.status).len()).max().unwrap_or(4);
     println!("lmemory doctor");
-    for (st, txt) in &rows { println!("  {:<width$}  {txt}", st); }
-    let fail_cnt = rows.iter().filter(|(s, _)| *s == "FAIL").count();
-    let note_cnt = rows.iter().filter(|(s, _)| *s == "note").count();
+    for c in &checks { println!("  {:<width$}  {}", lbl(c.status), c.message); }
     if fail_cnt > 0 {
         println!("{}", t(format!("结论：有问题，{fail_cnt} 处"), format!("verdict: NOT OK, {fail_cnt} problem(s)")));
         return 1;
@@ -257,5 +677,70 @@ mod tests {
         let with_boot = bootstrap_hint_for(&root, Some(&standalone), Some(&root.join("dsh")));
         assert_eq!(with_boot, format!("python3 \"{}\"", cur_boot.display()));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reg41_doctor_sqlite_index_detects_missing_dirty_and_corrupted_without_writing() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-reg41-doc-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(41)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let cache = base.join("cache");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("Agent第二大脑.md"), "---\ntitle: Agent第二大脑\nstatus: active\n---\n\n# Agent第二大脑\n").unwrap();
+        _env.set("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned());
+        _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
+        _env.set("LMEMORY_EMBED", "0");
+
+        // 1) Before index built: reports INDEX_NOT_BUILT without creating cache file.
+        let c_miss = check_sqlite_index(&vault, true);
+        assert_eq!(c_miss.status, "note");
+        assert_eq!(c_miss.reason_code, "INDEX_NOT_BUILT");
+        assert!(!index::cache_path(&vault).exists());
+
+        // 2) Built index -> OK (when LMEMORY_EMBED=0, embed_dirty does not warn); with LMEMORY_EMBED=1 & embed_dirty=1 -> EMBED_DIRTY_BACKLOG.
+        let mut con = index::connect(&index::cache_path(&vault)).unwrap();
+        index::refresh(&vault, &mut con, true).unwrap();
+        let c_ok = check_sqlite_index(&vault, false);
+        assert_eq!(c_ok.status, "ok");
+        assert_eq!(c_ok.reason_code, "OK");
+        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('embed_dirty', '1')", []).unwrap();
+        drop(con);
+        _env.set("LMEMORY_EMBED", "1");
+        let c_dirty = check_sqlite_index(&vault, true);
+        assert_eq!(c_dirty.status, "note");
+        assert_eq!(c_dirty.reason_code, "EMBED_DIRTY_BACKLOG");
+        _env.set("LMEMORY_EMBED", "0");
+
+        // 3) Corrupted SQLite file -> fail SQLITE_INTEGRITY_FAILED.
+        fs::write(index::cache_path(&vault), b"not a sqlite database file at all").unwrap();
+        let c_bad = check_sqlite_index(&vault, false);
+        assert_eq!(c_bad.status, "fail");
+        assert!(matches!(c_bad.reason_code, "SQLITE_INTEGRITY_FAILED" | "SQLITE_OPEN_FAILED"));
+
+        // 4) Embedding runtime detects standard HF/fastembed nested layout models--*/snapshots/<sha>/onnx/model.onnx (depth 3).
+        let models_dir = base.join("models");
+        fs::create_dir_all(&models_dir).unwrap();
+        _env.set("LMEMORY_EMBED", "1");
+        _env.set("LMEMORY_MODEL_DIR", models_dir.to_string_lossy().into_owned());
+        let e_empty = check_embedding_runtime(true);
+        assert_eq!(e_empty.status, "note");
+        assert_eq!(e_empty.reason_code, "EMBED_MODEL_MISSING");
+
+        let onnx_p = models_dir.join("models--intfloat--multilingual-e5-small/snapshots/614241f6/onnx/model.onnx");
+        fs::create_dir_all(onnx_p.parent().unwrap()).unwrap();
+        fs::write(&onnx_p, b"onnx").unwrap();
+        let e_ok = check_embedding_runtime(true);
+        assert_eq!(e_ok.status, "ok");
+        assert_eq!(e_ok.reason_code, "OK");
+        assert_eq!(e_ok.details["cached_models"], 1);
+        _env.set("LMEMORY_EMBED", "0");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
