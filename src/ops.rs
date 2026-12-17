@@ -1692,7 +1692,10 @@ pub fn skills_listing(vault: &Path) -> Vec<(String, String, String, String)> {
 }
 
 fn project_scope_matches(scope: &str, item_root: &str, cur_root: &str) -> bool {
-    scope == "global" || (scope == "project" && !cur_root.is_empty() && item_root == cur_root)
+    if scope == "global" { return true; }
+    if scope != "project" { return false; }
+    let (ir, cr) = (crate::config::norm_root_str(item_root), crate::config::norm_root_str(cur_root));
+    !cr.is_empty() && ir == cr
 }
 
 pub fn skills_listing_for_project(vault: &Path, project_root_str: &str) -> Vec<(String, String, String, String)> {

@@ -204,8 +204,8 @@ pub fn is_container_parent_dir(path: &Path) -> bool {
         >= 2
 }
 
-fn norm_root_string(p: &Path) -> String {
-    let mut s = p.to_string_lossy().replace('\\', "/");
+pub(crate) fn norm_root_str(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
     if s.len() > 1 && s.ends_with('/') {
         s.pop();
     }
@@ -213,6 +213,10 @@ fn norm_root_string(p: &Path) -> String {
         s = s.to_lowercase();
     }
     s
+}
+
+fn norm_root_string(p: &Path) -> String {
+    norm_root_str(&p.to_string_lossy())
 }
 
 pub fn project_root(cwd: &str) -> String {

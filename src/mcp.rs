@@ -1313,16 +1313,21 @@ mod tests {
         let stale_l = handle_resources_read(json!(8), Some(&vault), &format!("lmemory://vault/{enc_rel}?view=lines&start_line=1&end_line=2&expected_sha256={sha}"));
         assert_eq!(stale_l["error"]["code"], -32009);
 
-        // 3) Security rejections: traversal, dot-path, symlink, key page, secret page under REDACT=1, project mismatch, >2MiB.
+        // 3) Security rejections: traversal, dot-path, symlink (Unix), key page, secret page under REDACT=1, project mismatch, >2MiB.
         for bad_uri in [
             "lmemory://vault/../outside.md?view=outline",
             "lmemory://vault/.git/HEAD?view=outline",
-            "lmemory://vault/01%20%E9%A1%B9%E7%9B%AE/link.md?view=outline",
             "lmemory://vault/90%20%E7%B3%BB%E7%BB%9F%E6%96%87%E4%BB%B6/%E8%87%AA%E5%8A%A8%E5%8C%96/%E8%87%AA%E8%BF%9B%E5%8C%96%E9%92%A5%E5%8C%99.md?view=outline",
             "lmemory://vault/02%20%E7%BB%8F%E9%AA%8C%E4%B8%8E%E6%96%B9%E6%B3%95/%E9%98%B2%E9%94%99%E8%A7%84%E5%88%99/%E9%A1%B9%E7%9B%AE/Alpha/rule.md?view=outline&project=/opt/beta",
         ] {
             let er = handle_resources_read(json!(9), Some(&vault), bad_uri);
             assert_eq!(er["error"]["code"], -32003, "expected -32003 for {bad_uri}, got {er}");
+        }
+        #[cfg(unix)]
+        {
+            let link_uri = "lmemory://vault/01%20%E9%A1%B9%E7%9B%AE/link.md?view=outline";
+            let er = handle_resources_read(json!(9), Some(&vault), link_uri);
+            assert_eq!(er["error"]["code"], -32003, "expected -32003 for {link_uri}, got {er}");
         }
         let big = vault.join("01 项目/huge.md");
         fs::write(&big, vec![b'a'; (MAX_RESOURCE_FILE_BYTES as usize) + 16]).unwrap();

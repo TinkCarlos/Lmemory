@@ -264,7 +264,9 @@ class TestAntigravityHook(unittest.TestCase):
             state = root / "state"
             state.mkdir()
             (state / "import.json").write_text(json.dumps({"consent": True, "distill": True}), encoding="utf-8")
-            tpath = root / "transcript.jsonl"
+            cid = "conv-stop-singleflight"
+            tpath = root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            tpath.parent.mkdir(parents=True, exist_ok=True)
             rows = [
                 {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "查看一下项目目录结构"},
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "项目根目录包含 src 与 tests 两个文件夹。"},
@@ -285,7 +287,6 @@ class TestAntigravityHook(unittest.TestCase):
                 "LMEMORY_AUTO_SKILL_SYNC": "0",
             })
             # 1) Holding the per-conversation lock must make stop trigger exit immediately (non-blocking singleflight).
-            cid = "conv-stop-singleflight"
             if os.name == "posix":
                 import fcntl
 
