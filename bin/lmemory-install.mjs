@@ -153,6 +153,7 @@ export function parseArgs(argv) {
     apiKey: "",
     rustBin: "",
     noDownload: false,
+    noGlobalRules: false,
     dryRun: false,
     yes: false,
     lang: "auto",
@@ -166,6 +167,7 @@ export function parseArgs(argv) {
     else if (a === "-y" || a === "--yes") opts.yes = true;
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--no-download") opts.noDownload = true;
+    else if (a === "--no-global-rules") opts.noGlobalRules = true;
     else if (a === "--apps" || a === "--agents") {
       opts.apps = [
         ...new Set(
@@ -236,10 +238,18 @@ function writeAtomic(filePath, content) {
     pendingConfig.set(filePath, { original, content });
     return;
   }
+  const existingMode = (() => {
+    try {
+      return fs.statSync(filePath).mode & 0o777;
+    } catch {
+      return 0o600;
+    }
+  })();
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.tmp-${process.pid}`);
-  fs.writeFileSync(tmp, content, {encoding: "utf8", mode: 0o600, flag: "wx"});
+  fs.writeFileSync(tmp, content, {encoding: "utf8", mode: existingMode, flag: "wx"});
   try {
+    if (process.platform !== "win32") fs.chmodSync(tmp, existingMode);
     fs.renameSync(tmp, filePath);
   } finally {
     fs.rmSync(tmp, {force: true});
@@ -1079,6 +1089,443 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
   return { host: hostId, status: "unknown" };
 }
 
+export const LMEMORY_PROACTIVE_START = "<!-- LMEMORY_PROACTIVE_START -->";
+export const LMEMORY_PROACTIVE_END = "<!-- LMEMORY_PROACTIVE_END -->";
+
+export function renderProactiveRuleBlock(lang = "zh") {
+  if (lang === "en") {
+    return [
+      LMEMORY_PROACTIVE_START,
+      "## Lmemory Proactive Recall",
+      "Before substantive work on every real user request, call `lmemory_ask` (skip only when `ZEROGROK_CHILD_RUN=1` and not explicitly requested). Pass the absolute repo root as `project` inside a project; use `route=\"correction\"` with concise subject/rule keywords for rules, `preference` for preferences, `project` for project context, and `search` for history.",
+      "- Receipt handling: `memory: direct` answers & cites the page; `memory: related` requires verifying matching lines or reading `read: lmemory://vault/...` via MCP `resources/read` before stating facts; `memory: none` / `recall: none` means absent (never guess). Current user instructions override older records.",
+      "- Lasting rules: distinguish questions, quotes, examples, and one-off tasks from lasting requirements. Record confirmed lasting rules immediately with `lmemory_correct` (not `lmemory_learn` alone): use `scope=\"project\"` (`project`, `new`, `when`, optional de-identified `lesson`) for project rules, or `scope=\"global\"` (`new`, `when`, omit `project`/`lesson`) for cross-project rules. Pass `old` only when replacing an existing rule; verify `readback: verified`.",
+      LMEMORY_PROACTIVE_END,
+    ].join("\n");
+  }
+  return [
+    LMEMORY_PROACTIVE_START,
+    "## Lmemory 主动检索",
+    "每次收到真实用户请求，在实质处理前先调用 `lmemory_ask`（仅在 `ZEROGROK_CHILD_RUN=1` 且任务未显式要求时跳过）。项目内传当前项目绝对根路径为 `project`；查规则与纠错用 `route=\"correction\"`（保留项目/模块与约束关键词，不加泛词），查偏好用 `preference`，查项目上下文用 `project`，查历史先例用 `search`。",
+    "- 回执核对：`memory: direct` 直接作答并注明出处页；`memory: related` 须核对命中行或通过 MCP `resources/read` 按 `read: lmemory://vault/...` 回读原页确认；`memory: none` / `recall: none` 如实说明无依据，禁止猜测。用户当前明确要求优先于旧记录。",
+    "- 长期规则：先区分提问、引用、示例和一次性任务。确认为长期要求且记忆库可写时，当轮调用 `lmemory_correct`（不单独调 `lmemory_learn`）：项目规则传 `scope=\"project\"`（`project`、`new`、`when`，可附去项目细节的通用 `lesson`）；跨项目通用规则传 `scope=\"global\"`（`new`、`when`，不传 `project` 与 `lesson`，禁将项目细节升格为全局）。仅明确替换旧规则时传 `old`，并核对 `readback: verified`。",
+    LMEMORY_PROACTIVE_END,
+  ].join("\n");
+}
+
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true });
+
+function readUtf8Strict(filePath) {
+  const buf = fs.readFileSync(filePath);
+  try {
+    return { ok: true, text: UTF8_STRICT.decode(buf) };
+  } catch {
+    return { ok: false, text: "" };
+  }
+}
+
+function pathKey(filePath) {
+  return process.platform === "darwin" || process.platform === "win32" ? filePath.toLowerCase() : filePath;
+}
+
+function safePhysicalPath(filePath) {
+  try {
+    return physicalPath(path.resolve(filePath));
+  } catch {
+    return "";
+  }
+}
+
+function splitLinesPreserveMeta(text) {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const hasTrailingEol = text.endsWith("\r\n") || text.endsWith("\n");
+  const raw = text.endsWith("\r\n") ? text.slice(0, -2) : text.endsWith("\n") ? text.slice(0, -1) : text;
+  const lines = raw.length ? raw.split(/\r?\n/) : [];
+  return { eol, hasTrailingEol, lines };
+}
+
+function updateFenceState(rawLine, fence) {
+  const m = rawLine.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  if (!m) return fence;
+  const marker = m[1];
+  const rest = m[2] || "";
+  if (!fence) {
+    if (marker[0] === "`" && rest.includes("`")) return fence;
+    return { ch: marker[0], len: marker.length };
+  }
+  if (marker[0] === fence.ch && marker.length >= fence.len && rest.trim() === "") {
+    return null;
+  }
+  return fence;
+}
+
+function scanManagedBlock(text) {
+  const meta = splitLinesPreserveMeta(text);
+  let fence = null;
+  const starts = [];
+  const ends = [];
+  for (let i = 0; i < meta.lines.length; i += 1) {
+    const rawLine = meta.lines[i];
+    const nextFence = updateFenceState(rawLine, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+      continue;
+    }
+    if (fence) continue;
+    const trimmed = rawLine.trim();
+    if (trimmed === LMEMORY_PROACTIVE_START) starts.push(i);
+    else if (trimmed === LMEMORY_PROACTIVE_END) ends.push(i);
+  }
+  if (starts.length === 0 && ends.length === 0) return { state: fence ? "unclosed-fence" : "absent", ...meta };
+  if (starts.length === 1 && ends.length === 1 && starts[0] < ends[0]) {
+    return { state: "present", startLine: starts[0], endLine: ends[0], ...meta };
+  }
+  return { state: "malformed", ...meta };
+}
+
+export function mergeManagedRuleBlock(existingText, block) {
+  const text = String(existingText || "");
+  const scan = scanManagedBlock(text);
+  const normalizedBlock = String(block || "").replace(/\r?\n/g, scan.eol);
+  if (scan.state === "malformed") {
+    return { status: "skipped-malformed-markers", content: text, changed: false };
+  }
+  if (scan.state === "unclosed-fence") {
+    return { status: "skipped-unclosed-fence", content: text, changed: false };
+  }
+  if (scan.state === "present") {
+    const blockLines = normalizedBlock.split(scan.eol);
+    const nextLines = [...scan.lines.slice(0, scan.startLine), ...blockLines, ...scan.lines.slice(scan.endLine + 1)];
+    const next = nextLines.join(scan.eol) + (scan.hasTrailingEol ? scan.eol : "");
+    if (next === text) return { status: "unchanged", content: text, changed: false };
+    return { status: "updated", content: next, changed: true };
+  }
+  if (!text.trim()) {
+    return { status: text ? "inserted" : "created", content: normalizedBlock + scan.eol, changed: true };
+  }
+  const sep = /(?:\r?\n){2}$/.test(text) ? "" : /\r?\n$/.test(text) ? scan.eol : scan.eol + scan.eol;
+  return { status: "inserted", content: text + sep + normalizedBlock + scan.eol, changed: true };
+}
+
+export function stripManagedRuleBlock(existingText) {
+  const text = String(existingText || "");
+  const scan = scanManagedBlock(text);
+  if (scan.state === "malformed") {
+    return { status: "skipped-malformed-markers", content: text, changed: false, empty: false };
+  }
+  if (scan.state === "absent" || scan.state === "unclosed-fence") {
+    return { status: "unchanged", content: text, changed: false, empty: !text.trim() };
+  }
+  const before = scan.lines.slice(0, scan.startLine);
+  const after = scan.lines.slice(scan.endLine + 1);
+  const hasBefore = before.some((l) => l.trim() !== "");
+  const hasAfter = after.some((l) => l.trim() !== "");
+  if (!hasBefore && !hasAfter) {
+    return { status: "removed", content: "", changed: true, empty: true };
+  }
+  let nextLines;
+  if (!hasBefore) {
+    let idx = 0;
+    while (idx < after.length && after[idx].trim() === "") idx += 1;
+    nextLines = after.slice(idx);
+  } else if (!hasAfter) {
+    let end = before.length;
+    if (end > 0 && before[end - 1].trim() === "") end -= 1;
+    nextLines = before.slice(0, end);
+  } else {
+    const hadGap = before[before.length - 1].trim() === "" || after[0].trim() === "";
+    let bEnd = before.length;
+    while (bEnd > 0 && before[bEnd - 1].trim() === "") bEnd -= 1;
+    let aStart = 0;
+    while (aStart < after.length && after[aStart].trim() === "") aStart += 1;
+    nextLines = hadGap ? [...before.slice(0, bEnd), "", ...after.slice(aStart)] : [...before.slice(0, bEnd), ...after.slice(aStart)];
+  }
+  const next = nextLines.join(scan.eol) + scan.eol;
+  return { status: "removed", content: next, changed: next !== text, empty: false };
+}
+
+function stripInlineCodeAndHtmlComments(rawLine, inHtmlComment) {
+  let out = "";
+  let i = 0;
+  let inComment = inHtmlComment;
+  while (i < rawLine.length) {
+    if (inComment) {
+      const close = rawLine.indexOf("-->", i);
+      if (close < 0) return { text: out, inHtmlComment: true };
+      inComment = false;
+      i = close + 3;
+      continue;
+    }
+    if (rawLine.startsWith("<!--", i)) {
+      const close = rawLine.indexOf("-->", i + 4);
+      if (close < 0) return { text: out, inHtmlComment: true };
+      i = close + 3;
+      continue;
+    }
+    if (rawLine[i] === "`") {
+      let ticks = 1;
+      while (rawLine[i + ticks] === "`") ticks += 1;
+      const delim = "`".repeat(ticks);
+      const close = rawLine.indexOf(delim, i + ticks);
+      if (close >= 0) {
+        out += " ";
+        i = close + ticks;
+        continue;
+      }
+    }
+    out += rawLine[i];
+    i += 1;
+  }
+  return { text: out, inHtmlComment: inComment };
+}
+
+function extractAtImportPaths(text, baseDir, env) {
+  const scan = scanManagedBlock(text);
+  const targets = [];
+  let fence = null;
+  let inHtmlComment = false;
+  for (let i = 0; i < scan.lines.length; i += 1) {
+    const rawLine = scan.lines[i];
+    const nextFence = updateFenceState(rawLine, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+      continue;
+    }
+    if (fence) continue;
+    if (scan.state === "present" && i >= scan.startLine && i <= scan.endLine) continue;
+    const cleaned = stripInlineCodeAndHtmlComments(rawLine, inHtmlComment);
+    inHtmlComment = cleaned.inHtmlComment;
+    const line = cleaned.text.trim();
+    if (!line) continue;
+    const re = /(?:^|[\s(>\[,;:：])@(?:"([^"]+)"|'([^']+)'|((?:\\ |[^\s`,;)\]])+))/g;
+    let m;
+    while ((m = re.exec(line)) !== null) {
+      const raw = (m[1] || m[2] || (m[3] || "").replace(/\\ /g, " ")).replace(/[.,;:!?]+$/, "").trim();
+      if (!raw) continue;
+      const looksLikePath =
+        raw.startsWith("/") ||
+        raw.startsWith("~/") ||
+        raw.startsWith("~\\") ||
+        raw.startsWith("./") ||
+        raw.startsWith("../") ||
+        raw.includes("/") ||
+        raw.includes("\\") ||
+        /\.(?:md|mdc|txt)$/i.test(raw);
+      if (!looksLikePath) continue;
+      const resolved = raw.startsWith("~/") || raw.startsWith("~\\") || raw === "~"
+        ? expandTilde(raw, env)
+        : path.isAbsolute(raw)
+          ? raw
+          : path.resolve(baseDir, raw);
+      targets.push(resolved);
+    }
+  }
+  return targets;
+}
+
+function readStagedOrDisk(filePath) {
+  const phys = safePhysicalPath(filePath);
+  const key = phys ? pathKey(phys) : "";
+  if (pendingConfig) {
+    if (pendingConfig.has(filePath)) return { state: "file", content: pendingConfig.get(filePath).content };
+    if (phys && pendingConfig.has(phys)) return { state: "file", content: pendingConfig.get(phys).content };
+    if (key) {
+      for (const [k, v] of pendingConfig.entries()) {
+        const kp = safePhysicalPath(k);
+        if (kp && pathKey(kp) === key) return { state: "file", content: v.content };
+      }
+    }
+  }
+  const st = fs.statSync(phys || filePath, { throwIfNoEntry: false });
+  if (!st) return { state: "missing", content: null };
+  if (!st.isFile()) return { state: "non-file", content: null };
+  const dec = readUtf8Strict(phys || filePath);
+  if (!dec.ok) return { state: "non-utf8", content: null };
+  return { state: "file", content: dec.text };
+}
+
+function findImportedProactiveSource(startFile, startContent, plannedPhysicalKeys, env, visited = new Set(), depth = 0) {
+  if (depth > 8) return null;
+  const startPhys = safePhysicalPath(startFile);
+  if (startPhys) visited.add(pathKey(startPhys));
+  const baseDir = path.dirname(startPhys || startFile);
+  for (const target of extractAtImportPaths(startContent, baseDir, env)) {
+    const phys = safePhysicalPath(target);
+    if (!phys) continue;
+    const key = pathKey(phys);
+    if (visited.has(key)) continue;
+    if (plannedPhysicalKeys.has(key)) return target;
+    const targetRead = readStagedOrDisk(phys);
+    if (targetRead.state !== "file") continue;
+    if (scanManagedBlock(targetRead.content).state === "present") return target;
+    visited.add(key);
+    const nested = findImportedProactiveSource(phys, targetRead.content, plannedPhysicalKeys, env, visited, depth + 1);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+export function hostGlobalRulePath(hostId, env = process.env) {
+  const p = hostPaths(getHome(env), env);
+  const id = normalizeHostId(hostId);
+  if (id === "antigravity") return path.join(p.agyRootDir, "GEMINI.md");
+  if (id === "codex") return path.join(p.codexDir, "AGENTS.md");
+  if (id === "claude") return path.join(p.claudeDir, "CLAUDE.md");
+  if (id === "pi") return path.join(p.piDir, "AGENTS.md");
+  return "";
+}
+
+export function syncGlobalRules(selectedHosts, opts = {}) {
+  const { lang = "zh", env = process.env, dryRun = false, enabled = true } = opts;
+  const hosts = [...new Set((selectedHosts || []).map(normalizeHostId).filter(Boolean))].filter((id) =>
+    Boolean(hostGlobalRulePath(id, env))
+  );
+  if (!enabled) {
+    return hosts.map((host) => ({ host, file: hostGlobalRulePath(host, env), status: "skipped-disabled" }));
+  }
+  const block = renderProactiveRuleBlock(lang);
+  const ordered = [...hosts.filter((h) => h !== "claude"), ...hosts.filter((h) => h === "claude")];
+  const plannedPhysicalKeys = new Set();
+  for (const host of ordered) {
+    if (host === "claude") continue;
+    const file = hostGlobalRulePath(host, env);
+    const phys = safePhysicalPath(file);
+    if (!phys) continue;
+    const read = readStagedOrDisk(phys);
+    if (read.state === "non-file" || read.state === "non-utf8") continue;
+    if (read.state === "file" && ["malformed", "unclosed-fence"].includes(scanManagedBlock(read.content).state)) continue;
+    plannedPhysicalKeys.add(pathKey(phys));
+  }
+
+  const seenPhysical = new Set();
+  const byHost = new Map();
+  const applyUpsert = (host, file) => {
+    const phys = safePhysicalPath(file);
+    if (!phys) return { host, file, status: "skipped-invalid-path" };
+    const key = pathKey(phys);
+    if (seenPhysical.has(key)) return { host, file, status: "skipped-shared-file" };
+    const read = readStagedOrDisk(phys);
+    if (read.state === "non-file") return { host, file, status: "skipped-non-file" };
+    if (read.state === "non-utf8") return { host, file, status: "skipped-non-utf8" };
+    const exists = read.state === "file";
+    const merged = mergeManagedRuleBlock(read.content || "", block);
+    if (merged.status === "skipped-malformed-markers" || merged.status === "skipped-unclosed-fence") {
+      return { host, file, status: merged.status };
+    }
+    seenPhysical.add(key);
+    if (!merged.changed) return { host, file, status: "unchanged" };
+    const targetWrite = fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ? phys : file;
+    if (dryRun) {
+      const dryStatus = !exists ? "would-create" : merged.status === "updated" ? "would-update" : "would-insert";
+      return { host, file, status: dryStatus };
+    }
+    if (exists) backupOnce(targetWrite, false);
+    writeAtomic(targetWrite, merged.content);
+    return { host, file, status: !exists ? "created" : merged.status };
+  };
+
+  for (const host of ordered) {
+    const file = hostGlobalRulePath(host, env);
+    if (host !== "claude") {
+      byHost.set(host, applyUpsert(host, file));
+      continue;
+    }
+    const phys = safePhysicalPath(file);
+    if (!phys) {
+      byHost.set(host, { host, file, status: "skipped-invalid-path" });
+      continue;
+    }
+    const key = pathKey(phys);
+    if (seenPhysical.has(key)) {
+      byHost.set(host, { host, file, status: "skipped-shared-file" });
+      continue;
+    }
+    const read = readStagedOrDisk(phys);
+    if (read.state === "non-file") {
+      byHost.set(host, { host, file, status: "skipped-non-file" });
+      continue;
+    }
+    if (read.state === "non-utf8") {
+      byHost.set(host, { host, file, status: "skipped-non-utf8" });
+      continue;
+    }
+    const importedFrom = read.state === "file" ? findImportedProactiveSource(file, read.content, plannedPhysicalKeys, env) : null;
+    if (importedFrom) {
+      const scan = scanManagedBlock(read.content);
+      if (scan.state === "malformed") {
+        byHost.set(host, { host, file, status: "skipped-malformed-markers", importedFrom });
+      } else if (scan.state === "present") {
+        const stripped = stripManagedRuleBlock(read.content);
+        seenPhysical.add(key);
+        if (dryRun) {
+          byHost.set(host, { host, file, status: "would-dedupe-remove", importedFrom });
+        } else {
+          const targetWrite = fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ? phys : file;
+          backupOnce(targetWrite, false);
+          writeAtomic(targetWrite, stripped.content);
+          byHost.set(host, { host, file, status: "deduped-removed", importedFrom });
+        }
+      } else {
+        seenPhysical.add(key);
+        byHost.set(host, { host, file, status: "skipped-imported", importedFrom });
+      }
+      continue;
+    }
+    byHost.set(host, applyUpsert(host, file));
+  }
+  return hosts.map((h) => byHost.get(h));
+}
+
+export function removeGlobalRuleBlock(filePath, dryRun = false, keepLinkedFile = false) {
+  const phys = safePhysicalPath(filePath);
+  if (!phys) return { file: filePath, status: "not-found" };
+  const st = fs.statSync(phys, { throwIfNoEntry: false });
+  if (!st?.isFile()) return { file: filePath, status: "not-found" };
+  const dec = readUtf8Strict(phys);
+  if (!dec.ok) return { file: filePath, status: "skipped-non-utf8" };
+  const stripped = stripManagedRuleBlock(dec.text);
+  if (stripped.status === "skipped-malformed-markers") return { file: filePath, status: "skipped-malformed-markers" };
+  if (!stripped.changed) return { file: filePath, status: "unchanged" };
+  const isSym = Boolean(fs.lstatSync(filePath, { throwIfNoEntry: false })?.isSymbolicLink());
+  const canDelete = stripped.empty && !isSym && !keepLinkedFile;
+  if (dryRun) return { file: filePath, status: canDelete ? "would-delete" : "would-remove-block" };
+  const targetWrite = isSym ? phys : filePath;
+  if (canDelete) {
+    fs.unlinkSync(targetWrite);
+    return { file: filePath, status: "deleted" };
+  }
+  writeAtomic(targetWrite, stripped.content);
+  return { file: filePath, status: "removed-block" };
+}
+
+export function removeGlobalRules(hosts = ["antigravity", "codex", "claude", "pi"], env = process.env, dryRun = false) {
+  const normalized = [...new Set((hosts || []).map(normalizeHostId).filter(Boolean))];
+  const linkedKeys = new Set();
+  for (const host of normalized) {
+    const file = hostGlobalRulePath(host, env);
+    if (!file) continue;
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      const phys = safePhysicalPath(file);
+      if (phys) linkedKeys.add(pathKey(phys));
+    }
+  }
+  const seen = new Set();
+  const out = [];
+  for (const host of normalized) {
+    const file = hostGlobalRulePath(host, env);
+    if (!file) continue;
+    const phys = safePhysicalPath(file);
+    const key = phys ? pathKey(phys) : "";
+    if (key && seen.has(key)) {
+      out.push({ host, file, status: "skipped-shared-file" });
+      continue;
+    }
+    if (key) seen.add(key);
+    out.push({ host, ...removeGlobalRuleBlock(file, dryRun, Boolean(key && linkedKeys.has(key))) });
+  }
+  return out;
+}
+
 export function inferKeyPair(rawInput, providerHint = "") {
   const s = String(rawInput || "").trim();
   if (!s) return null;
@@ -1660,10 +2107,16 @@ export async function runInstaller(opts, env = process.env) {
       // [4] Host configs & keys (never print secret values)
       progress.start(4, totalSteps, t.stepHosts);
       mergeKeysEnv(p.keysEnv, keyUpdate, opts.dryRun);
-      const wired = configureHosts(() => {
+      const { wired, globalRules } = configureHosts(() => {
         const results = wire(engine, opts.dryRun);
+        const rules = syncGlobalRules(selectedHosts, {
+          lang,
+          env,
+          dryRun: opts.dryRun,
+          enabled: !opts.noGlobalRules && env.LMEMORY_NO_GLOBAL_RULES !== "1",
+        });
         if (!opts.dryRun) recordVault(p.vaultFile, vaultDir);
-        return results;
+        return { wired: results, globalRules: rules };
       });
       progress.done(4, totalSteps, t.stepHosts, wired.map((w) => `${w.host}:${w.status}`).join(", "));
 
@@ -1750,6 +2203,7 @@ export async function runInstaller(opts, env = process.env) {
         vaultAdded: vaultRes.addedCount,
         vaultLinks,
         hosts: wired,
+        globalRules,
         importMode,
         modelMode,
         pinnedCli: pinnedCli || null,
@@ -1786,6 +2240,7 @@ OPTIONS:
   --api-key <K=V>      API key pair for --model-mode api (saved chmod 600, never echoed)
   --rust-bin <path>    Use a specific native lmemory binary
   --no-download        Skip GitHub Release binary download if local binary missing
+  --no-global-rules    Skip writing Lmemory proactive rule blocks to global host rule files
   --lang <zh|en>       Prompt & template language (default: auto)
   --dry-run            Preview actions without writing files
   -y, --yes            Non-interactive mode using detected hosts & defaults

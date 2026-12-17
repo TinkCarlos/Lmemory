@@ -1146,6 +1146,140 @@ def wanted(app_id: str, apps: set[str] | None) -> bool:
     return apps is None or app_id in apps
 
 
+LMEMORY_PROACTIVE_START = "<!-- LMEMORY_PROACTIVE_START -->"
+LMEMORY_PROACTIVE_END = "<!-- LMEMORY_PROACTIVE_END -->"
+
+
+def _strip_managed_proactive_block(text: str) -> tuple[str, str, bool]:
+    """Remove a single top-level LMEMORY_PROACTIVE_START/END block outside fenced code blocks."""
+    eol = "\r\n" if "\r\n" in text else "\n"
+    if text.endswith("\r\n"):
+        body = text[:-2]
+    elif text.endswith("\n"):
+        body = text[:-1]
+    else:
+        body = text
+    lines = re.split(r"\r?\n", body) if body else []
+    fence: tuple[str, int] | None = None
+    starts: list[int] = []
+    ends: list[int] = []
+    for i, line in enumerate(lines):
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if m:
+            marker, rest = m.group(1), m.group(2)
+            if fence is None:
+                if not (marker[0] == "`" and "`" in rest):
+                    fence = (marker[0], len(marker))
+                    continue
+            elif marker[0] == fence[0] and len(marker) >= fence[1] and rest.strip() == "":
+                fence = None
+                continue
+        if fence is not None:
+            continue
+        trimmed = line.strip()
+        if trimmed == LMEMORY_PROACTIVE_START:
+            starts.append(i)
+        elif trimmed == LMEMORY_PROACTIVE_END:
+            ends.append(i)
+    if not starts and not ends:
+        return "unchanged", text, not text.strip()
+    if not (len(starts) == 1 and len(ends) == 1 and starts[0] < ends[0]):
+        return "malformed", text, False
+    before = lines[:starts[0]]
+    after = lines[ends[0] + 1:]
+    has_before = any(l.strip() for l in before)
+    has_after = any(l.strip() for l in after)
+    if not has_before and not has_after:
+        return "removed", "", True
+    if not has_before:
+        idx = 0
+        while idx < len(after) and not after[idx].strip():
+            idx += 1
+        next_lines = after[idx:]
+    elif not has_after:
+        end = len(before)
+        if end > 0 and not before[end - 1].strip():
+            end -= 1
+        next_lines = before[:end]
+    else:
+        had_gap = (not before[-1].strip()) or (not after[0].strip())
+        b_end = len(before)
+        while b_end > 0 and not before[b_end - 1].strip():
+            b_end -= 1
+        a_start = 0
+        while a_start < len(after) and not after[a_start].strip():
+            a_start += 1
+        next_lines = (before[:b_end] + [""] + after[a_start:]) if had_gap else (before[:b_end] + after[a_start:])
+    return "removed", eol.join(next_lines) + eol, False
+
+
+def remove_global_rule_blocks(dry: bool) -> list[str]:
+    home = Path.home()
+    codex_dir = Path(os.environ.get("CODEX_HOME") or home / ".codex").expanduser()
+    pi_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or home / ".pi/agent").expanduser()
+    candidates = [
+        home / ".gemini/GEMINI.md",
+        codex_dir / "AGENTS.md",
+        home / ".claude/CLAUDE.md",
+        pi_dir / "AGENTS.md",
+    ]
+    linked_ids: set[tuple[int, int]] = set()
+    for p in candidates:
+        try:
+            if p.is_symlink() and p.is_file():
+                st = p.resolve().stat()
+                linked_ids.add((st.st_dev, st.st_ino))
+        except OSError:
+            continue
+    seen: set[tuple[int, int]] = set()
+    actions: list[str] = []
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            real = path.resolve()
+            st = real.stat()
+        except OSError:
+            continue
+        file_id = (st.st_dev, st.st_ino)
+        if file_id in seen:
+            continue
+        seen.add(file_id)
+        try:
+            raw = real.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"warning: could not read {real}: {exc}", file=sys.stderr)
+            continue
+        status, updated, is_empty = _strip_managed_proactive_block(raw)
+        if status != "removed":
+            continue
+        is_sym = path.is_symlink()
+        keep_linked = is_sym or (file_id in linked_ids)
+        target = real if is_sym else path
+        if is_empty and not keep_linked:
+            if not dry:
+                target.unlink()
+            msg = str(target)
+        else:
+            if not dry:
+                fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.tmp-")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                        fh.write(updated)
+                    try:
+                        shutil.copymode(target, tmp)
+                    except OSError as exc:
+                        print(f"warning: could not preserve mode on {target}: {exc}", file=sys.stderr)
+                    os.replace(tmp, target)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+            msg = f"Lmemory proactive rule block from {target}"
+        print(("would: remove " if dry else "removed: ") + msg)
+        actions.append(msg)
+    return actions
+
+
 def uninstall_plugin(dry: bool) -> list[str]:
     """Disable and remove the Claude Code plugin, and the `lmemory` marketplace when it points at a folder on this
     machine (the one the installer added: a clone or ~/.dsh-lmemory/<tag>). A GitHub marketplace you added is kept."""
@@ -1433,11 +1567,12 @@ def main() -> int:
                     help="opt in to the Pi-only pilot: backfill the last 7 days into an existing vault, locally")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--unregister-mcp", action="store_true", help=argparse.SUPPRESS)  # uninstall.sh 用
+    ap.add_argument("--remove-global-rules", action="store_true", help=argparse.SUPPRESS)  # uninstall.sh 用
     ap.add_argument("--connect", default="", metavar="APP",
                     help="only connect this app's MCP settings (e.g. claude-desktop, after quitting it), then stop")
     args = ap.parse_args()
     if args.backfill_pi:
-        if (args.unregister_mcp or args.connect or args.timer or args.apps is not None or args.ask or args.all
+        if (args.unregister_mcp or args.remove_global_rules or args.connect or args.timer or args.apps is not None or args.ask or args.all
                 or args.all_history or args.import_sessions or args.import_distill or args.minimal or args.no_import
                 or os.environ.get("LMEMORY_NO_IMPORT") == "1"):
             ap.error("--backfill-pi is a separate local-only phase; do not combine with other setup or import modes")
@@ -1455,6 +1590,9 @@ def main() -> int:
                   file=sys.stderr)
             return 1
         print(json.dumps(result))
+        return 0
+    if args.remove_global_rules:
+        remove_global_rule_blocks(args.dry_run)
         return 0
     if args.unregister_mcp:
         sys.path.insert(0, str(ROOT / "extras/antigravity"))

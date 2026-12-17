@@ -80,7 +80,7 @@ static GUARDRAIL_PROJECT_SIGNAL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:本项目|这个项目|该仓库|当前项目|当前仓库|this project|this repo|in this repo|[a-z0-9_.-]+/[a-z0-9_.-]+|\.(?:rs|py|ts|tsx|js|jsx|go|java|sql|toml|yaml|yml|json|md)\b|localhost:\d{2,5}|:\d{4,5}\b|`[^`]+/[^`]+`)").unwrap()
 });
 static GUARDRAIL_GLOBAL_SIGNAL_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:通用|全局|所有项目|跨项目|任何项目|跑测试|执行测试|运行测试|定向测试|没跑测试|没有执行测试|忘了测试|先验证|先核实|不要猜|不要假设|不要编造|最小改动|不要跳过测试|run tests?|run the tests|forgot to test|didn'?t run test|verify before|never guess|all projects|globally)").unwrap()
+    Regex::new(r"(?i)(?:通用|全局|所有项目|跨项目|任何项目|跑测试|执行测试|运行测试|定向测试|没跑测试|没有执行测试|忘了测试|先验证|先核实|不要猜|不要假设|不要编造|最小改动|不要跳过测试|run tests?|run the tests|forgot to test|didn'?t run test|verify before|never guess|all projects|cross-project|global\s+(?:rule|guardrail|policy|convention)|globally)").unwrap()
 });
 static AI_WRONG_EDIT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:改错了?|写错了?|改坏了?|删错了?|漏改了?|不是改这里|代码错了|动错了|wrong edit|broke the code|edited the wrong)").unwrap());
 static AI_BAD_ADVICE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:建议不对|说的不对|理解错了?|判断错了?|方案不对|说错了?|搞错了?|弄错了?|你错了|bad advice|wrong suggestion|misunderstood|that'?s wrong|you got it wrong)").unwrap());
@@ -394,7 +394,7 @@ pub fn note_now(vault: &Path, text: &str, kind: &str, who: &str, client: &str, r
 }
 
 #[derive(Debug, Clone)]
-pub struct CorrectResult { pub written: String, pub superseded: Vec<String>, pub mode: String, pub conflicts: Vec<String>, pub run: String, pub undo: String }
+pub struct CorrectResult { pub written: String, pub superseded: Vec<String>, pub mode: String, pub scope: String, pub conflicts: Vec<String>, pub run: String, pub undo: String }
 
 #[derive(Debug, Clone, Default)]
 pub struct GuardrailInput<'a> {
@@ -745,7 +745,7 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
         let next_occ = if same_src { occ } else { occ + 1 };
         let real_dup = rel_from_vault(vault, dup_path);
         if same_src && (ex_when.is_empty() == when_clean.is_empty()) && (ex_wrong.is_empty() == old_clean.is_empty()) {
-            return Ok(CorrectResult { written: real_dup, superseded: Vec::new(), mode: "merged".into(), conflicts: Vec::new(), run: unique_run_id(vault, None), undo: "idempotent same-source rescan".into() });
+            return Ok(CorrectResult { written: real_dup, superseded: Vec::new(), mode: "merged".into(), scope, conflicts: Vec::new(), run: unique_run_id(vault, None), undo: "idempotent same-source rescan".into() });
         }
         let mut fields = vec![("occurrences", next_occ.to_string()), ("updated_at", written_at), ("date", day.clone())];
         let update_when = !when_clean.is_empty() && (ex_when.is_empty() || (src_tag == "lmemory-correct" && when_clean != ex_when));
@@ -772,7 +772,7 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
             let ll = format!("- 合并防错规则（第 {next_occ} 次）：[[{}]]", real_dup.strip_suffix(".md").unwrap_or(&real_dup));
             record_ledger_and_commit(vault, "合并防错规则 1 条", &[ll], &trels, input.who, None)
         } else { (unique_run_id(vault, None), "git commit skipped".into()) };
-        return Ok(CorrectResult { written: real_dup, superseded: Vec::new(), mode: "merged".into(), conflicts: Vec::new(), run: rid, undo });
+        return Ok(CorrectResult { written: real_dup, superseded: Vec::new(), mode: "merged".into(), scope, conflicts: Vec::new(), run: rid, undo });
     }
 
     let raw_slug: String = UNSAFE_SLUG_RE.replace_all(&new_clean, "").chars().take(28).collect();
@@ -932,7 +932,7 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
         else if !superseded_list.is_empty() { ll.push_str(&format!("（{what} {} 条）", superseded_list.len())); }
         record_ledger_and_commit(vault, "防错规则 1 条", &[ll], &trels, input.who, None)
     } else { (unique_run_id(vault, None), "git commit skipped".into()) };
-    Ok(CorrectResult { written: real_new, superseded: superseded_list, mode, conflicts: conflict_msgs, run: rid, undo })
+    Ok(CorrectResult { written: real_new, superseded: superseded_list, mode, scope, conflicts: conflict_msgs, run: rid, undo })
 }
 
 pub fn apply_correction(vault: &Path, new_text: &str, old_text: Option<&str>, page_opt: Option<&str>, who: Option<&str>, commit_git: bool) -> Result<CorrectResult, String> {
@@ -1085,7 +1085,7 @@ pub fn cli_guardrails(vault_opt: Option<&Path>, args: &[String]) -> i32 {
 // One explicit host decision; ask/search never grants write permission.
 pub(crate) fn record_user_rule(
     vault: &Path, mut input: GuardrailInput<'_>, lesson: Option<&str>,
-) -> Result<(CorrectResult, String, String), String> {
+) -> Result<(CorrectResult, String, String, Option<String>), String> {
     input.source = Some("lmemory-correct");
     let (project, root) = resolve_proj_pair(input.project, input.project_root);
     let trigger = input.when.unwrap_or("").split(['|', '｜']).next().unwrap_or("").trim();
@@ -1095,8 +1095,11 @@ pub(crate) fn record_user_rule(
         if input.when.unwrap_or("").contains(['\n','\r']) {
             return Err("when must be a short user prompt".into());
         }
-        if !is_real_project_name(&project) || trigger.is_empty()
-            || !matches!(input.scope.unwrap_or("project"), "project" | "项目" | "proj") {
+        let sc_norm = input.scope.map(str::trim).unwrap_or("project").to_lowercase();
+        if !matches!(sc_norm.as_str(), "" | "project" | "项目" | "proj") {
+            return Err("lesson is only for scope=\"project\" rules; omit lesson for scope=\"global\"".into());
+        }
+        if !is_real_project_name(&project) || trigger.is_empty() {
             return Err("lesson requires a named project and when (a normal short request)".into());
         }
         if text.is_empty() || compact_norm(input.new_text).contains(&compact_norm(text))
@@ -1113,6 +1116,37 @@ pub(crate) fn record_user_rule(
     }
     let result = upsert_guardrail(vault, &input)?;
     // Post-write failure must not ask the caller to replay a committed correction.
+    let host_sync = if result.scope == "global" {
+        let written_excluded = fs::read_to_string(vault.join(&result.written))
+            .ok()
+            .is_some_and(|raw| {
+                let meta = split_frontmatter(&raw).0;
+                is_outbound_secret_page(&zones::canon(vault, &result.written), &meta)
+            });
+        Some(match sync_auto_skills_to_hosts(vault, None) {
+            Ok(v) if v.get("sync").and_then(Value::as_str) == Some("off") => "off".to_string(),
+            Ok(v) => {
+                let dests_empty = v.get("dests").and_then(Value::as_array).is_none_or(Vec::is_empty);
+                let has_host_dir = v.get("has_host_dir").and_then(Value::as_bool).unwrap_or(!dests_empty);
+                let wrote_global = v.get("written").and_then(Value::as_array).is_some_and(|arr| {
+                    arr.iter().filter_map(Value::as_str).any(|p| p.ends_with(AUTO_GLOBAL_GUARDRAILS_SLUG))
+                });
+                if dests_empty && !has_host_dir {
+                    "skipped (no host skill dir)".to_string()
+                } else if written_excluded || !wrote_global {
+                    "skipped (untracked or excluded)".to_string()
+                } else {
+                    "synced".to_string()
+                }
+            }
+            Err(e) => {
+                eprintln!("lmemory correct: global guardrail saved; host sync failed: {e}");
+                format!("failed (rule saved): {e}")
+            }
+        })
+    } else {
+        None
+    };
     let experience = if let Some(text) = lesson {
         // Only the generic lesson can contribute words to the public suggestion.
         let shared: String = text.chars().zip(trigger.chars()).take_while(|(a,b)| a == b).map(|(c,_)| c).collect();
@@ -1162,7 +1196,7 @@ pub(crate) fn record_user_rule(
         Ok(false) => "not verified: check project, active status and short when trigger".into(),
         Err(e) => format!("not verified: {e}"),
     };
-    Ok((result, check, experience))
+    Ok((result, check, experience, host_sync))
 }
 
 pub fn cli_correct(vault_opt: Option<&Path>, args: &[String]) -> i32 {
@@ -1190,7 +1224,12 @@ pub fn cli_correct(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let Some(v) = vault.or_else(|| vault_path(None)) else { eprintln!("set LMEMORY_VAULT (or OBSIDIAN_VAULT), or pass --vault"); return 2; };
     if nv.trim().is_empty() { eprintln!("usage: lmemory correct apply --new <text> [--old <text>] [--page <rel>] [--scope global|project] [--project <name_or_path>] [--when <text>] [--category <cat>]"); return 2; }
     match record_user_rule(&v, GuardrailInput { new_text: &nv, old_text: opt_s(&ov), when: opt_s(&wh), scope: opt_s(&sc), project: opt_s(&pr), project_root: opt_s(&prr), category: opt_s(&ct), page: opt_s(&pv), commit_git: cgit, ..Default::default() }, lesson) {
-        Ok((r, check, card)) => { println!("{}", json!({"readback":check,"experience":card,"written": r.written, "superseded": r.superseded.first().cloned().unwrap_or_default(), "superseded_all": r.superseded, "mode": r.mode, "conflicts": r.conflicts, "run": r.run})); 0 }
+        Ok((r, check, card, host_sync)) => {
+            let mut out = json!({"readback":check,"experience":card,"written": r.written, "scope": r.scope, "superseded": r.superseded.first().cloned().unwrap_or_default(), "superseded_all": r.superseded, "mode": r.mode, "conflicts": r.conflicts, "run": r.run});
+            if let Some(hs) = host_sync { out["host_sync"] = Value::String(hs); }
+            println!("{out}");
+            0
+        }
         Err(e) => { println!("{}", json!({"error": e})); 1 }
     }
 }
@@ -2914,7 +2953,7 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
             write_auto_sync_manifest(vault, &dest, None, &written_here)?;
             used_dests.push(dest.display().to_string());
         }
-        return Ok(json!({"sync": "done", "dests": used_dests, "written": all_written, "removed": all_removed}));
+        return Ok(json!({"sync": "done", "dests": used_dests, "written": all_written, "removed": all_removed, "has_host_dir": true}));
     }
 
 
@@ -3001,7 +3040,7 @@ pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]
         fs::remove_file(legacy_agy.join(AUTO_SYNC_MANIFEST)).map_err(|e| e.to_string())?;
     }
 
-    Ok(json!({"sync": "done", "dests": used_dests, "written": all_written, "removed": all_removed}))
+    Ok(json!({"sync": "done", "dests": used_dests, "written": all_written, "removed": all_removed, "has_host_dir": canonical.is_dir() || !mirrors.is_empty()}))
 }
 
 pub fn cli_skills(vault_opt: Option<&Path>, args: &[String]) -> i32 {
@@ -4521,6 +4560,217 @@ mod tests {
         let c_rel = git_commit_rels(Path::new("./vault"), &["rel-vault.md".into()], "relative vault commit", None, true);
         let _ = env::set_current_dir(&orig_cwd);
         assert!(matches!(c_rel, GitCommitOutcome::Committed(_)), "relative vault commit failed: {c_rel:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn record_user_rule_global_syncs_hosts_isolates_project_and_degrades_on_sync_failure() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-record-global-sync-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(37)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, fake_home) = (base.join("vault"), base.join("home"));
+        let canonical = fake_home.join(".agents").join("skills");
+        let codex_skills = fake_home.join(".codex").join("skills");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&canonical).unwrap();
+        fs::create_dir_all(&codex_skills).unwrap();
+
+        _env.set("HOME", fake_home.to_string_lossy().into_owned());
+        _env.set("USERPROFILE", fake_home.to_string_lossy().into_owned());
+        _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache").to_string_lossy().into_owned());
+        _env.set("LMEMORY_EMBED", "0");
+        _env.remove("LMEMORY_SKILL_SYNC_DIRS");
+        _env.remove("LMEMORY_AUTO_SKILL_SYNC");
+
+        // 1) Project-scoped rule must NOT trigger global host skill sync
+        let (proj_res, proj_check, _, proj_sync) = record_user_rule(
+            &vault,
+            GuardrailInput {
+                new_text: "AlphaApp 本地启动必须开启图片处理",
+                scope: Some("project"),
+                project: Some("AlphaApp"),
+                when: Some("AlphaApp 启动"),
+                commit_git: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(proj_res.scope, "project");
+        assert_eq!(proj_check, "verified");
+        assert_eq!(proj_sync, None);
+        assert!(!canonical.join(AUTO_GLOBAL_GUARDRAILS_SLUG).exists());
+
+        // 2) Explicit global rule syncs immediately to canonical ~/.agents/skills & host mirrors
+        let (g1_res, g1_check, _, g1_sync) = record_user_rule(
+            &vault,
+            GuardrailInput {
+                new_text: "所有项目写 SQL 禁止使用外键约束",
+                scope: Some("global"),
+                when: Some("写SQL禁外键"),
+                commit_git: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(g1_res.scope, "global");
+        assert_eq!(g1_check, "verified");
+        assert_eq!(g1_sync.as_deref(), Some("synced"));
+        let canon_sk = fs::read_to_string(canonical.join(AUTO_GLOBAL_GUARDRAILS_SLUG).join("SKILL.md")).unwrap();
+        assert!(canon_sk.contains("所有项目写 SQL 禁止使用外键约束"));
+        assert!(!canon_sk.contains("AlphaApp"));
+        let mirror_sk = fs::read_to_string(codex_skills.join(AUTO_GLOBAL_GUARDRAILS_SLUG).join("SKILL.md")).unwrap();
+        assert!(mirror_sk.contains("所有项目写 SQL 禁止使用外键约束"));
+
+        // 3) Inferred global rule (scope omitted) also syncs immediately
+        let (g2_res, g2_check, _, g2_sync) = record_user_rule(
+            &vault,
+            GuardrailInput {
+                new_text: "跨项目规则：交付前必须先跑定向测试",
+                when: Some("交付前定向测试"),
+                commit_git: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(g2_res.scope, "global");
+        assert_eq!(g2_check, "verified");
+        assert_eq!(g2_sync.as_deref(), Some("synced"));
+        let canon_sk2 = fs::read_to_string(canonical.join(AUTO_GLOBAL_GUARDRAILS_SLUG).join("SKILL.md")).unwrap();
+        assert!(canon_sk2.contains("跨项目规则：交付前必须先跑定向测试"));
+
+        // 4) LMEMORY_AUTO_SKILL_SYNC=0 skips host sync cleanly while keeping vault write & readback
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "0");
+        let (g3_res, g3_check, _, g3_sync) = record_user_rule(
+            &vault,
+            GuardrailInput {
+                new_text: "所有项目禁止提交临时锁文件",
+                scope: Some("global"),
+                when: Some("禁止提交临时锁文件"),
+                commit_git: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(g3_res.scope, "global");
+        assert_eq!(g3_check, "verified");
+        assert_eq!(g3_sync.as_deref(), Some("off"));
+        let canon_sk3 = fs::read_to_string(canonical.join(AUTO_GLOBAL_GUARDRAILS_SLUG).join("SKILL.md")).unwrap();
+        assert!(!canon_sk3.contains("禁止提交临时锁文件"));
+
+        // 5) Host sync failure must NOT turn the saved global rule into Err
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "1");
+        let blocking_file = base.join("not-a-directory");
+        fs::write(&blocking_file, "blocker\n").unwrap();
+        _env.set("LMEMORY_SKILL_SYNC_DIRS", blocking_file.to_string_lossy().into_owned());
+        let (g4_res, g4_check, _, g4_sync) = record_user_rule(
+            &vault,
+            GuardrailInput {
+                new_text: "所有项目外部接口返回为准禁止猜测",
+                scope: Some("global"),
+                when: Some("外部接口禁止猜测"),
+                commit_git: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(g4_res.scope, "global");
+        assert_eq!(g4_check, "verified");
+        assert!(vault.join(&g4_res.written).is_file());
+        assert!(g4_sync.as_deref().is_some_and(|s| s.starts_with("failed (rule saved):")), "g4_sync={g4_sync:?}");
+
+        // 6) Empty HOME with no host skill dirs reports skipped honestly instead of claiming synced
+        let empty_home = base.join("empty-home");
+        fs::create_dir_all(&empty_home).unwrap();
+        _env.remove("LMEMORY_SKILL_SYNC_DIRS");
+        _env.set("HOME", empty_home.to_string_lossy().into_owned());
+        _env.set("USERPROFILE", empty_home.to_string_lossy().into_owned());
+        let (g5_res, g5_check, _, g5_sync) = record_user_rule(
+            &vault,
+            GuardrailInput {
+                new_text: "所有项目输出需标明验证口径",
+                scope: Some("global"),
+                when: Some("输出标明验证口径"),
+                commit_git: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(g5_res.scope, "global");
+        assert_eq!(g5_check, "verified");
+        assert_eq!(g5_sync.as_deref(), Some("skipped (no host skill dir)"));
+
+        // 7) Secret-named global rule alongside existing global rules reports skipped (untracked or excluded) under LMEMORY_REDACT=1
+        _env.set("HOME", fake_home.to_string_lossy().into_owned());
+        _env.set("USERPROFILE", fake_home.to_string_lossy().into_owned());
+        _env.set("LMEMORY_REDACT", "1");
+        let (g6_res, _, _, g6_sync) = record_user_rule(
+            &vault,
+            GuardrailInput {
+                new_text: "所有项目禁止在仓库提交凭据文件",
+                scope: Some("global"),
+                when: Some("禁止提交凭据"),
+                commit_git: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(g6_res.scope, "global");
+        assert_eq!(g6_sync.as_deref(), Some("skipped (untracked or excluded)"));
+        assert!(!fs::read_to_string(canonical.join(AUTO_GLOBAL_GUARDRAILS_SLUG).join("SKILL.md")).unwrap().contains("禁止在仓库提交凭据文件"));
+        _env.remove("LMEMORY_REDACT");
+
+        // 8) Untracked manual directory in canonical ~/.agents/skills reports skipped (untracked or excluded) and preserves manual file
+        let manual_home = base.join("manual-home");
+        let manual_entry = manual_home.join(".agents/skills").join(AUTO_GLOBAL_GUARDRAILS_SLUG);
+        fs::create_dir_all(&manual_entry).unwrap();
+        fs::write(manual_entry.join("SKILL.md"), "manual user file\n").unwrap();
+        _env.set("HOME", manual_home.to_string_lossy().into_owned());
+        _env.set("USERPROFILE", manual_home.to_string_lossy().into_owned());
+        let (g7_res, g7_check, _, g7_sync) = record_user_rule(
+            &vault,
+            GuardrailInput {
+                new_text: "所有项目修改前核对调用方",
+                scope: Some("global"),
+                when: Some("修改前核对调用方"),
+                commit_git: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(g7_res.scope, "global");
+        assert_eq!(g7_check, "verified");
+        assert_eq!(g7_sync.as_deref(), Some("skipped (untracked or excluded)"));
+        assert_eq!(fs::read_to_string(manual_entry.join("SKILL.md")).unwrap(), "manual user file\n");
+
+        // 9) scope="global" paired with lesson returns a clear scope-specific error
+        let bad_lesson = record_user_rule(
+            &vault,
+            GuardrailInput {
+                new_text: "所有项目写 SQL 禁止外键",
+                scope: Some("global"),
+                project: Some("AlphaApp"),
+                when: Some("写SQL"),
+                commit_git: false,
+                ..Default::default()
+            },
+            Some("建表时优先用服务层保证一致性"),
+        );
+        assert!(bad_lesson.is_err() && bad_lesson.unwrap_err().contains("scope=\"global\""));
 
         let _ = fs::remove_dir_all(&base);
     }

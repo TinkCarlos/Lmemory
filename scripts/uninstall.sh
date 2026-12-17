@@ -110,6 +110,11 @@ if [ -f "$MAP" ] && [ ! -L "$MAP" ] && ! cmp -s "$MAP" "$SAMPLE_MAP"; then
 fi
 
 # 3. rules, hook, skill
+if [ "$DRY" -eq 1 ]; then
+  python3 "$ROOT/scripts/bootstrap.py" --remove-global-rules --dry-run
+else
+  python3 "$ROOT/scripts/bootstrap.py" --remove-global-rules
+fi
 for f in "$RULE_DST" "$ASK_RULE_DST" "$HOOK_DST"; do
   if [ -e "$f" ]; then run rm -f "$f"; said "removed: $f"; fi
 done

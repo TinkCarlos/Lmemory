@@ -2,6 +2,7 @@
 
 ## 版本记录
 
+- `20261217-global-rules-and-engine` → `2026-12-17` → 本地实施两层改动约束（未提交、未推送、未改本机真实宿主全局规则及 `~/.local/bin/lmemory`）：托管块（`LMEMORY_PROACTIVE_START/END`）遵守 CommonMark 围栏边界、CRLF 与原文件权限保留、Claude `@` 引用多行注释与大小写归一化去重；`uninstall.sh` 在 `LMEMORY_NO_MCP=1/0` 均经 `bootstrap.py --remove-global-rules` 单次清理且跳过非 UTF-8 报错不中断；`src/extract.rs` 拆分显式规则短语与裸作用域词，禁止裸作用域词拦截 `lmemory_learn` 或污染全局 `SKILL.md`；`record_user_rule` 写 `global` 后无锁调用 `sync_auto_skills_to_hosts` 并按实际落盘如实回报 `host_sync`（次要同步失败不推翻主写入） → 本地定向验证通过（仅本地未发布）
 - `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已本地实施并定向验证改造约束（未提交、未替换 `~/.local/bin/lmemory`）：写入锁全局锁序与防 `.ok()` 吞锁、绝对化独立 `GIT_INDEX_FILE` 隔离提交与 `GIT_LITERAL_PATHSPECS=1` / 操作围栏、文件 CAS 平台边界、`doctor` 词法只读防下载与中英文零串语，以及 `intraday_capture` 历史壁钟槽位漂移说明 → 影响架构/写入/诊断/日内定时 → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
 - `20261215-immediate-rules` · 项目要求由宿主核实语义后本轮执行 correct；ask 只提示，不把一次性改进任务或文档引用直接持久化。手工纠正规则与通用建议分开；失败分别报告。未切换本机运行版本。
 - `20261214-skill-scope` · 项目 Skill 随会话加载，复用和精简规则见 [Skill 生命周期](SKILL_REFLECTION.md)，本地验证见 REG-36。仅本地。

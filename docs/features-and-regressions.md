@@ -2,6 +2,7 @@
 
 ## 版本记录
 
+- `20261217-global-rules-and-engine` → `2026-12-17` → 本地完成安装/卸载层托管全局规则块（`LMEMORY_PROACTIVE_START/END`、Claude `@` 去重、`--dry-run`/`--no-global-rules`、`extras/cursor/lmemory.mdc`、`plugin/skills/lmemory/SKILL.md`、`scripts/uninstall.sh` 删块恢复）与 Rust 引擎层（`src/mcp.rs`、`src/extract.rs`、`src/ops.rs`）两层改动与定向回归（未提交、未部署）
 - `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已在本地工作区完成 P0 轻量改造与 2 处现网钩子修复（REQ-01~REQ-06）并通过 `REG-38`~`REG-43` 定向验证与 3 轮独立 `/code-review`（未提交 Git、未替换 `~/.local/bin/lmemory`）→ 影响 `F01/F02/F05/F06/F07/F08` → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
 - `20261215-immediate-rules` · REG-37：`python3 tests/test_immediate_rules.py` 使用独立 HOME、状态和索引执行 Rust CLI 与 MCP，覆盖项目短指令、热读进程、跨会话、作用域、候选排除和非强制建议。
 - `20261214-skill-scope` · F07 增加项目隔离、重复流程复用和有版本校验的精简，见 REG-36。仅本地。

@@ -149,7 +149,7 @@ static MULTI_CORR_CUE_RE: Lazy<Regex> = Lazy::new(|| {
 static BETTER_SUGGESTION_CUE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
         r"(?ix)
-        (?:建议以后|最好以后|以后尽量|以后统一|以后优先|推荐以后|更好的做法是|更好的方式是|更好的方案是|最佳实践是|通用规则|全局规则)
+        (?:建议以后|最好以后|以后尽量|以后统一|以后优先|推荐以后|更好的做法是|更好的方式是|更好的方案是|最佳实践是)
         | \b(?:better\s+(?:approach|practice|way)\s+is|prefer\s+to\s+always|best\s+practice\s+(?:here\s+)?is|we\s+should\s+always|recommend\s+always)\b
         | (?:今後は.{1,24}(?:方がよい|ほうがいい|推奨))
         | (?:앞으로는.{1,24}(?:하는\s*게\s*좋|권장))
@@ -157,6 +157,93 @@ static BETTER_SUGGESTION_CUE_RE: Lazy<Regex> = Lazy::new(|| {
     )
     .unwrap()
 });
+
+static DURABLE_ADVERB_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:今后都|今后一律)").unwrap()
+});
+
+static RULE_NOUN_PHRASE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?:全局规则|通用规则|全局规范|通用规范|全局约定|通用约定|全局约束|通用约束|跨项目规则|跨项目长期规则|长期规则|长期要求|长期规范|长期约定|永久规则)
+        | \b(?:global\s+(?:rule|guardrail|policy|convention)|cross-project\s+(?:rule|guardrail|convention)|long-term\s+(?:rule|requirement)|standing\s+rule|durable\s+rule)\b
+        ",
+    )
+    .unwrap()
+});
+
+static RULE_DECL_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?:^|[\s，,。；;!！])
+        (?:全局规则|通用规则|全局规范|通用规范|全局约定|通用约定|全局约束|通用约束|跨项目规则|长期规则|长期要求|长期规范|长期约定|永久规则|跨项目长期规则
+          |\b(?:global\s+(?:rule|guardrail|policy|convention)|cross-project\s+(?:rule|guardrail|convention)|long-term\s+(?:rule|requirement)|standing\s+rule|durable\s+rule)\b)
+        \s*[:：]
+        ",
+    )
+    .unwrap()
+});
+
+static GLOBAL_RULE_NOUN_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?:全局规则|通用规则|全局规范|通用规范|全局约定|通用约定|全局约束|通用约束|跨项目规则|跨项目长期规则)
+        | \b(?:global\s+(?:rule|guardrail|policy|convention)|cross-project\s+(?:rule|guardrail|convention))\b
+        ",
+    )
+    .unwrap()
+});
+
+static GLOBAL_RULE_DECL_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?:^|[\s，,。；;!！])
+        (?:全局规则|通用规则|全局规范|通用规范|全局约定|通用约定|全局约束|通用约束|跨项目规则|跨项目长期规则
+          |\b(?:global\s+(?:rule|guardrail|policy|convention)|cross-project\s+(?:rule|guardrail|convention))\b)
+        \s*[:：]
+        ",
+    )
+    .unwrap()
+});
+
+static BARE_GLOBAL_SCOPE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?:所有项目|跨项目|任何项目|以后(?:所有|任何|每个)项目)
+        | \b(?:across\s+all\s+projects|for\s+all\s+projects|in\s+all\s+projects)\b
+        ",
+    )
+    .unwrap()
+});
+
+static DIRECTIVE_CUE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?:必须|严禁|禁止|不要|别再|一律|统一|始终|总是|优先|不得|不可|只能|默认都?用|不要用|不能用)
+        | \b(?:must|never|always|forbid|prohibit|do\s+not|don'?t|should\s+always|require|disallow)\b
+        ",
+    )
+    .unwrap()
+});
+
+static PURE_QUESTION_CUE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^\s*请问|(?:保存在|放在|写在|存在)哪|(?:怎么|如何)(?:写|配|配置|设置|查看|开启|关闭))").unwrap()
+});
+
+fn has_normative_cue(text: &str) -> bool {
+    DIRECTIVE_CUE_RE.is_match(text) || MULTI_CORR_CUE_RE.is_match(text) || BETTER_SUGGESTION_CUE_RE.is_match(text)
+}
+
+fn matches_global_or_durable_rule(text: &str) -> bool {
+    DURABLE_ADVERB_RE.is_match(text)
+        || RULE_DECL_HEADER_RE.is_match(text)
+        || ((RULE_NOUN_PHRASE_RE.is_match(text) || BARE_GLOBAL_SCOPE_RE.is_match(text)) && has_normative_cue(text))
+}
+
+fn has_explicit_global_scope(text: &str) -> bool {
+    GLOBAL_RULE_DECL_HEADER_RE.is_match(text)
+        || ((GLOBAL_RULE_NOUN_RE.is_match(text) || BARE_GLOBAL_SCOPE_RE.is_match(text)) && has_normative_cue(text))
+}
 
 static OVERRIDE_CUE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:改成|改为|改回|改用|换成|换回|换用|\binstead\s+of\b|\bchange\s+to\b|\bswitch\s+to\b)").unwrap()
@@ -186,11 +273,17 @@ static AI_WRONG_EDIT_RE: Lazy<Regex> = Lazy::new(|| {
 static AI_BAD_ADVICE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)建议不对|说的不对|理解错了?|判断错了?|方案不对|说错了?|搞错了?|你错了|bad\s+advice|that'?s\s+wrong|you\s+got\s+it\s+wrong|c'est\s+faux|das\s+ist\s+falsch").unwrap()
 });
+static LOCAL_HOST_PORT_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|[^a-z0-9_])localhost:\d{2,5}(?:$|[^0-9])").unwrap()
+});
+static URL_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)https?://[A-Za-z0-9._~:/?#@!$&'*+=%-]+").unwrap()
+});
 static GLOBAL_LEAK_PATH_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"(?i)(?:/Users/[^\s`'"）)]+|/home/[^\s`'"）)]+|[A-Z]:\\[^\s`'"）)]+|~/[^\s`'"）)]+|\b(?:src|scripts|tests|extras|bin|docs|bench)/[A-Za-z0-9_./-]+\.[a-z0-9]{1,5}\b)"#).unwrap()
+    Regex::new(r#"(?i)(?:/Users/[^\s`'"（）()<>\[\]{},;，。；、：！？】【《》「」“”‘’]+|/home/[^\s`'"（）()<>\[\]{},;，。；、：！？】【《》「」“”‘’]+|[A-Z]:\\[^\s`'"（）()<>\[\]{},;，。；、：！？】【《》「」“”‘’]+|~/[^\s`'"（）()<>\[\]{},;，。；、：！？】【《》「」“”‘’]+|(?:^|[^a-z0-9_./-])[a-z0-9_.-]+/[a-z0-9_./-]+\.(?:rs|py|ts|tsx|js|jsx|mjs|cjs|go|java|sql|toml|yaml|yml|json|md|sh|env)(?:$|[^a-z0-9_]))"#).unwrap()
 });
 static DESKTOP_APP_PATH_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"(?i)(?:~|/(?:Users|home)/[^/\s`'"）)]+)/(?:Library|\.config|\.dbeaver|\.codex|\.pi/agent|\.agents/skills)/"#).unwrap()
+    Regex::new(r#"(?i)(?:(?:~|/(?:Users|home)/[^/\s`'"（）()<>\[\]{},;，。；、：！？】【《》「」“”‘’]+)/(?:Library/Application\s+Support/[^\s`'"（）()<>\[\]{},;，。；、：！？】【《》「」“”‘’]*|(?:Library|\.config|\.dbeaver|\.codex|\.pi/agent|\.agents/skills)/[^\s`'"（）()<>\[\]{},;，。；、：！？】【《》「」“”‘’]*)|/Applications/[^\s`'"（）()<>\[\]{},;，。；、：！？】【《》「」“”‘’]*)"#).unwrap()
 });
 static LOCAL_SKILL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)本项目|当前项目|该项目|本仓库|该仓库|当前仓库|\b(?:this|current) (?:repo(?:sitory)?|project)\b").unwrap()
@@ -268,7 +361,7 @@ static TASK_LOCATOR_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 static DURABLE_RULE_HEAD_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?is)^\s*(?:以后都|以后一律|下次不要|下次一定|不要再|别再|禁止|严禁|必须先|记住|一律|不对[，,。！!]|改错了?|写错了?|建议以后|最好以后|from\s+now\s+on|never\s+(?:again|use|edit)|don'?t\s+ever|that'?s\s+wrong)").unwrap()
+    Regex::new(r"(?is)^\s*(?:以后都|以后一律|今后都|今后一律|下次不要|下次一定|不要再|别再|禁止|严禁|必须先|记住|一律|不对[，,。！!]|改错了?|写错了?|建议以后|最好以后|全局规则|通用规则|长期规则|跨项目规则|所有项目|from\s+now\s+on|never\s+(?:again|use|edit)|don'?t\s+ever|that'?s\s+wrong|global\s+rule|cross-project\s+rule|across\s+all\s+projects|for\s+all\s+projects)").unwrap()
 });
 
 /// Filter raw SQL, one-off commit/push authorizations, and one-off task delegation prompts from local guardrail fallback.
@@ -281,7 +374,7 @@ pub fn is_non_guardrail_one_off_prompt(text: &str) -> bool {
         return true;
     }
     if SLASH_CMD_START_RE.is_match(trimmed)
-        && (TASK_LOCATOR_RE.is_match(trimmed) || (!trimmed.contains("每次对话") && !trimmed.contains("以后") && !trimmed.contains("通用规则")))
+        && (TASK_LOCATOR_RE.is_match(trimmed) || (!trimmed.contains("每次对话") && !trimmed.contains("以后") && !matches_global_or_durable_rule(trimmed)))
     {
         return true;
     }
@@ -294,14 +387,16 @@ pub fn is_non_guardrail_one_off_prompt(text: &str) -> bool {
     false
 }
 
-/// Check whether text leaks local user/repo paths or the project name, preventing unsafe global promotion.
-pub fn has_project_specific_leak(text: &str, project_name: &str) -> bool {
-    if GLOBAL_LEAK_PATH_RE.is_match(text) {
+fn has_leak_inner(path_text: &str, raw_text: &str, project_name: &str) -> bool {
+    if LOCAL_HOST_PORT_RE.is_match(raw_text)
+        || LOCAL_SKILL_RE.is_match(raw_text)
+        || GLOBAL_LEAK_PATH_RE.is_match(path_text)
+    {
         return true;
     }
     let pn = project_name.trim();
     if pn.chars().count() >= 2 && !matches!(pn.to_lowercase().as_str(), "general" | "unscoped" | "unknown" | "未归类" | "未知") {
-        let lower = text.to_lowercase();
+        let lower = raw_text.to_lowercase();
         let needle = pn.to_lowercase();
         if pn.is_ascii() {
             let bytes = lower.as_bytes();
@@ -324,17 +419,27 @@ pub fn has_project_specific_leak(text: &str, project_name: &str) -> bool {
     false
 }
 
+/// Check whether text leaks local user/repo paths, localhost ports, repo-local pronouns, or the project name, preventing unsafe global promotion.
+pub fn has_project_specific_leak(text: &str, project_name: &str) -> bool {
+    let path_text = URL_TOKEN_RE.replace_all(text, "<url>");
+    has_leak_inner(&path_text, text, project_name)
+}
+
 /// Skill scope leak check: allows cross-project desktop/user-app paths (e.g. `~/Library/...`, `/Applications/...`, `~/.config/...`)
-/// as `global` unless the skill mentions repo-local paths (`/Users/.../projects/...`, `src/...`) or `project_name`.
+/// as `global` unless the skill mentions repo-local paths (`/Users/.../projects/...`, `src/...`), localhost ports, or `project_name`.
 pub fn has_skill_project_leak(text: &str, project_name: &str) -> bool {
-    let scrubbed = DESKTOP_APP_PATH_RE.replace_all(text, "<app-path>/");
-    LOCAL_SKILL_RE.is_match(text) || has_project_specific_leak(&scrubbed, project_name)
+    let scrubbed_apps = DESKTOP_APP_PATH_RE.replace_all(text, "<app-path>");
+    let path_text = URL_TOKEN_RE.replace_all(&scrubbed_apps, "<url>");
+    has_leak_inner(&path_text, text, project_name)
 }
 
 pub(crate) fn durable_requirement(text: &str) -> bool {
     let lower = text.to_lowercase();
-    rule_signal(text) && ["记住", "以后都", "今后都", "下次一定", "from now on", "always remember"]
-        .iter().any(|cue| lower.contains(cue))
+    rule_signal(text)
+        && (matches_global_or_durable_rule(text)
+            || ["记住", "以后都", "今后都", "以后一律", "下次一定", "from now on", "always remember"]
+                .iter()
+                .any(|cue| lower.contains(cue)))
 }
 
 // A routing hint, never a grant to write the prompt as a rule.
@@ -364,7 +469,9 @@ pub fn detect_correction_cue(text: &str) -> Option<(String, String)> {
             continue;
         }
         let tp = s.trim_end_matches(&['。', '！', '!', ' '][..]);
-        if tp.ends_with(&['吗', '呢', '么', '？', '?', '؟'][..]) {
+        if tp.ends_with(&['吗', '呢', '么', '？', '?', '؟'][..])
+            || (PURE_QUESTION_CUE_RE.is_match(s) && !DIRECTIVE_CUE_RE.is_match(s))
+        {
             continue;
         }
         if let Some(m) = MULTI_CORR_CUE_RE.find(s) {
@@ -372,6 +479,16 @@ pub fn detect_correction_cue(text: &str) -> Option<(String, String)> {
         }
         if let Some(m) = BETTER_SUGGESTION_CUE_RE.find(s) {
             return Some(("better_practice".into(), m.as_str().to_string()));
+        }
+        if matches_global_or_durable_rule(s) {
+            let cue = RULE_DECL_HEADER_RE
+                .find(s)
+                .or_else(|| DURABLE_ADVERB_RE.find(s))
+                .or_else(|| RULE_NOUN_PHRASE_RE.find(s))
+                .or_else(|| BARE_GLOBAL_SCOPE_RE.find(s))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| "global_rule".into());
+            return Some((classify_category(s, None), cue));
         }
     }
     None
@@ -384,25 +501,6 @@ pub fn extract_from_turns_local(project: &str, turns: &[RawTurnRef<'_>], start_i
         let ask = t.ask.trim();
         if ask.is_empty() || ask.chars().count() > 1000 || is_non_guardrail_one_off_prompt(ask) {
             continue;
-        }
-        if let Some(caps) = ARROW_INLINE_RE.captures(ask) {
-            let (old_v, new_v) = (clean_rule_sentence(&caps[1], 180), clean_rule_sentence(&caps[2], 240));
-            if !old_v.is_empty() && !new_v.is_empty() {
-                items.push(MemoryItem {
-                    kind: "correction".into(),
-                    scope: "project".into(),
-                    entity: project.to_string(),
-                    slot: compact_norm(&old_v).chars().take(24).collect(),
-                    value: new_v,
-                    old_value: old_v,
-                    when: String::new(),
-                    category: "process_rule".into(),
-                    ts: t.hm.to_string(),
-                    turn_idx: idx,
-                    aliases: String::new(),
-                });
-                continue;
-            }
         }
         if let Some((cat, _)) = detect_correction_cue(ask) {
             let prev = idx.checked_sub(1).and_then(|pi| turns.get(pi));
@@ -431,6 +529,25 @@ pub fn extract_from_turns_local(project: &str, turns: &[RawTurnRef<'_>], start_i
                 turn_idx: idx,
                 aliases: String::new(),
             });
+            continue;
+        }
+        if let Some(caps) = ARROW_INLINE_RE.captures(ask) {
+            let (old_v, new_v) = (clean_rule_sentence(&caps[1], 180), clean_rule_sentence(&caps[2], 240));
+            if !old_v.is_empty() && !new_v.is_empty() {
+                items.push(MemoryItem {
+                    kind: "correction".into(),
+                    scope: "project".into(),
+                    entity: project.to_string(),
+                    slot: compact_norm(&old_v).chars().take(24).collect(),
+                    value: new_v,
+                    old_value: old_v,
+                    when: String::new(),
+                    category: "process_rule".into(),
+                    ts: t.hm.to_string(),
+                    turn_idx: idx,
+                    aliases: String::new(),
+                });
+            }
         }
     }
     items
@@ -475,6 +592,50 @@ fn format_skills_ctx_with_pending(existing_skills: &str, pending_actions: &[Skil
     } else {
         lines.join("\n")
     }
+}
+
+pub(crate) fn normalize_llm_item(it: &mut MemoryItem, project: &str) {
+    let kind = it.kind.trim().to_lowercase();
+    it.kind = if kind.is_empty() { "decision".into() } else { kind };
+    let mut sc = if it.scope.trim().eq_ignore_ascii_case("global") {
+        "global".to_string()
+    } else {
+        "project".to_string()
+    };
+    let val = it.value.trim();
+    let combined = format!("{} {} {}", it.when, it.old_value, it.value);
+    let non_rule_prompt = is_non_guardrail_one_off_prompt(val) || val.ends_with(['?', '？']);
+    let explicit_global = has_explicit_global_scope(val);
+    let durable_rule = matches_global_or_durable_rule(val)
+        || durable_requirement(val)
+        || detect_correction_cue(val).is_some();
+    let promote_to_guardrail = !non_rule_prompt
+        && match it.kind.as_str() {
+            "guardrail" => false,
+            "preference" => sc == "global" || durable_rule,
+            "decision" | "correction" => {
+                explicit_global
+                    || matches_global_or_durable_rule(val)
+                    || durable_requirement(val)
+                    || (sc == "global" && (DIRECTIVE_CUE_RE.is_match(val) || detect_correction_cue(val).is_some()))
+            }
+            _ => false,
+        };
+    if promote_to_guardrail {
+        it.kind = "guardrail".into();
+    }
+    if it.kind == "guardrail" {
+        if explicit_global && !non_rule_prompt {
+            sc = "global".into();
+        }
+        if it.category.trim().is_empty() {
+            it.category = classify_category(&combined, None);
+        }
+        if sc == "global" && has_project_specific_leak(&combined, project) {
+            sc = "project".into();
+        }
+    }
+    it.scope = sc;
 }
 
 /// Unified language-agnostic LLM structured reflection returning durable items + Skill lifecycle actions.
@@ -552,8 +713,8 @@ pub fn reflect_from_turns_llm(
             "Perform post-session reflection on this coding/assistant conversation segment in ANY language (or mixed languages) for project \"{}\".\n\
              Extract ONLY genuinely new, durable, actionable outcomes across two layers:\n\
              1. `items`:\n\
-                - `decision` / `fact` / `preference` / `correction`: concrete choices, settled configs, preferences, intra-session overrides (`old_value` -> `value`).\n\
-                - `guardrail`: concise 1-2 sentence (<=120 chars) red-line anti-mistake rules (`wrong_edit` | `bad_advice` | `missing_test` | `better_practice` | `process_rule`). Skip if already covered in Existing active guardrails below.\n\
+                - `decision` / `fact` / `preference` / `correction`: concrete project choices, settled configs, local preferences, intra-session overrides (`old_value` -> `value`).\n\
+                - `guardrail`: concise 1-2 sentence (<=120 chars) anti-mistake rules, cross-project/global rules, or lasting standing rules/constraints governing future sessions (`wrong_edit` | `bad_advice` | `missing_test` | `better_practice` | `process_rule`). Classify global or long-term standing rules as `guardrail` (NOT `preference` or `decision`); use `scope: \"global\"` ONLY when project-independent (no repo names, private paths, or project-only details). Skip if already covered in Existing active guardrails below.\n\
              2. `skill_actions` (Balanced mode — extract reusable multi-step workflows >=2 concrete steps so future sessions can replay directly without re-analyzing configs or UIs):\n\
                 Eligible skill types:\n\
                 (a) CLI / build / deploy / validation procedures with concrete commands and checks;\n\
@@ -601,12 +762,7 @@ pub fn reflect_from_turns_llm(
                     parsed_ok = parsed.items.len() <= 12 && parsed.skill_actions.len() <= 6;
                     for mut it in parsed.items.into_iter().take(12) {
                         if it.value.trim().is_empty() { parsed_ok = false; break; }
-                        let mut sc = if it.scope.trim().eq_ignore_ascii_case("global") { "global".to_string() } else { "project".to_string() };
-                        if it.kind.is_empty() { it.kind = "decision".into(); }
-                        if it.kind == "guardrail" && sc == "global" && has_project_specific_leak(&format!("{} {} {}", it.when, it.old_value, it.value), project) {
-                            sc = "project".into();
-                        }
-                        it.scope = sc;
+                        normalize_llm_item(&mut it, project);
                         all_items.push(it);
                     }
                     for raw_act in parsed.skill_actions.into_iter().take(6) {
@@ -853,7 +1009,7 @@ pub fn extract_guardrails_from_vault(
     if use_llm && !cands.is_empty() {
         for chunk in cands.chunks(12) {
             let mut prompt = String::from(
-                "Evaluate these multilingual developer-AI correction candidates. Set `keep: true` ONLY for real AI mistakes or reusable cross-session guardrails; set `keep: false` for one-off instructions. Preserve original language & exact identifiers. Conservative default `scope: \"project\"`. Output ONLY JSON: {\"items\":[{\"id\":\"...\",\"keep\":true|false,\"when\":\"...\",\"wrong\":\"...\",\"rule\":\"...\",\"scope\":\"project|global\",\"category\":\"wrong_edit|bad_advice|missing_test|process_rule\"}]}\n\n"
+                "Evaluate these multilingual developer-AI correction candidates. Set `keep: true` ONLY for real AI mistakes or reusable cross-session/global guardrails; set `keep: false` for one-off instructions. Preserve original language & exact identifiers. Conservative default `scope: \"project\"`; use `scope: \"global\"` for project-independent cross-project/global standing rules (no repo names, paths, or project-only details). Output ONLY JSON: {\"items\":[{\"id\":\"...\",\"keep\":true|false,\"when\":\"...\",\"wrong\":\"...\",\"rule\":\"...\",\"scope\":\"project|global\",\"category\":\"wrong_edit|bad_advice|missing_test|process_rule\"}]}\n\n"
             );
             for c in chunk {
                 prompt.push_str(&format!(
@@ -1065,5 +1221,153 @@ mod tests {
         assert!(items[0].value.contains("src/ops.rs"));
         assert!(items[1].value.contains("cargo test"));
         assert!(items[2].value.contains("核对完整 diff"));
+    }
+
+    #[test]
+    fn global_and_durable_rules_classify_as_guardrail_with_leak_protection() {
+        let turns = [
+            RawTurnRef { hm: "11:00", ask: "全局规则：所有项目修改配置前先备份原文件", answer: "收到", actions: &[] },
+            RawTurnRef { hm: "11:01", ask: "跨项目长期规则：禁止在 SQL 中添加外键约束", answer: "收到", actions: &[] },
+            RawTurnRef { hm: "11:02", ask: "For all projects, always check the diff before claiming done.", answer: "ok", actions: &[] },
+            RawTurnRef { hm: "11:03", ask: "全局规则：全量测试 -> 只跑定向测试", answer: "收到", actions: &[] },
+            RawTurnRef { hm: "11:04", ask: "记住：在 Rust 里 fn foo() -> Result 必须显式处理错误", answer: "收到", actions: &[] },
+            RawTurnRef { hm: "11:05", ask: "端口 3000 -> 8080", answer: "已改", actions: &[] },
+            RawTurnRef { hm: "11:06", ask: "全局规则应该怎么写？", answer: "写清楚作用域即可", actions: &[] },
+            RawTurnRef { hm: "11:07", ask: "请问全局规则保存在哪个目录", answer: "防错规则目录", actions: &[] },
+            RawTurnRef { hm: "11:08", ask: "帮我统计所有项目的构建耗时", answer: "统计完成", actions: &[] },
+            RawTurnRef { hm: "11:09", ask: "跨项目搜索一下登录接口", answer: "找到 2 处", actions: &[] },
+            RawTurnRef { hm: "11:10", ask: "/code-review 审查跨项目同步代码", answer: "审查完成", actions: &[] },
+            RawTurnRef { hm: "11:11", ask: "/code-review 审查全局规则同步代码", answer: "审查完成", actions: &[] },
+            RawTurnRef { hm: "11:12", ask: "/bug-fixing 修复跨项目规则丢失问题", answer: "已修复", actions: &[] },
+            RawTurnRef { hm: "11:13", ask: "帮我排查全局规则同步为什么没生效", answer: "已排查", actions: &[] },
+        ];
+        let local = extract_from_turns_local("DemoRepo", &turns, 0);
+        assert_eq!(local.len(), 6, "local={local:?}");
+        assert_eq!(local[0].kind, "guardrail");
+        assert_eq!(local[1].kind, "guardrail");
+        assert_eq!(local[2].kind, "guardrail");
+        assert_eq!(local[3].kind, "guardrail");
+        assert!(!local[3].old_value.contains("全局规则"), "arrow rule must not pollute old_value: {:?}", local[3]);
+        assert_eq!(local[4].kind, "guardrail");
+        assert!(!local[4].old_value.contains("fn foo"), "rust return arrow must not pollute old_value: {:?}", local[4]);
+        assert_eq!(local[5].kind, "correction");
+        assert_eq!(local[5].old_value, "端口 3000");
+        assert_eq!(local[5].value, "8080");
+
+        // LLM normalization: global preference & explicit global/long-term decision -> guardrail
+        let mut pref_global = MemoryItem {
+            kind: "preference".into(),
+            scope: "global".into(),
+            value: "始终先核实原件再下结论".into(),
+            ..Default::default()
+        };
+        normalize_llm_item(&mut pref_global, "DemoRepo");
+        assert_eq!(pref_global.kind, "guardrail");
+        assert_eq!(pref_global.scope, "global");
+        assert!(!pref_global.category.is_empty());
+
+        let mut dec_global = MemoryItem {
+            kind: "decision".into(),
+            scope: "project".into(),
+            value: "所有项目禁止在 SQL 中添加外键约束".into(),
+            ..Default::default()
+        };
+        normalize_llm_item(&mut dec_global, "DemoRepo");
+        assert_eq!(dec_global.kind, "guardrail");
+        assert_eq!(dec_global.scope, "global");
+
+        // Descriptive bare-scope or rule-noun project decisions must NOT be promoted to guardrail or global
+        for non_rule_dec in [
+            "支持跨项目检索功能",
+            "后端新增全局规则同步接口并记录变更台账",
+            "Add global policy editor to the settings page",
+        ] {
+            let mut bare_scope_dec = MemoryItem {
+                kind: "decision".into(),
+                scope: "project".into(),
+                value: non_rule_dec.into(),
+                ..Default::default()
+            };
+            normalize_llm_item(&mut bare_scope_dec, "DemoRepo");
+            assert_eq!(bare_scope_dec.kind, "decision", "val={non_rule_dec}");
+            assert_eq!(bare_scope_dec.scope, "project", "val={non_rule_dec}");
+        }
+
+        // Leak protection: repo name, repo-local pronouns (本项目), localhost URLs, and CJK-punctuated relative config paths downgrade to project
+        for leaky_val in [
+            "全局规则：不要修改 DemoRepo 的 src/ops.rs 锁顺序",
+            "全局规则：本项目启动端口固定 8080",
+            "全局规则：不要修改 app/config.yaml",
+            "全局规则：不要硬编码 ~/projects/foo/config.yaml",
+            "全局规则：启动后打开 http://localhost:3000/health 检查服务",
+            "全局规则：参考https://example.com/docs，不要修改app/config.yaml",
+            "全局规则：参考https://example.com/docs（不要修改app/config.yaml）",
+            "全局规则：参考https://example.com/docs和app/config.yaml",
+            "全局规则：访问https://example.com/a，排查~/projects/foo/config.yaml",
+        ] {
+            let mut leaky = MemoryItem {
+                kind: "decision".into(),
+                scope: "global".into(),
+                value: leaky_val.into(),
+                ..Default::default()
+            };
+            normalize_llm_item(&mut leaky, "DemoRepo");
+            assert_eq!(leaky.kind, "guardrail", "val={leaky_val}");
+            assert_eq!(leaky.scope, "project", "must downgrade leaky global rule: {leaky_val}");
+        }
+        // Multi-segment cross-project user/desktop app paths, trailing-slash dirs, and HTTPS URLs remain allowed in global skills
+        for ok_global_skill in [
+            "~/.pi/agent/models.json",
+            "~/.config/gh/hosts.yml",
+            "~/.agents/skills/my-tool/SKILL.md",
+            "检查 ~/.agents/skills/ 目录",
+            "检查 ~/.config/ 目录",
+            "~/Library/Application Support/",
+            "~/Library/Application Support/Code/User/settings.json",
+            "https://example.com/docs/guide.md",
+        ] {
+            assert!(!has_skill_project_leak(ok_global_skill, "ProjectX"), "unexpected leak for {ok_global_skill}");
+        }
+        for leaky_skill in [
+            "~/projects/foo/config.yaml",
+            "app/config.yaml",
+            "http://localhost:3000/health",
+            "先核对~/.config/gh/hosts.yml，再修改app/config.yaml",
+            "先核对~/.config/gh/hosts.yml（不要修改app/config.yaml）",
+            "打开 ~/.config/ProjectX/settings.yaml",
+        ] {
+            assert!(has_skill_project_leak(leaky_skill, "ProjectX"), "expected leak for {leaky_skill}");
+        }
+
+        // Plain global fact and ordinary project decision must stay non-guardrail
+        let mut plain_fact = MemoryItem {
+            kind: "fact".into(),
+            scope: "global".into(),
+            value: "本机系统是 macOS arm64".into(),
+            ..Default::default()
+        };
+        normalize_llm_item(&mut plain_fact, "DemoRepo");
+        assert_eq!(plain_fact.kind, "fact");
+        assert_eq!(plain_fact.scope, "global");
+
+        let mut proj_dec = MemoryItem {
+            kind: "decision".into(),
+            scope: "project".into(),
+            value: "服务监听端口设为 8080".into(),
+            ..Default::default()
+        };
+        normalize_llm_item(&mut proj_dec, "DemoRepo");
+        assert_eq!(proj_dec.kind, "decision");
+        assert_eq!(proj_dec.scope, "project");
+
+        // durable_requirement catches global/long-term rules without blocking legitimate cross-project experience cards
+        assert!(durable_requirement("全局规则：修改配置前先备份"));
+        assert!(durable_requirement("For all projects, never skip targeted tests"));
+        assert!(!durable_requirement("每次都重复读取缓存，优化查询时对比成本"));
+        assert!(!durable_requirement("跨项目排查数据库连接超时，对比连接池参数后发现空闲回收过短"));
+        assert!(!durable_requirement("在所有项目排查依赖冲突时，直接删锁文件导致难以复现"));
+        assert!(!durable_requirement("In all projects, debugging flaky CI timing issues by pinning seeds"));
+        assert!(!durable_requirement("全局规则同步到多个宿主目录时未校验写入结果，导致空目录误报成功"));
+        assert!(!rule_signal("查一下跨项目检索的设计"));
     }
 }

@@ -81,9 +81,9 @@ fn build_instructions(cfg: &ServerConfig, may_write: bool, has_skills: bool) -> 
     }.to_string();
     if may_write && !cfg.full_schema { base.push_str(" Rules: lmemory_correct."); }
     if may_write && cfg.full_schema {
-        base.push_str(" Immediately record explicit lasting requirements with lmemory_correct: project, short prompt in when, rule in new. Check readback. Use lmemory_note for notes.");
+        base.push_str(" Immediately record explicit lasting requirements with lmemory_correct: scope=project (project, when, new) for project rules or scope=global (when, new) for cross-project rules. Check readback. Use lmemory_note for notes.");
         if experience_digest_on() {
-            base.push_str(" Include an independent de-identified suggestion in lesson. Use lmemory_learn only for general lessons.");
+            base.push_str(" For project rules, include an independent de-identified suggestion in lesson. Use lmemory_learn only for general lessons.");
         }
     }
     if has_skills && cfg.full_schema { base.push_str(" Use `lmemory_skill` to read listed skills."); }
@@ -229,9 +229,9 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
                     }
                     let hint = if !may_write || !crate::extract::rule_signal(q) { "" }
                         else if experience_digest_on() {
-                            "\nIf this is a lasting user requirement (not a quote or one-off), use lmemory_correct now: project, new, when=short user request, lesson=portable advice. Check readback."
+                            "\nIf this is a lasting user requirement (not a quote or one-off), use lmemory_correct now: scope=\"project\" (project, new, when=short user request, lesson=portable advice) for project rules, or scope=\"global\" (new, when) for cross-project rules. Check readback."
                         } else {
-                            "\nFor a lasting requirement use lmemory_correct now: project, new, when=short user request. Check readback."
+                            "\nFor a lasting requirement use lmemory_correct now: scope=\"project\" (project, new, when=short user request) for project rules, or scope=\"global\" (new, when) for cross-project rules. Check readback."
                         };
                     (format!("{pfx}{b}{hint}"), false, b.contains("\nrecall: none") || b.starts_with("memory: none"))
                 },
@@ -257,7 +257,7 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
                     let oarg = |k: &str| args.get(k).and_then(|x| x.as_str());
                     if args.contains_key("lesson") && oarg("lesson").is_none() { return ("lesson must be text".into(), true, false); }
                     match record_user_rule(v, GuardrailInput { new_text: nt, old_text: oarg("old"), when: oarg("when"), scope: oarg("scope"), project: oarg("project").or_else(|| oarg("cwd")), category: oarg("category"), page: oarg("page"), who: Some(who), source: Some("lmemory-correct"), commit_git: true, ..Default::default() }, oarg("lesson")) {
-                        Ok((res, check, card)) => {
+                        Ok((res, check, card, host_sync)) => {
                             cfg.invalidate_vault(v);
                             if !res.conflicts.is_empty() { if let Ok(mut cm) = cfg.metrics.conflicts.lock() { *cm.entry(eff_lbl.into()).or_insert(0) += 1; } }
                             if cfg.is_http { team_record(v, who, &client_n, auth_kind, "lmemory_correct", &res.run, std::slice::from_ref(&res.written), nt); }
@@ -265,6 +265,7 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
                             if !res.conflicts.is_empty() { ls.push(format!("conflict: {}", res.conflicts.join("; "))); }
                             ls.push(format!("readback: {check}"));
                             ls.push(format!("experience: {card}"));
+                            if let Some(sync_state) = host_sync { ls.push(format!("host_sync: {sync_state}")); }
                             ls.push(format!("run: {}", res.run)); if user_opt.is_some() { ls.push(format!("by: {who}")); } ls.push(format!("undo: {}", res.undo));
                             (format!("{pfx}{}", ls.join("\n")), false, false)
                         }
@@ -272,7 +273,7 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
                     }
                 }
                 _ if crate::extract::durable_requirement(sarg("situation")) && sarg("same_as").is_empty() => (
-                    "not written: possible user requirement. For a durable rule use lmemory_correct with project, new, when=short prompt, lesson=generic advice. Otherwise remove the quoted instruction from situation.".into(), true, false),
+                    "not written: possible user requirement. For a durable rule use lmemory_correct with scope=\"project\" (project, new, when=short prompt, lesson=generic advice) or scope=\"global\" (new, when). Otherwise remove the quoted instruction from situation.".into(), true, false),
                 _ => match learn_experience(v, &Value::Object(args.clone()), Some(who), true) { Ok(m) => { cfg.invalidate_vault(v); (format!("{pfx}{m}"), false, false) } Err(e) => (e, true, false) },
             }
         }
@@ -1061,19 +1062,24 @@ mod tests {
 
     #[test]
     fn compact_schema_budget_within_1500_all_combinations() {
-        for may_write in [false, true] {
-            for has_skills in [false, true] {
-                for is_http in [false, true] {
-                    for topics_on in [false, true] {
-                        let (cb, fb) = compact_schema_budget_check(may_write, has_skills, is_http, topics_on);
-                        let cfg = ServerConfig { default_vault: None, banks: BTreeMap::new(), bank_tokens: BTreeMap::new(), shared_token: None, users_file: None, allow_origins: Vec::new(), label: String::new(), is_http, allow_write: may_write, compact_receipts: true, full_schema: false, refresh_every_secs: 2, metrics: Metrics::new(), ctx: Mutex::new(SessionCtx::default()), conns: Mutex::new(HashMap::new()) };
-                        let tools = build_tools_list(&cfg, may_write, false, topics_on, has_skills);
-                        let sb = build_instructions(&cfg, may_write, has_skills).len() + spaced_json_len(&Value::Array(tools));
-                        if !is_http && !topics_on {
-                            assert!(cb <= 1500, "compact stdio wire schema exceeded 1500B ({cb}) for write={may_write}, skills={has_skills}");
-                            assert!(sb <= 1500, "compact stdio spaced schema exceeded 1500B ({sb}) for write={may_write}, skills={has_skills}");
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        for exp_flag in ["1", "0"] {
+            _env.set("LMEMORY_EXPERIENCE", exp_flag);
+            for may_write in [false, true] {
+                for has_skills in [false, true] {
+                    for is_http in [false, true] {
+                        for topics_on in [false, true] {
+                            let (cb, fb) = compact_schema_budget_check(may_write, has_skills, is_http, topics_on);
+                            let cfg = ServerConfig { default_vault: None, banks: BTreeMap::new(), bank_tokens: BTreeMap::new(), shared_token: None, users_file: None, allow_origins: Vec::new(), label: String::new(), is_http, allow_write: may_write, compact_receipts: true, full_schema: false, refresh_every_secs: 2, metrics: Metrics::new(), ctx: Mutex::new(SessionCtx::default()), conns: Mutex::new(HashMap::new()) };
+                            let tools = build_tools_list(&cfg, may_write, false, topics_on, has_skills);
+                            let sb = build_instructions(&cfg, may_write, has_skills).len() + spaced_json_len(&Value::Array(tools));
+                            if !is_http && !topics_on {
+                                assert!(cb <= 1500, "compact stdio wire schema exceeded 1500B ({cb}) for exp={exp_flag}, write={may_write}, skills={has_skills}");
+                                assert!(sb <= 1500, "compact stdio spaced schema exceeded 1500B ({sb}) for exp={exp_flag}, write={may_write}, skills={has_skills}");
+                            }
+                            assert!(fb > cb);
                         }
-                        assert!(fb > cb);
                     }
                 }
             }
@@ -1088,6 +1094,66 @@ mod tests {
         let mut a = serde_json::Map::new(); a.insert("question".into(), Value::String("测试别名查询".into()));
         let (ma, ea, _) = call_tool(&cfg, None, "", None, "none", "lmemory_ask", &a, None);
         assert!(ea && ma.contains("No vault configured"));
+    }
+
+    #[test]
+    fn lmemory_ask_hint_distinguishes_project_and_global_and_respects_experience_flag() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-mcp-hint-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(31)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        fs::create_dir_all(vault.join("02 经验与方法")).unwrap();
+        _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache").to_string_lossy().into_owned());
+        _env.set("LMEMORY_EMBED", "0");
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+
+        let mk_cfg = |allow_write| ServerConfig {
+            default_vault: None,
+            banks: BTreeMap::new(),
+            bank_tokens: BTreeMap::new(),
+            shared_token: None,
+            users_file: None,
+            allow_origins: Vec::new(),
+            label: String::new(),
+            is_http: false,
+            allow_write,
+            compact_receipts: true,
+            full_schema: false,
+            refresh_every_secs: 2,
+            metrics: Metrics::new(),
+            ctx: Mutex::new(SessionCtx::default()),
+            conns: Mutex::new(HashMap::new()),
+        };
+
+        let mut ask_args = serde_json::Map::new();
+        ask_args.insert("query".into(), Value::String("记住以后提交前必须跑定向测试".into()));
+
+        _env.set("LMEMORY_EXPERIENCE", "1");
+        let (msg_exp_on, err_on, _) = call_tool(&mk_cfg(true), Some(&vault), "", None, "none", "lmemory_ask", &ask_args, None);
+        assert!(!err_on, "msg_exp_on={msg_exp_on}");
+        assert!(msg_exp_on.contains("scope=\"project\"") && msg_exp_on.contains("scope=\"global\"") && msg_exp_on.contains("lesson="), "msg_exp_on={msg_exp_on}");
+
+        _env.set("LMEMORY_EXPERIENCE", "0");
+        let (msg_exp_off, err_off, _) = call_tool(&mk_cfg(true), Some(&vault), "", None, "none", "lmemory_ask", &ask_args, None);
+        assert!(!err_off, "msg_exp_off={msg_exp_off}");
+        assert!(msg_exp_off.contains("scope=\"project\"") && msg_exp_off.contains("scope=\"global\"") && !msg_exp_off.contains("lesson="), "msg_exp_off={msg_exp_off}");
+
+        let (msg_ro, err_ro, _) = call_tool(&mk_cfg(false), Some(&vault), "", None, "none", "lmemory_ask", &ask_args, None);
+        assert!(!err_ro && !msg_ro.contains("lmemory_correct"), "msg_ro={msg_ro}");
+
+        _env.set("LMEMORY_EXPERIENCE", "1");
+        let mut learn_args = serde_json::Map::new();
+        learn_args.insert("situation".into(), Value::String("全局规则：所有项目修改配置前先备份".into()));
+        let (msg_learn, err_learn, _) = call_tool(&mk_cfg(true), Some(&vault), "", None, "none", "lmemory_learn", &learn_args, None);
+        assert!(err_learn && msg_learn.contains("scope=\"project\"") && msg_learn.contains("scope=\"global\""), "msg_learn={msg_learn}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

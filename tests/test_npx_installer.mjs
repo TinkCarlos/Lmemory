@@ -7,17 +7,25 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  LMEMORY_PROACTIVE_END,
+  LMEMORY_PROACTIVE_START,
   PKG_ROOT,
   createProgressReporter,
   detectHosts,
   ensureVaultLink,
   formatElapsed,
+  hostGlobalRulePath,
   hostVaultPath,
   inferKeyPair,
   mergeKeysEnv,
+  mergeManagedRuleBlock,
   parseArgs,
+  removeGlobalRules,
+  renderProactiveRuleBlock,
   resolveVaultPlan,
   runCommandStreaming,
+  stripManagedRuleBlock,
+  syncGlobalRules,
 } from "../bin/lmemory-install.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -113,12 +121,13 @@ function seedHostDirs(home) {
 }
 
 test("parseArgs, hostVaultPath, resolveVaultPlan and inferKeyPair handle flags, overrides and key formats", () => {
-  const opts = parseArgs(["--apps", "pi,agy,claude-code,pi", "--import", "distill", "--distill-max", "5", "--yes", "--vault", "   "]);
+  const opts = parseArgs(["--apps", "pi,agy,claude-code,pi", "--import", "distill", "--distill-max", "5", "--yes", "--no-global-rules", "--vault", "   "]);
   assert.deepEqual(opts.apps, ["pi", "antigravity", "claude"]);
   assert.equal(opts.vault, "");
   assert.equal(opts.importMode, "distill");
   assert.equal(opts.distillMax, 5);
   assert.equal(opts.yes, true);
+  assert.equal(opts.noGlobalRules, true);
 
   const home = mkRealTemp("lmemory-npx-plan-");
   try {
@@ -536,6 +545,394 @@ test("streaming runner handles UTF-8 chunks, error passthrough, timeouts, and Py
     assert.equal(formatElapsed(500), "0.5s");
     assert.equal(formatElapsed(65_000), "1m05s");
     assert.equal(typeof createProgressReporter(false).stop, "function");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("managed global rules: first write, idempotent upgrade, --dry-run, --no-global-rules, fence/malformed safety", () => {
+  const home = mkRealTemp("lmemory-npx-rules-");
+  try {
+    seedHostDirs(home);
+    const env = isolatedEnv(home, { LMEMORY_EMBED: "0" });
+
+    const agyFile = hostGlobalRulePath("antigravity", env);
+    const codexFile = hostGlobalRulePath("codex", env);
+    const claudeFile = hostGlobalRulePath("claude", env);
+    const piFile = hostGlobalRulePath("pi", env);
+
+    const agyOrig = [
+      "# My Antigravity Rules",
+      "",
+      "Do not hand-edit LMEMORY_PROACTIVE_START/END markers in prose.",
+      "",
+      "```markdown",
+      LMEMORY_PROACTIVE_START,
+      "example inside fence",
+      LMEMORY_PROACTIVE_END,
+      "```",
+      "",
+    ].join("\n");
+    const codexOrig = "# My Codex Rules\r\n\r\nKeep CRLF intact.\r\n";
+    fs.writeFileSync(agyFile, agyOrig, "utf8");
+    fs.writeFileSync(codexFile, codexOrig, "utf8");
+
+    // 1. --dry-run must preview without modifying or backing up any global rule file
+    const dryRes = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--yes", "--dry-run", "--apps", "antigravity,codex,claude,pi", "--no-download", "--lang", "zh"],
+      { env, encoding: "utf8", timeout: 30_000 }
+    );
+    assert.equal(dryRes.status, 0, dryRes.stderr || dryRes.stdout);
+    assert.ok(dryRes.stdout.includes('"status": "would-insert"'), dryRes.stdout);
+    assert.ok(dryRes.stdout.includes('"status": "would-create"'), dryRes.stdout);
+    assert.equal(fs.readFileSync(agyFile, "utf8"), agyOrig);
+    assert.equal(fs.readFileSync(codexFile, "utf8"), codexOrig);
+    assert.equal(fs.existsSync(`${agyFile}.lmemory-bak`), false);
+    assert.equal(fs.existsSync(claudeFile), false);
+    assert.equal(fs.existsSync(piFile), false);
+
+    // 2. --no-global-rules must wire hosts without touching any global rule file
+    const skipRes = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--yes", "--no-global-rules", "--apps", "antigravity,codex,claude,pi", "--import", "none", "--rust-bin", RUST_BIN, "--lang", "zh"],
+      { env, encoding: "utf8", timeout: 30_000 }
+    );
+    assert.equal(skipRes.status, 0, skipRes.stderr || skipRes.stdout);
+    assert.ok(skipRes.stdout.includes('"status": "skipped-disabled"'), skipRes.stdout);
+    assert.equal(fs.readFileSync(agyFile, "utf8"), agyOrig);
+    assert.equal(fs.readFileSync(codexFile, "utf8"), codexOrig);
+    assert.equal(fs.existsSync(claudeFile), false);
+    assert.equal(fs.existsSync(piFile), false);
+
+    // 3. First write creates missing files & appends to existing files with .lmemory-bak backup
+    const first = syncGlobalRules(["antigravity", "codex", "claude", "pi"], { lang: "zh", env });
+    assert.deepEqual(
+      first.map((r) => [r.host, r.status]),
+      [
+        ["antigravity", "inserted"],
+        ["codex", "inserted"],
+        ["claude", "created"],
+        ["pi", "created"],
+      ]
+    );
+    assert.equal(fs.readFileSync(`${agyFile}.lmemory-bak`, "utf8"), agyOrig);
+    assert.equal(fs.readFileSync(`${codexFile}.lmemory-bak`, "utf8"), codexOrig);
+    const agyAfter = fs.readFileSync(agyFile, "utf8");
+    assert.ok(agyAfter.startsWith(agyOrig), "must preserve original prose and code fence");
+    assert.ok(agyAfter.includes("scope=\"global\"") && agyAfter.includes("scope=\"project\""));
+    const codexAfter = fs.readFileSync(codexFile, "utf8");
+    assert.ok(codexAfter.includes("\r\n" + LMEMORY_PROACTIVE_START + "\r\n"), "must preserve CRLF");
+    assert.ok(fs.readFileSync(piFile, "utf8").startsWith(LMEMORY_PROACTIVE_START));
+    assert.ok(fs.readFileSync(claudeFile, "utf8").startsWith(LMEMORY_PROACTIVE_START));
+
+    // 4. Idempotent re-run produces unchanged across all 4 hosts
+    const second = syncGlobalRules(["antigravity", "codex", "claude", "pi"], { lang: "zh", env });
+    assert.deepEqual(
+      second.map((r) => [r.host, r.status]),
+      [
+        ["antigravity", "unchanged"],
+        ["codex", "unchanged"],
+        ["claude", "unchanged"],
+        ["pi", "unchanged"],
+      ]
+    );
+
+    // 5. In-place upgrade replaces only the old managed block, preserving surrounding user text
+    const midLegacy = `# Header\n\n${LMEMORY_PROACTIVE_START}\nlegacy v1 rule\n${LMEMORY_PROACTIVE_END}\n\n## Footer\nKeep me.\n`;
+    fs.writeFileSync(agyFile, midLegacy, "utf8");
+    const upgraded = syncGlobalRules(["antigravity"], { lang: "en", env });
+    assert.equal(upgraded[0].status, "updated");
+    const agyUpgraded = fs.readFileSync(agyFile, "utf8");
+    assert.ok(agyUpgraded.startsWith(`# Header\n\n${LMEMORY_PROACTIVE_START}\n`));
+    assert.ok(agyUpgraded.includes("Lmemory Proactive Recall"));
+    assert.ok(!agyUpgraded.includes("legacy v1 rule"));
+    assert.ok(agyUpgraded.endsWith(`${LMEMORY_PROACTIVE_END}\n\n## Footer\nKeep me.\n`));
+
+    // 6. Malformed unpaired marker, unclosed code fence, and non-UTF-8 files are safely skipped without corruption
+    const broken = `# Broken\n${LMEMORY_PROACTIVE_START}\nmissing end marker\n`;
+    fs.writeFileSync(piFile, broken, "utf8");
+    const bad = syncGlobalRules(["pi"], { lang: "zh", env });
+    assert.equal(bad[0].status, "skipped-malformed-markers");
+    assert.equal(fs.readFileSync(piFile, "utf8"), broken);
+
+    const unclosed = "# Notes\n```bash\necho hi\n";
+    fs.writeFileSync(piFile, unclosed, "utf8");
+    assert.equal(syncGlobalRules(["pi"], { lang: "zh", env })[0].status, "skipped-unclosed-fence");
+    assert.equal(fs.readFileSync(piFile, "utf8"), unclosed);
+
+    const gbkBytes = Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0x0a]);
+    fs.writeFileSync(piFile, gbkBytes);
+    assert.equal(syncGlobalRules(["pi"], { lang: "zh", env })[0].status, "skipped-non-utf8");
+    assert.deepEqual(fs.readFileSync(piFile), gbkBytes);
+    assert.equal(removeGlobalRules(["pi"], env, false)[0].status, "skipped-non-utf8");
+    assert.deepEqual(fs.readFileSync(piFile), gbkBytes);
+
+    // Pure helper sanity: CRLF merge + strip round-trip, mixed EOL, inline triple backticks & 4-space indented fence
+    const rtMerged = mergeManagedRuleBlock(codexOrig, renderProactiveRuleBlock("zh"));
+    assert.equal(rtMerged.status, "inserted");
+    const rtStripped = stripManagedRuleBlock(rtMerged.content);
+    assert.equal(rtStripped.content, codexOrig);
+
+    const mixedEol = "# A\r\nB\n";
+    const mixedMerged = mergeManagedRuleBlock(mixedEol, renderProactiveRuleBlock("zh"));
+    assert.ok(!mixedMerged.content.includes("\n\r\n\r\n"), "mixed EOL must not insert double blank lines");
+
+    const trickyFence = "# Rules\n```git status``` is read-only.\n    ```markdown\nindented\n";
+    fs.writeFileSync(agyFile, trickyFence, { encoding: "utf8", mode: 0o644 });
+    fs.chmodSync(agyFile, 0o644);
+    assert.equal(syncGlobalRules(["antigravity"], { lang: "zh", env })[0].status, "inserted");
+    assert.equal(syncGlobalRules(["antigravity"], { lang: "zh", env })[0].status, "unchanged");
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(agyFile).mode & 0o777, 0o644, "existing 0o644 file mode must be preserved");
+    }
+    const strippedTricky = stripManagedRuleBlock(fs.readFileSync(agyFile, "utf8"));
+    assert.equal(strippedTricky.content, trickyFence);
+
+    // Non-file rule path (e.g. directory at codex/AGENTS.md) is safely skipped without crashing or suppressing Claude
+    const dirHome = mkRealTemp("lmemory-npx-nonfile-");
+    try {
+      seedHostDirs(dirHome);
+      const dirEnv = isolatedEnv(dirHome, { LMEMORY_EMBED: "0" });
+      const badCodex = hostGlobalRulePath("codex", dirEnv);
+      const dirClaude = hostGlobalRulePath("claude", dirEnv);
+      fs.mkdirSync(badCodex, { recursive: true });
+      fs.writeFileSync(dirClaude, `# Shared\n@${badCodex}\n`, "utf8");
+      const nf = syncGlobalRules(["claude", "codex"], { lang: "zh", env: dirEnv });
+      assert.equal(nf.find((r) => r.host === "codex")?.status, "skipped-non-file");
+      assert.equal(nf.find((r) => r.host === "claude")?.status, "inserted");
+    } finally {
+      fs.rmSync(dirHome, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Claude CLAUDE.md @-import deduplication handles order independence, tilde/transitive/cycle, and stale duplicate cleanup", () => {
+  const home = mkRealTemp("lmemory-npx-claude-dedup-");
+  try {
+    seedHostDirs(home);
+    const env = isolatedEnv(home, { LMEMORY_EMBED: "0" });
+    const codexFile = hostGlobalRulePath("codex", env);
+    const claudeFile = hostGlobalRulePath("claude", env);
+
+    // 1. Same-run order independence: claude listed BEFORE codex, codex/AGENTS.md not created yet
+    const claudeAbsImport = `# Shared Rules\n\n@${codexFile}\n`;
+    fs.writeFileSync(claudeFile, claudeAbsImport, "utf8");
+    const sameRun = syncGlobalRules(["claude", "codex"], { lang: "zh", env });
+    assert.equal(sameRun.find((r) => r.host === "codex")?.status, "created");
+    assert.equal(sameRun.find((r) => r.host === "claude")?.status, "skipped-imported");
+    assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeAbsImport, "must not duplicate block into CLAUDE.md");
+    assert.ok(fs.readFileSync(codexFile, "utf8").includes(LMEMORY_PROACTIVE_START));
+
+    // 2. Existing duplicate managed block in CLAUDE.md + tilde import @~/.codex/AGENTS.md -> dry-run preview & real dedupe removal
+    const claudeDup = `${renderProactiveRuleBlock("zh")}\n\n# Shared\n\n@~/.codex/AGENTS.md\n`;
+    fs.writeFileSync(claudeFile, claudeDup, "utf8");
+    const dryDedupe = syncGlobalRules(["claude"], { lang: "zh", env, dryRun: true });
+    assert.equal(dryDedupe[0].status, "would-dedupe-remove");
+    assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeDup);
+    const deduped = syncGlobalRules(["claude"], { lang: "zh", env });
+    assert.equal(deduped[0].status, "deduped-removed");
+    assert.equal(fs.readFileSync(claudeFile, "utf8"), "# Shared\n\n@~/.codex/AGENTS.md\n");
+
+    // 3. Transitive relative import: CLAUDE.md -> @./bridge.md -> @../.codex/AGENTS.md
+    fs.writeFileSync(path.join(home, ".claude", "bridge.md"), "@../.codex/AGENTS.md\n", "utf8");
+    fs.writeFileSync(claudeFile, "# Transitive\n\n@./bridge.md\n", "utf8");
+    const trans = syncGlobalRules(["claude"], { lang: "zh", env });
+    assert.equal(trans[0].status, "skipped-imported");
+
+    // 4. Bullet, inline, escaped-space, and case-insensitive (macOS/Windows) @ imports inside real runInstaller
+    fs.writeFileSync(claudeFile, "# Bullet\n- @~/.codex/AGENTS.md\n", "utf8");
+    assert.equal(syncGlobalRules(["claude"], { lang: "zh", env })[0].status, "skipped-imported");
+    fs.writeFileSync(claudeFile, "# Inline\nSee @~/.codex/AGENTS.md for shared rules.\n", "utf8");
+    assert.equal(syncGlobalRules(["claude"], { lang: "zh", env })[0].status, "skipped-imported");
+    const spacedDir = path.join(home, "my rules");
+    fs.mkdirSync(spacedDir, { recursive: true });
+    fs.writeFileSync(path.join(spacedDir, "shared.md"), `${renderProactiveRuleBlock("zh")}\n`, "utf8");
+    fs.writeFileSync(claudeFile, "# Escaped\n@~/my\\ rules/shared.md\n", "utf8");
+    assert.equal(syncGlobalRules(["claude"], { lang: "zh", env })[0].status, "skipped-imported");
+
+    // 5. Multiline HTML comment containing @import must NOT suppress or delete Claude's managed block
+    const commentedClaude = `<!--\n@~/.codex/AGENTS.md\n-->\n\n${renderProactiveRuleBlock("zh")}\n`;
+    fs.writeFileSync(claudeFile, commentedClaude, "utf8");
+    assert.equal(syncGlobalRules(["claude"], { lang: "zh", env })[0].status, "unchanged");
+    assert.ok(fs.readFileSync(claudeFile, "utf8").includes(LMEMORY_PROACTIVE_START));
+
+    // 6. Real runInstaller (configureHosts staging) same-run case-insensitive dedupe on macOS/Windows
+    if (process.platform === "darwin" || process.platform === "win32") {
+      const ciHome = mkRealTemp("lmemory-npx-ci-");
+      try {
+        seedHostDirs(ciHome);
+        const ciEnv = isolatedEnv(ciHome, { LMEMORY_EMBED: "0" });
+        const ciClaude = hostGlobalRulePath("claude", ciEnv);
+        const ciCodex = hostGlobalRulePath("codex", ciEnv);
+        fs.writeFileSync(ciClaude, "# Lowercase ref\n@~/.codex/agents.md\n", "utf8");
+        const ciRes = spawnSync(
+          process.execPath,
+          [CLI_PATH, "--yes", "--apps", "claude,codex", "--import", "none", "--rust-bin", RUST_BIN, "--lang", "zh"],
+          { env: ciEnv, encoding: "utf8", timeout: 30_000 }
+        );
+        assert.equal(ciRes.status, 0, ciRes.stderr || ciRes.stdout);
+        assert.ok(fs.readFileSync(ciCodex, "utf8").includes(LMEMORY_PROACTIVE_START));
+        assert.ok(!fs.readFileSync(ciClaude, "utf8").includes(LMEMORY_PROACTIVE_START), "must not duplicate into CLAUDE.md on case-insensitive FS");
+      } finally {
+        fs.rmSync(ciHome, { recursive: true, force: true });
+      }
+    }
+
+    // 7. Mutual cycle, self-import, email, fenced @import, and non-proactive @import must NOT suppress writing block
+    fs.writeFileSync(path.join(home, ".claude", "a.md"), "@./b.md\n", "utf8");
+    fs.writeFileSync(path.join(home, ".claude", "b.md"), "@./a.md\n", "utf8");
+    const claudeNoMatch = [
+      "# Independent Claude",
+      "Contact: dev@example.com",
+      "@~/.claude/CLAUDE.md",
+      "@./a.md",
+      "```",
+      `@${codexFile}`,
+      "```",
+      "",
+    ].join("\n");
+    fs.writeFileSync(claudeFile, claudeNoMatch, "utf8");
+    const written = syncGlobalRules(["claude"], { lang: "zh", env });
+    assert.equal(written[0].status, "inserted");
+    const claudeFinal = fs.readFileSync(claudeFile, "utf8");
+    assert.ok(claudeFinal.startsWith(claudeNoMatch));
+    assert.ok(claudeFinal.includes(LMEMORY_PROACTIVE_START));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("uninstall block removal restores original files, deletes pure managed files, and works via scripts/uninstall.sh", () => {
+  const home = mkRealTemp("lmemory-npx-uninstall-");
+  try {
+    seedHostDirs(home);
+    const env = isolatedEnv(home, { LMEMORY_EMBED: "0", LMEMORY_NO_MCP: "1" });
+    const agyFile = hostGlobalRulePath("antigravity", env);
+    const codexFile = hostGlobalRulePath("codex", env);
+    const claudeFile = hostGlobalRulePath("claude", env);
+    const piFile = hostGlobalRulePath("pi", env);
+
+    const agyOrig = "# Antigravity Custom\n\nAlways verify before replying.\n";
+    const codexBefore = "# Codex Intro\n\n";
+    const codexAfter = "\n\n## Section 1\nKeep this section.\n";
+    const claudeOrig = `# Claude Custom\n\n@${codexFile}\n`;
+
+    fs.writeFileSync(agyFile, agyOrig, "utf8");
+    fs.writeFileSync(codexFile, `${codexBefore}${renderProactiveRuleBlock("zh")}${codexAfter}`, "utf8");
+    fs.writeFileSync(claudeFile, claudeOrig, "utf8");
+
+    // Install managed blocks (antigravity appends, pi creates pure managed file, claude skips via @codex)
+    const synced = syncGlobalRules(["antigravity", "codex", "claude", "pi"], { lang: "zh", env });
+    assert.equal(synced.find((r) => r.host === "antigravity")?.status, "inserted");
+    assert.equal(synced.find((r) => r.host === "pi")?.status, "created");
+    assert.equal(synced.find((r) => r.host === "claude")?.status, "skipped-imported");
+
+    // JS dry-run removal leaves files untouched
+    const jsDry = removeGlobalRules(["antigravity", "codex", "claude", "pi"], env, true);
+    assert.deepEqual(
+      jsDry.map((r) => [r.host, r.status]),
+      [
+        ["antigravity", "would-remove-block"],
+        ["codex", "would-remove-block"],
+        ["claude", "unchanged"],
+        ["pi", "would-delete"],
+      ]
+    );
+    assert.ok(fs.readFileSync(agyFile, "utf8").includes(LMEMORY_PROACTIVE_START));
+    assert.ok(fs.existsSync(piFile));
+
+    // Real scripts/uninstall.sh --dry-run (even with LMEMORY_NO_MCP=1): only "would:", zero "removed:", zero writes
+    if (process.platform !== "win32") {
+      const shDry = spawnSync("/bin/sh", [path.join(PKG_ROOT, "scripts", "uninstall.sh"), "--dry-run"], {
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(shDry.status, 0, shDry.stderr || shDry.stdout);
+      const removedLines = shDry.stdout.split(/\r?\n/).filter((l) => l.startsWith("removed:"));
+      assert.deepEqual(removedLines, [], shDry.stdout);
+      assert.ok(shDry.stdout.includes(`would: remove Lmemory proactive rule block from ${agyFile}`), shDry.stdout);
+      assert.ok(shDry.stdout.includes(`would: remove ${piFile}`), shDry.stdout);
+      assert.ok(fs.existsSync(piFile));
+
+      // Real scripts/uninstall.sh removes managed blocks & deletes pure-managed file, restoring user content verbatim
+      const shReal = spawnSync("/bin/sh", [path.join(PKG_ROOT, "scripts", "uninstall.sh")], {
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(shReal.status, 0, shReal.stderr || shReal.stdout);
+      assert.equal(fs.readFileSync(agyFile, "utf8"), agyOrig);
+      assert.equal(fs.readFileSync(codexFile, "utf8"), "# Codex Intro\n\n## Section 1\nKeep this section.\n");
+      assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+      assert.equal(fs.existsSync(piFile), false);
+
+      // Verify scripts/uninstall.sh preserves CRLF, handles inline triple backticks, respects CODEX_HOME/PI_CODING_AGENT_DIR,
+      // and survives a non-UTF-8 file in another host without aborting cleanup
+      const customCodex = path.join(home, "custom-codex");
+      const customPi = path.join(home, "custom-pi");
+      fs.mkdirSync(customCodex, { recursive: true });
+      fs.mkdirSync(customPi, { recursive: true });
+      const customEnv = isolatedEnv(home, {
+        LMEMORY_EMBED: "0",
+        LMEMORY_NO_MCP: "1",
+        CODEX_HOME: customCodex,
+        PI_CODING_AGENT_DIR: customPi,
+      });
+      const crlfOrig = "# Codex CRLF\r\n```git status``` is ok.\r\nKeep CRLF.\r\n";
+      fs.writeFileSync(path.join(customCodex, "AGENTS.md"), crlfOrig, "utf8");
+      syncGlobalRules(["codex", "pi"], { lang: "zh", env: customEnv });
+      // Write non-UTF-8 (GBK) bytes to GEMINI.md and ensure uninstall.sh still cleans customCodex & customPi
+      fs.writeFileSync(agyFile, Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0x0a]));
+      const shEdge = spawnSync("/bin/sh", [path.join(PKG_ROOT, "scripts", "uninstall.sh")], {
+        env: customEnv,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(shEdge.status, 0, shEdge.stderr || shEdge.stdout);
+      assert.equal(fs.readFileSync(path.join(customCodex, "AGENTS.md"), "utf8"), crlfOrig);
+      assert.equal(fs.existsSync(path.join(customPi, "AGENTS.md")), false);
+
+      // macOS case-insensitive symlink (CLAUDE.md -> ~/.codex/agents.md) must not leave dangling link after uninstall.sh
+      if (process.platform === "darwin") {
+        const symHome = mkRealTemp("lmemory-npx-casesym-");
+        try {
+          fs.mkdirSync(path.join(symHome, ".codex"), { recursive: true });
+          fs.mkdirSync(path.join(symHome, ".claude"), { recursive: true });
+          const targetAgents = path.join(symHome, ".codex", "AGENTS.md");
+          const lowerRef = path.join(symHome, ".codex", "agents.md");
+          const linkClaude = path.join(symHome, ".claude", "CLAUDE.md");
+          fs.writeFileSync(targetAgents, `${renderProactiveRuleBlock("zh")}\n`, "utf8");
+          fs.symlinkSync(lowerRef, linkClaude);
+          const symEnv = isolatedEnv(symHome, { LMEMORY_EMBED: "0", LMEMORY_NO_MCP: "1" });
+          const symRes = spawnSync("/bin/sh", [path.join(PKG_ROOT, "scripts", "uninstall.sh")], {
+            env: symEnv,
+            encoding: "utf8",
+            timeout: 30_000,
+          });
+          assert.equal(symRes.status, 0, symRes.stderr || symRes.stdout);
+          assert.ok(fs.existsSync(targetAgents) && fs.existsSync(linkClaude), "case-mismatched symlink must not dangle");
+          assert.equal(fs.readFileSync(targetAgents, "utf8"), "");
+        } finally {
+          fs.rmSync(symHome, { recursive: true, force: true });
+        }
+      }
+    } else {
+      removeGlobalRules(["antigravity", "codex", "claude", "pi"], env, false);
+      assert.equal(fs.readFileSync(agyFile, "utf8"), agyOrig);
+      assert.equal(fs.existsSync(piFile), false);
+    }
+
+    // Verify upgraded cursor rule, plugin SKILL.md, and skill/lmemory/SKILL.md cover both project and global scopes
+    const cursorRule = fs.readFileSync(path.join(PKG_ROOT, "extras", "cursor", "lmemory.mdc"), "utf8");
+    assert.ok(cursorRule.includes('scope="project"') && cursorRule.includes('scope="global"') && cursorRule.includes("lmemory_ask"));
+    const pluginSkill = fs.readFileSync(path.join(PKG_ROOT, "plugin", "skills", "lmemory", "SKILL.md"), "utf8");
+    assert.ok(pluginSkill.includes('scope: "project"') && pluginSkill.includes('scope: "global"') && pluginSkill.includes("lmemory_ask"));
+    const sharedSkill = fs.readFileSync(path.join(PKG_ROOT, "skill", "lmemory", "SKILL.md"), "utf8");
+    assert.ok(sharedSkill.includes('scope: "project"') && sharedSkill.includes('scope: "global"'));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
