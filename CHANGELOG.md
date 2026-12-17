@@ -4,6 +4,15 @@
 
 Nothing yet.
 
+## 2.4.0 — 2026-12-17
+
+Adds managed global proactive rule blocks across hosts, MCP `resources` CAS paging and vault resource URIs, dialogue-aware recall and project guardrail isolation, structured diagnostics, and verified 5-platform native release packaging.
+
+- **Managed host global rule blocks & clean uninstall (`bin/lmemory-install.mjs`, `scripts/bootstrap.py`, `scripts/uninstall.sh`, `extras/cursor/lmemory.mdc`, `plugin/skills/lmemory/SKILL.md`).** Idempotently writes `<!-- LMEMORY_PROACTIVE_START -->` / `<!-- LMEMORY_PROACTIVE_END -->` blocks to selected host global rule files (`~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` with `@`-import deduplication, `~/.pi/agent/AGENTS.md`) with `--dry-run`, `--no-global-rules`, CommonMark fence/comment safety, backup preservation, and byte-exact block removal on uninstall.
+- **Dual-scope guardrail capture & immediate global host sync (`src/mcp.rs`, `src/extract.rs`, `src/ops.rs`).** Distinguishes `scope="project"` vs `scope="global"` across `lmemory_ask` / `lmemory_learn` guidance and reflection extraction (with project-path leak downgrade and operational action-trace capture), adds optional `lesson` support on immediate project rules, and syncs global guardrails to host skill directories immediately after `record_user_rule` unlocks while reporting `host_sync` cleanly.
+- **MCP `resources` CAS paging & vault resource URIs (`src/mcp.rs`, `src/route.rs`, `src/markdown.rs`, `src/capture.rs`).** Adds `resources/list`, `resources/templates/list`, and `resources/read` (`outline`, `section`, `lines` with `expected_sha256` CAS `-32009`, lossless UTF-8 slicing, and symlink/key-page security gates) within the `<= 1500B` compact schema budget, emits `lmemory://vault/...` URIs on long receipts, keeps cold prompt hooks lexical, and strictly gates log hints.
+- **Dialogue-aware recall, isolation, safety & diagnostics (`src/recall.rs`, `src/delta.rs`, `src/config.rs`, `src/doctor.rs`, `src/why.rs`, `extras/shared-mcp/`).** Adds turn-aligned dialogue disambiguation, compact `evidence` views and local delta session reuse (`sdk/lmemory/delta.py`), Top-N disk revalidation, `project_context_unknown` guardrail isolation, isolated `GIT_INDEX_FILE` auto-commits and `cas_write_file`, `doctor --json` (`doctor-v1`), `why` `gate_code`/`score_breakdown`/`excluded`, macOS shared MCP bridge, and cross-platform native release packaging (`scripts/pack_native.py`, `scripts/install_smoke.py`).
+
 ## 2.3.3 — 2026-12-07
 
 Unifies auto-skill distribution around a single canonical `~/.agents/skills/` directory with cross-host symlinks and cleans up redundant Antigravity duplicates.
