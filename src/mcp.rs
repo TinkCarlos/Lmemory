@@ -996,7 +996,7 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 if let Some(q) = p.get("arguments").and_then(|a| a.get("query").or_else(|| a.get("question")).and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty())) {
                     let project = p.get("arguments").and_then(|a| a.get("project").or_else(|| a.get("cwd")))
                         .and_then(Value::as_str).and_then(RecallProjectCtx::from_arg);
-                    if !crate::config::no_query_log() && !crate::recall::private_query(q, project.as_ref())
+                    if !crate::recall::private_query(q, project.as_ref())
                         && p.get("_meta").and_then(|m| m.get("lmemory/noLog")) != Some(&Value::Bool(true)) {
                         qh = sha256_hex(q.as_bytes())[..16].into();
                     }

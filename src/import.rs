@@ -1797,7 +1797,8 @@ mod tests {
         assert!(st_b.contains("定向回归") && !st_b.contains("ProjectA 路由"), "st_b={st_b}");
 
         let mut rcon = crate::index::connect(&crate::index::cache_path(&vault)).unwrap();
-        let rec_p = crate::recall::recall(&vault, &mut rcon, "修改 ProjectA 路由 fallback 时怎么避免出错", "", 4, 3, true, true);
+        let ctx_a = crate::recall::RecallProjectCtx::from_arg("/Users/dev/repos/ProjectA");
+        let rec_p = crate::recall::recall_with_models(&vault, &mut rcon, "修改 ProjectA 路由 fallback 时怎么避免出错", "", (4, 4), 3, true, true, ctx_a.as_ref(), false);
         assert!(rec_p.hits.first().is_some_and(|h| h.rel.contains("ProjectA") && h.how.contains("fallback")), "rec_p={:?}", rec_p.hits);
         let rec_g = crate::recall::recall(&vault, &mut rcon, "改完核心模块后有什么通用最佳实践规则", "", 4, 3, true, true);
         assert!(rec_g.hits.first().is_some_and(|h| h.rel.contains("通用") && h.how.contains("定向回归")), "rec_g={:?}", rec_g.hits);

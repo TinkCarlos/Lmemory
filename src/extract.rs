@@ -556,6 +556,7 @@ pub fn extract_from_turns_local(project: &str, turns: &[RawTurnRef<'_>], start_i
 #[derive(Deserialize)]
 struct LlmExtractResp {
     items: Vec<MemoryItem>,
+    #[serde(default)]
     skill_actions: Vec<Value>,
 }
 
@@ -775,8 +776,7 @@ pub fn reflect_from_turns_llm(
                         if let Ok(mut act) = serde_json::from_value::<SkillAction>(raw_act) {
                             if let SkillAction::Create { ref mut slug, ref mut scope, ref name, ref use_when, ref steps, ref pitfalls, ref verify_cmd, .. } = act {
                                 if name.trim().is_empty() || use_when.trim().is_empty() || steps.iter().filter(|s| !s.trim().is_empty()).count() < 2 {
-                                    parsed_ok = false;
-                                    break;
+                                    continue;
                                 }
                                 let sc_g = scope.trim().eq_ignore_ascii_case("global");
                                 let comb = format!("{name} {use_when} {} {} {verify_cmd}", steps.join(" "), pitfalls.join(" "));

@@ -20,7 +20,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "sdk"))
-from lmemory import cli, sample, view, viewdata  # noqa: E402
+from lmemory import cli, sample, viewdata  # noqa: E402
 
 
 def _rust_bin() -> str:
@@ -345,10 +345,15 @@ def test_a_large_memory_is_paged_and_a_page_costs_a_screen_not_the_memory(tmp_pa
 
 
 def test_view_command_wiring(env, monkeypatch):
-    seen = {}
-    monkeypatch.setattr(cli, "_find_rust_bin", lambda: None)
-    monkeypatch.setattr(view, "run", lambda *a, **k: seen.update(args=a) or 0)
+    parsed_default = cli.build_parser().parse_args(["--vault", str(env["en"]), "view"])
+    assert (parsed_default.port, parsed_default.open, parsed_default.demo) == (0, False, False)
+    parsed_custom = cli.build_parser().parse_args(["--vault", str(env["en"]), "view", "--port", "8765", "--open"])
+    assert (parsed_custom.port, parsed_custom.open) == (8765, True)
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli, "_find_rust_bin", lambda: "/fake/lmemory")
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, *a, **k: calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0))
     assert cli.main(["--vault", str(env["en"]), "view"]) == 0
-    assert seen["args"][1:4] == (0, False, False)
+    assert calls[-1] == ["/fake/lmemory", "--vault", str(env["en"]), "view"]
     assert cli.main(["--vault", str(env["en"]), "view", "--port", "8765", "--open"]) == 0
-    assert seen["args"][1:3] == (8765, True)
+    assert calls[-1] == ["/fake/lmemory", "--vault", str(env["en"]), "view", "--port", "8765", "--open"]

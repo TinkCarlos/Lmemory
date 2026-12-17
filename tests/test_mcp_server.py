@@ -99,7 +99,7 @@ def test_initialize_list_and_ask(tmp_path):
                      "params": {"name": "lmemory_ask", "arguments": {"query": "x", "route": "rm -rf"}}},
                     {"jsonrpc": "2.0", "id": 5, "method": "nope"})
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5]  # 通知不回
-    assert replies[0]["result"]["protocolVersion"] == "2025-06-18" and "recall: none" in replies[0]["result"]["instructions"]
+    assert replies[0]["result"]["protocolVersion"] == "2025-06-18" and "direct|related|none" in replies[0]["result"]["instructions"]
     assert {t["name"] for t in replies[1]["result"]["tools"]} == {"lmemory_ask", "lmemory_status", "lmemory_note", "lmemory_correct", "lmemory_learn"}
     compact_len = len(replies[0]["result"]["instructions"]) + len(json.dumps(replies[1]["result"]["tools"]))
     assert compact_len <= 1500
@@ -315,17 +315,25 @@ def test_compact_ask_refuses_without_md_search_and_dated_history_falls_back(tmp_
         "---\ntitle: 杂记\nstatus: superseded\n---\n\n归档内容 咖啡机除垢滤芯 供回退校验。\n",
         encoding="utf-8",
     )
+    (vault / "05 时间日志/设备台账.md").write_text(
+        "---\ntitle: 设备台账\nstatus: active\n---\n\n设备序列号 KAF998123456 供回退校验。\n",
+        encoding="utf-8",
+    )
     env = _isolated_env(tmp_path / "c", OBSIDIAN_VAULT=str(vault))
     res = subprocess.run([sys.executable, str(SCRIPTS / "route_knowledge.py"), "--compact", "search", "咖啡机怎么除垢"],
                          env=env, capture_output=True, text=True, timeout=120)
     assert res.returncode == 0
     assert res.stdout.strip() == "memory: none\nrecall: none"
 
-    # Full mode exercises bounded_literal_fallback on superseded page; compact mode must refuse without literal scan
-    lit_full = subprocess.run([sys.executable, str(SCRIPTS / "route_knowledge.py"), "--full", "search", "咖啡机除垢滤芯"],
+    # Full mode exercises bounded_literal_fallback on in-force substring misses while still filtering superseded pages;
+    # compact mode must refuse without literal scan.
+    lit_sup = subprocess.run([sys.executable, str(SCRIPTS / "route_knowledge.py"), "--full", "search", "咖啡机除垢滤芯"],
+                             env=env, capture_output=True, text=True, timeout=120)
+    assert lit_sup.returncode == 0 and "05 时间日志/杂记.md" not in lit_sup.stdout
+    lit_full = subprocess.run([sys.executable, str(SCRIPTS / "route_knowledge.py"), "--full", "search", "998123456"],
                               env=env, capture_output=True, text=True, timeout=120)
-    assert lit_full.returncode == 0 and "05 时间日志/杂记.md:6:" in lit_full.stdout
-    lit_cmp = subprocess.run([sys.executable, str(SCRIPTS / "route_knowledge.py"), "--compact", "search", "咖啡机除垢滤芯"],
+    assert lit_full.returncode == 0 and "05 时间日志/设备台账.md:6:" in lit_full.stdout
+    lit_cmp = subprocess.run([sys.executable, str(SCRIPTS / "route_knowledge.py"), "--compact", "search", "998123456"],
                              env=env, capture_output=True, text=True, timeout=120)
     assert lit_cmp.returncode == 0 and lit_cmp.stdout.strip() == "memory: none\nrecall: none"
 
@@ -355,7 +363,13 @@ def test_skill_enforces_may_write_and_learn_includes_help_on_validation_error(tm
         encoding="utf-8",
     )
     uses_log = vault / "90 系统文件/自动化/经验卡使用记录.jsonl"
-    with _http_mcp(vault, "--allow-write", "--users", str(users_file)) as post:
+    log_env = _isolated_env(
+        tmp_path / "_http_cache",
+        LMEMORY_NO_QUERY_LOG="0",
+        LMEMORY_NO_CAPTURE="0",
+        ZEROGROK_CHILD_RUN="0",
+    )
+    with _http_mcp(vault, "--allow-write", "--log-queries", "--users", str(users_file), env=log_env) as post:
         st_c, r_carol = post({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                               "params": {"name": "lmemory_skill", "arguments": {"id": "S99"}}}, token=carol_tok)
         assert st_c == 200 and r_carol["result"]["isError"] is False

@@ -462,12 +462,10 @@ pub fn cli_view(vault_opt: Option<&Path>, port: u16, open_browser: bool, demo: b
             let mut ans = String::new(); let _ = io::stdin().read_line(&mut ans);
             if !matches!(ans.trim().to_lowercase().as_str(), "" | "y" | "yes") { return 0; }
         }
-        let root = std::env::temp_dir().join(format!("lmemory-demo-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap_or(0)));
-        if let Err(e) = fs::create_dir(&root) { eprintln!("Cannot create demo directory: {e}"); return 1; }
-        std::env::set_var("LMEMORY_STATE_DIR", root.join("state"));
-        std::env::set_var("LMEMORY_CACHE_DIR", root.join("cache"));
-        std::env::set_var("LMEMORY_NO_QUERY_LOG", "1");
-        demo::build_viewer_sample_vault(&root, lang_opt.unwrap_or("en"))
+        match demo::create_temp_viewer_sample_vault(lang_opt.unwrap_or("en")) {
+            Ok(v) => v,
+            Err(e) => { eprintln!("{e}"); return 1; }
+        }
     };
     let store = Arc::new(ViewStore::new(resolved.clone()));
     if let Err(e) = store.refresh(true) { eprintln!("Initial index build failed: {e}"); return 1; }

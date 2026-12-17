@@ -251,7 +251,6 @@ class TestAntigravityHook(unittest.TestCase):
             self.assertEqual(cmd[1:], ["agy-hook", "import-bg", str(tpath), "c-stop", "", "stop"])
 
     def test_agy_hook_stop_throttles_and_singleflights_on_real_binary(self):
-        import fcntl
         import hashlib
         import subprocess
 
@@ -287,17 +286,20 @@ class TestAntigravityHook(unittest.TestCase):
             })
             # 1) Holding the per-conversation lock must make stop trigger exit immediately (non-blocking singleflight).
             cid = "conv-stop-singleflight"
-            lock_hash = hashlib.sha256(cid.encode("utf-8")).hexdigest()[:16]
-            lock_file = state / "locks" / f"agy-import-{lock_hash}.lock"
-            lock_file.parent.mkdir(parents=True, exist_ok=True)
-            with lock_file.open("a+") as fh:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                res_busy = subprocess.run(
-                    [rbin, "--vault", str(vault), "agy-hook", "import-bg", str(tpath), cid, "", "stop"],
-                    env=env, capture_output=True, text=True, timeout=5,
-                )
-            self.assertEqual(res_busy.returncode, 0)
-            self.assertEqual(list((vault / "05 时间日志/会话摘录").glob("*.md")), [])
+            if os.name == "posix":
+                import fcntl
+
+                lock_hash = hashlib.sha256(cid.encode("utf-8")).hexdigest()[:16]
+                lock_file = state / "locks" / f"agy-import-{lock_hash}.lock"
+                lock_file.parent.mkdir(parents=True, exist_ok=True)
+                with lock_file.open("a+") as fh:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    res_busy = subprocess.run(
+                        [rbin, "--vault", str(vault), "agy-hook", "import-bg", str(tpath), cid, "", "stop"],
+                        env=env, capture_output=True, text=True, timeout=5,
+                    )
+                self.assertEqual(res_busy.returncode, 0)
+                self.assertEqual(list((vault / "05 时间日志/会话摘录").glob("*.md")), [])
 
             # 2) Once unlocked, a 1-turn ordinary stop syncs locally without calling any LLM reflection.
             res_ok = subprocess.run(

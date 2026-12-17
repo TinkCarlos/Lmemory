@@ -235,6 +235,15 @@ pub fn build_viewer_sample_vault(root: &Path, lang: &str) -> PathBuf {
     vault
 }
 
+pub fn create_temp_viewer_sample_vault(lang: &str) -> Result<PathBuf, String> {
+    let root = env::temp_dir().join(format!("lmemory-demo-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+    fs::create_dir(&root).map_err(|e| format!("Cannot create demo directory: {e}"))?;
+    env::set_var("LMEMORY_STATE_DIR", root.join("state"));
+    env::set_var("LMEMORY_CACHE_DIR", root.join("cache"));
+    env::set_var("LMEMORY_NO_QUERY_LOG", "1");
+    Ok(build_viewer_sample_vault(&root, lang))
+}
+
 pub fn cli_demo(lang: &str, keep: bool) -> i32 {
     let is_zh = lang == "zh";
     let root = env::temp_dir().join(format!("lmemory-demo-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap_or(0)));

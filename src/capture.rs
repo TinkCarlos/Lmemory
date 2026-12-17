@@ -851,7 +851,12 @@ pub fn recollect_prompt(vault: &Path, text: &str, agent: &str, session_id: &str,
 }
 
 pub fn recollect_prompt_for_cwd(vault: &Path, text: &str, agent: &str, session_id: &str, cwd: &str, quiet: bool) -> String {
-    let remote = if !quiet && (cwd.is_empty() || Path::new(cwd).is_absolute()) && text.len() <= 32_768 {
+    let skip_side_effects = quiet || import::is_eval_or_temp_cwd(cwd) || import::is_eval_prompt_text(text);
+    recollect_prompt_inner(vault, text, agent, session_id, cwd, quiet, skip_side_effects)
+}
+
+fn recollect_prompt_inner(vault: &Path, text: &str, agent: &str, session_id: &str, cwd: &str, quiet: bool, skip_side_effects: bool) -> String {
+    let remote = if !skip_side_effects && (cwd.is_empty() || Path::new(cwd).is_absolute()) && text.len() <= 32_768 {
         crate::mcp::shared_prompt(vault, text, cwd)
     } else { None };
     let mut hits = remote.unwrap_or_else(|| {
@@ -871,7 +876,7 @@ pub fn recollect_prompt_for_cwd(vault: &Path, text: &str, agent: &str, session_i
         if !kept.is_empty() { if let Ok(js) = serde_json::to_string(&st) { let _ = atomic_write(&sf, js.as_bytes()); } }
         hits = kept;
     }
-    if !quiet && !hits.is_empty() && !import::capture_disabled_by_env() && !crate::config::no_query_log() {
+    if !skip_side_effects && !hits.is_empty() && !import::capture_disabled_by_env() && !crate::config::no_query_log() {
         let ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let ss = session_id.chars().take(8).collect::<String>();
         for h in &hits {
@@ -884,7 +889,7 @@ pub fn recollect_prompt_for_cwd(vault: &Path, text: &str, agent: &str, session_i
         }
     }
     let rendered = render_recollected_hits(&hits);
-    if !quiet && rendered.is_empty() {
+    if !skip_side_effects && rendered.is_empty() {
         let stamp = state_dir().join(format!("recall-refresh-{}.stamp", &sha256_hex(vault.to_string_lossy().as_bytes())[..12]));
         let stale = fs::metadata(&stamp).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_none_or(|d| d.as_secs() >= 60);
         if stale {
@@ -1177,13 +1182,14 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if !text.trim().is_empty() { if let Some(ref v) = res_v.filter(|p| p.is_dir()) {
                 let sc_opt = (!tstr.is_empty() && Path::new(&tstr).is_file()).then(|| scan_agent_transcript(&agent, &sid, Path::new(&tstr)));
                 let quiet = session_nocapture(&agent, &sid, contains_no_capture(&text) || sc_opt.as_ref().is_some_and(|(s, _)| s.nocapture))
-                    || import::excluded_project(&cwd) || import::is_eval_or_temp_cwd(&cwd) || import::is_eval_prompt_text(&text);
-                if !import::capture_disabled_by_env() { append_correction_candidate(v, &agent, &sid, &cwd, &text, quiet); }
+                    || import::excluded_project(&cwd);
+                let skip_capture = quiet || import::is_eval_or_temp_cwd(&cwd) || import::is_eval_prompt_text(&text);
+                if !import::capture_disabled_by_env() { append_correction_candidate(v, &agent, &sid, &cwd, &text, skip_capture); }
                 if agent != "cursor" {
                     let mode = env::var("LMEMORY_INJECT").unwrap_or_default();
                     if mode != "0" {
                         let rehyd = if let Some((ref sc, true)) = sc_opt { reset_session_recalled(v, &agent, &sid); mark_rehyd(sc.compacts); start_text(v, &cwd, &mode) } else { String::new() };
-                        let rec = recollect_prompt_for_cwd(v, &text, &agent, &sid, &cwd, quiet);
+                        let rec = recollect_prompt_inner(v, &text, &agent, &sid, &cwd, quiet, skip_capture);
                         let comb = match (!rehyd.is_empty(), !rec.is_empty()) { (true, true) => format!("{rehyd}\n\n{rec}"), (true, false) => rehyd, (false, true) => rec, _ => String::new() };
                         if !comb.is_empty() { println!("{}", json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": comb}})); }
                     }
@@ -1447,9 +1453,10 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 let text = own_words(&human_words(&unwr));
                 if let Some(ref v) = vdir.filter(|_| !text.trim().is_empty()) {
                     let quiet = session_nocapture("antigravity", cid, contains_no_capture(&unwr) || sc_opt.as_ref().is_some_and(|(s, _)| s.nocapture))
-                        || import::excluded_project(&cwd) || is_eval_cwd || import::is_eval_prompt_text(&unwr);
-                    if !import::capture_disabled_by_env() { append_correction_candidate(v, "antigravity", cid, &cwd, &text, quiet); }
-                    let inj = if mode == "0" { String::new() } else { recollect_prompt_for_cwd(v, &text, "antigravity", cid, &cwd, quiet) };
+                        || import::excluded_project(&cwd);
+                    let skip_capture = quiet || is_eval_cwd || import::is_eval_prompt_text(&unwr);
+                    if !import::capture_disabled_by_env() { append_correction_candidate(v, "antigravity", cid, &cwd, &text, skip_capture); }
+                    let inj = if mode == "0" { String::new() } else { recollect_prompt_inner(v, &text, "antigravity", cid, &cwd, quiet, skip_capture) };
                     if !inj.is_empty() { steps.push(json!({"systemMessage": {"systemMessage": inj}})); }
                 }
             }
@@ -2182,6 +2189,67 @@ mod tests {
         assert!(!has_distinctive_log_term(Some(&con20), "2026-10-19 聊了什么", "常规排期", "日常沟通", "2026-10-19｜日常沟通.md"));
         assert!(!has_distinctive_log_term(Some(&con20), "What was discussed in detail?", "We discussed the regular schedule in detail.", "Routine Meeting", "2026-10-22｜Routine Meeting.md"));
         assert!(has_distinctive_log_term(Some(&con20), "穹顶熔断阈值是多少", "穹顶网关熔断阈值定为 500 QPS。", "穹顶网关复盘", "2026-10-23｜穹顶网关复盘.md"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn eval_and_temp_cwd_preserve_session_dedup_without_side_effects() {
+        let _guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("lmemory-cap-eval-iso-{nanos}"));
+        let (home, vault, state, cache) = (tmp.join("home"), tmp.join("vault"), tmp.join("state"), tmp.join("cache"));
+        fs::create_dir_all(vault.join("团队手册")).unwrap();
+        fs::create_dir_all(vault.join("90 系统文件")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        fs::write(vault.join("团队手册/测试环境.md"), "---\ntitle: 测试环境\nstatus: active\n---\n\n# 测试环境\n\n测试环境每天凌晨 3 点自动重置数据；需要保留的数据要提前申请快照。\n").unwrap();
+        fs::write(vault.join("90 系统文件/canonical_sources.psv"), "Z22|测试环境|团队手册/测试环境.md|测试环境每天凌晨 3 点重置数据；要保留先申请快照\n").unwrap();
+
+        for k in ["LMEMORY_NO_QUERY_LOG", "LMEMORY_NO_CAPTURE", "ZEROGROK_CHILD_RUN", "LMEMORY_IN_DISTILL", "LMEMORY_SHARED_SOCKET"] {
+            _env.remove(k);
+        }
+        for (k, v) in [
+            ("HOME", home.to_string_lossy().into_owned()),
+            ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
+            ("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned()),
+            ("LMEMORY_EMBED", "0".into()),
+            ("LMEMORY_RECALL_PROMPT", "1".into()),
+        ] {
+            _env.set(k, v);
+        }
+        let mut con = index::connect(&index::cache_path(&vault)).unwrap();
+        index::refresh_with_embed(&vault, &mut con, false, false).unwrap();
+        drop(con);
+
+        // (a) Direct /tmp cwd with no anti-capture env vars: dedup works, zero side effects.
+        let tmp_cwd = "/tmp/lmemory-cap-eval/work/proj";
+        let first = recollect_prompt_for_cwd(&vault, "测试环境的数据怎么保留", "antigravity", "s-tmp", tmp_cwd, false);
+        assert!(first.contains("团队手册/测试环境.md"), "first={first}");
+        let second = recollect_prompt_for_cwd(&vault, "测试环境的数据怎么保留", "antigravity", "s-tmp", tmp_cwd, false);
+        assert!(second.is_empty(), "second turn must be deduped: {second}");
+        let miss = recollect_prompt_for_cwd(&vault, "完全无关的太空火星菜单", "antigravity", "s-tmp", tmp_cwd, false);
+        assert!(miss.is_empty());
+
+        // (b) Explicit skip_side_effects (e.g. agy_recorded_workspace WorkspaceURIs -> /tmp/eval-*) with normal project cwd.
+        let real_cwd = "/Users/dev/repos/RealApp";
+        let e1 = recollect_prompt_inner(&vault, "测试环境的数据怎么保留", "antigravity", "s-eval-uri", real_cwd, false, true);
+        assert!(e1.contains("团队手册/测试环境.md"), "e1={e1}");
+        let e2 = recollect_prompt_inner(&vault, "测试环境的数据怎么保留", "antigravity", "s-eval-uri", real_cwd, false, true);
+        assert!(e2.is_empty(), "e2 must be deduped: {e2}");
+        let em = recollect_prompt_inner(&vault, "完全无关的太空火星菜单", "antigravity", "s-eval-uri", real_cwd, false, true);
+        assert!(em.is_empty());
+
+        // Zero recalled.jsonl and zero recall-refresh-*.stamp written in state dir.
+        let vstate = crate::config::vault_state_dir(&vault);
+        assert!(!vstate.join("recalled.jsonl").exists(), "eval/temp must not write recalled.jsonl");
+        let stamps: Vec<_> = fs::read_dir(&state).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("recall-refresh-"))
+            .collect();
+        assert!(stamps.is_empty(), "eval/temp must not write refresh stamps: {stamps:?}");
 
         let _ = fs::remove_dir_all(&tmp);
     }
