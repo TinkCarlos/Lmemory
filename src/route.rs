@@ -9,12 +9,105 @@ use crate::zones;
 use chrono::Utc;
 use rusqlite::Connection;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
 
 pub const RECEIPT_VERSION: &str = "knowledge-route-v2";
+pub(crate) const LONG_PAGE_LINES: usize = 60;
+const RESOURCE_LINE_PAD: usize = 20;
+const MAX_RESOURCE_URI_LEN: usize = 4096;
+const MODEL_KEY_CANON: &str = "90 系统文件/自动化/自进化钥匙.md";
+
+fn percent_encode_vault_rel(rel: &str) -> String {
+    let mut out = String::with_capacity(rel.len() + 16);
+    for &b in rel.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub(crate) fn best_anchor_snippet(snippets: &[recall::SnippetLine]) -> Option<&recall::SnippetLine> {
+    snippets.iter()
+        .rfind(|s| s.text.starts_with("**答**") || s.text.starts_with("**A**"))
+        .or_else(|| snippets.iter().find(|s| !s.text.starts_with("- **问**") && !s.text.starts_with("- **Q**")))
+        .or_else(|| snippets.first())
+}
+
+pub(crate) fn vault_resource_uri(real_rel: &str, line: Option<usize>, total_lines: usize) -> Option<String> {
+    if total_lines == 0 || real_rel.is_empty() || real_rel.starts_with('/') || real_rel.contains('\\') || real_rel.contains('\0') {
+        return None;
+    }
+    let parts: Vec<&str> = real_rel.split('/').collect();
+    if parts.iter().any(|s| s.is_empty() || *s == "." || *s == ".." || s.starts_with('.')) {
+        return None;
+    }
+    if !parts.last().is_some_and(|f| f.ends_with(".md")) {
+        return None;
+    }
+    let enc = percent_encode_vault_rel(real_rel);
+    let uri = if let Some(ln) = line.filter(|&l| l > 0) {
+        let anchor = ln.min(total_lines);
+        let start = anchor.saturating_sub(RESOURCE_LINE_PAD).max(1);
+        let end = anchor.saturating_add(RESOURCE_LINE_PAD).min(total_lines);
+        format!("lmemory://vault/{enc}?view=lines&start_line={start}&end_line={end}")
+    } else if total_lines > LONG_PAGE_LINES {
+        format!("lmemory://vault/{enc}?view=outline")
+    } else {
+        return None;
+    };
+    (uri.len() <= MAX_RESOURCE_URI_LEN).then_some(uri)
+}
+
+pub(crate) fn safe_vault_resource_uri(
+    vault: &Path,
+    real_rel: &str,
+    meta: &BTreeMap<String, String>,
+    total_lines: usize,
+    line: Option<usize>,
+    allow_short: bool,
+) -> Option<String> {
+    if total_lines == 0 || (!allow_short && total_lines <= LONG_PAGE_LINES) {
+        return None;
+    }
+    let uri = vault_resource_uri(real_rel, line, total_lines)?;
+    // Mirror src/mcp.rs resolve_safe_vault_md & unconditional key-page / secret denial.
+    let canon_vault = fs::canonicalize(vault).ok()?;
+    let mut cur = vault.to_path_buf();
+    for seg in real_rel.split('/') {
+        cur.push(seg);
+        let smeta = fs::symlink_metadata(&cur).ok()?;
+        if smeta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let canon_target = fs::canonicalize(&cur).ok()?;
+    if !canon_target.starts_with(&canon_vault) {
+        return None;
+    }
+    let canon_rel = zones::canon(vault, real_rel);
+    let key_page = zones::path(vault, MODEL_KEY_CANON);
+    if canon_rel == MODEL_KEY_CANON
+        || fs::canonicalize(&key_page).is_ok_and(|kp| kp == canon_target)
+        || is_secret_page(&canon_rel, meta)
+    {
+        return None;
+    }
+    Some(uri)
+}
+
+fn long_page_resource_uri(vault: &Path, real_rel: &str, line: Option<usize>) -> Option<String> {
+    let raw = fs::read_to_string(vault.join(real_rel)).ok()?;
+    let total_lines = raw.lines().count();
+    let (meta, _) = split_frontmatter(&raw);
+    safe_vault_resource_uri(vault, real_rel, &meta, total_lines, line, false)
+}
 
 fn scope_for_route(vault: &Path, route: &str) -> String {
     match route {
@@ -436,6 +529,12 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
                 None => format!("  L{}: {}", sn.line, sn.text),
             });
         }
+        if rank == 0 && h.tier != "dead" {
+            let line_hint = best_anchor_snippet(&h.snippets).map(|s| s.line);
+            if let Some(uri) = long_page_resource_uri(vault, &h.rel, line_hint) {
+                out.push(format!("  read: {uri}"));
+            }
+        }
     }
     if !res.assoc.is_empty() {
         out.push(if compact { "associated:" } else { "associated: pages connected to the hits above that the question did not name; read one only if the hits leave part of the question open" }.into());
@@ -505,6 +604,89 @@ mod tests {
         assert!(out.contains("source_status: active"));
         assert!(out.contains("source_sha256: "));
         assert!(out.contains("host_action: Distill needs a callable model."));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn long_page_receipt_emits_resource_uri_and_enforces_security_and_session_excerpt_anchor() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("lmemory-route-uri-{nanos}"));
+        let cache = root.join("cache");
+        let vault = root.join("vault");
+        fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
+        fs::create_dir_all(vault.join("90 系统文件/自动化")).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        // 1. Real type: session-excerpt with >60-line answer so ask_line (L11) and matched answer line (L78) are >25 lines apart
+        let mut sess_body = String::from("---\ntitle: aurora-sync 复盘\ntype: session-excerpt\nstatus: active\ndate: 2026-10-18\n---\n\n# aurora-sync 复盘\n\n## 会话摘录\n\n- **问**：aurora-sync 迁移的最终回滚开关是什么？\n  **答**：下面列出迁移排查流水，末尾给出最终确认参数：\n");
+        for i in 1..=65 {
+            sess_body.push_str(&format!("  - 补充背景行 #{i}：集群状态核对完成。\n"));
+        }
+        sess_body.push_str("  - 最终确认 aurora-sync 回滚开关为 AURORA_SYNC_SHADOW_OFF，并发 workers=6。\n");
+        let sess_rel = "05 时间日志/会话摘录/2026-10-18｜aurora-sync.md";
+        fs::write(vault.join(sess_rel), &sess_body).unwrap();
+        fs::write(vault.join("短规范.md"), "---\ntitle: 短规范\nstatus: active\n---\n\n# 短规范\n单文件上传最大 50MB。\n").unwrap();
+
+        // 2. Unconditional key page (>60 lines) must NEVER emit a resource URI even when LMEMORY_REDACT is unset
+        let mut key_body = String::from("---\ntitle: 自进化钥匙\nstatus: active\n---\n\n# 自进化钥匙\n");
+        for i in 1..=70 {
+            key_body.push_str(&format!("- key-entry-{i}: placeholder\n"));
+        }
+        let key_rel = "90 系统文件/自动化/自进化钥匙.md";
+        fs::write(vault.join(key_rel), &key_body).unwrap();
+
+        // 3. Symlinked long page must NEVER emit a resource URI
+        let outside = root.join("outside_long.md");
+        fs::write(&outside, &sess_body).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, vault.join("symlink_long.md")).unwrap();
+
+        let mut con = index::connect(&cache.join("idx.sqlite")).unwrap();
+        index::refresh_with_embed(&vault, &mut con, false, false).unwrap();
+
+        let long_out = execute_route_lexical(&vault, &mut con, "search", "aurora-sync AURORA_SYNC_SHADOW_OFF", true).unwrap();
+        let read_line = long_out.lines().find(|l| l.starts_with("  read: ")).expect(&long_out);
+        let uri = read_line.trim_start_matches("  read: ");
+        assert!(uri.starts_with("lmemory://vault/05%20") && uri.contains("view=lines&start_line="), "uri={uri}");
+        // Round-trip directly into real MCP handle_resources_read and verify the answer line is covered
+        let resp = crate::mcp::handle_resources_read(json!(1), Some(&vault), uri);
+        assert!(resp.get("error").is_none(), "MCP rejected emitted uri: {resp}");
+        let payload_text = resp["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(payload_text.contains("AURORA_SYNC_SHADOW_OFF"), "slice missed answer line! payload={payload_text}");
+
+        // Short page omits URI
+        let short_out = execute_route_lexical(&vault, &mut con, "search", "单文件上传最大 50MB", true).unwrap();
+        assert!(!short_out.contains("  read: lmemory://vault/"), "short page should not emit read uri: {short_out}");
+
+        // Key page & symlink denied unconditionally
+        let key_meta = split_frontmatter(&key_body).0;
+        assert!(safe_vault_resource_uri(&vault, key_rel, &key_meta, 80, Some(10), true).is_none());
+        #[cfg(unix)]
+        assert!(safe_vault_resource_uri(&vault, "symlink_long.md", &BTreeMap::new(), 80, Some(10), true).is_none());
+
+        // English vault Model key.md denied unconditionally
+        let en_vault = root.join("en_vault");
+        fs::create_dir_all(en_vault.join("90 System/Automation")).unwrap();
+        fs::write(en_vault.join("lmemory-zones.psv"), zones::ZONES_EN_PSV).unwrap();
+        fs::write(en_vault.join("90 System/Automation/Model key.md"), &key_body).unwrap();
+        assert!(safe_vault_resource_uri(&en_vault, "90 System/Automation/Model key.md", &key_meta, 80, Some(10), true).is_none());
+
+        // Out-of-bounds line clamped, empty file denied, >4096B URI denied
+        let clamped = vault_resource_uri("a.md", Some(120), 70).unwrap();
+        assert!(clamped.ends_with("start_line=50&end_line=70"), "clamped={clamped}");
+        assert!(vault_resource_uri("a.md", Some(10), 0).is_none());
+        let huge_rel = format!("{}.md", "中".repeat(500));
+        assert!(vault_resource_uri(&huge_rel, Some(1), 100).is_none());
+        assert!(vault_resource_uri("../escape.md", Some(10), 100).is_none());
+        assert!(vault_resource_uri(".hidden/a.md", Some(10), 100).is_none());
+
+        // When recall emits [ask, lead_answer, matched_answer_window], best_anchor_snippet must anchor on the latter window
+        let dual_ans = vec![
+            recall::SnippetLine { line: 10, end_line: None, text: "- **问**：长回复问句".into() },
+            recall::SnippetLine { line: 11, end_line: None, text: "**答**：**总体结论**。前段导语...".into() },
+            recall::SnippetLine { line: 92, end_line: None, text: "**答**：后段命中窗口真实参数".into() },
+        ];
+        assert_eq!(best_anchor_snippet(&dual_ans).map(|s| s.line), Some(92));
         let _ = fs::remove_dir_all(&root);
     }
 }

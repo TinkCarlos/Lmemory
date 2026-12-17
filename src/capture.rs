@@ -40,6 +40,8 @@ const SENTENCE_MAX: usize = 200;
 const PROMPT_MAX: usize = 1500;
 const CANDIDATE_MAX: usize = 300;
 const RECALL_MARGIN: f64 = 2.5;
+const LOG_RECALL_MARGIN: f64 = 4.0;
+const LOG_RECALL_MIN_STRONG: usize = 2;
 const GATE_STRONG: usize = 4;
 const TEMPLATE_ZH_SHAS: &[&str] = &[
     "59450a0f5751cc3d087d58550072f6a203d1851af1d2840d120215348f2942ab",
@@ -65,6 +67,8 @@ static DESTRUCTIVE_CMD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b(?:mv|rm|rm
 pub struct RecollectHit {
     pub rel: String, pub real: String, pub how: String, pub notes: Vec<(String, String)>,
     pub related: Vec<String>, pub route: String, pub word: String, pub sentence: String, pub provisional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_uri: Option<String>,
 }
 
 #[derive(Clone)]
@@ -512,7 +516,111 @@ fn describe_recollected_page(vault: &Path, ctx: Option<&recall::RecallProjectCtx
         }
         if related.len() >= 2 { break; }
     }
-    RecollectHit { rel: canon_rel, real: real_rel.into(), how: trunc_chars(&redact(&how_src), HOW_MAX), notes, related, route: route.into(), word: word.into(), sentence: trunc_chars(&redact(sentence), SENTENCE_MAX), provisional }
+    RecollectHit { rel: canon_rel, real: real_rel.into(), how: trunc_chars(&redact(&how_src), HOW_MAX), notes, related, route: route.into(), word: word.into(), sentence: trunc_chars(&redact(sentence), SENTENCE_MAX), provisional, resource_uri: None }
+}
+
+fn is_date_like_token(tok: &str) -> bool {
+    let parts: Vec<&str> = tok.split(['-', '_', '.']).collect();
+    parts.len() == 3 && parts[0].len() == 4 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn contains_ascii_word(hay: &str, needle: &str) -> bool {
+    let (hbytes, nlen) = (hay.as_bytes(), needle.len());
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let mut off = 0;
+    while let Some(pos) = hay[off..].find(needle) {
+        let start = off + pos;
+        let end = start + nlen;
+        let left_ok = start == 0 || !is_id(hbytes[start - 1]);
+        let right_ok = end == hbytes.len() || !is_id(hbytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        off = start + 1;
+    }
+    false
+}
+
+fn has_distinctive_log_term(con: Option<&rusqlite::Connection>, said: &str, body: &str, title: &str, rel: &str) -> bool {
+    // Strip YAML frontmatter and file extension so metadata/dates/`.md` never cause false positives or boundary misses.
+    let stem = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let title_stem = format!("{title} {stem}");
+    let title_stem_low = title_stem.to_lowercase();
+    let hay_low = format!("{title_stem_low}\n{}", body.to_lowercase());
+
+    // Track A: structured identifiers (hyphen/underscore/digit-mixed/camelCase/ALL_CAPS), excluding pure digits & dates.
+    for raw_tok in said.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))) {
+        let tok = raw_tok.trim_matches(|c: char| matches!(c, '-' | '_' | '.'));
+        if tok.len() < 4 || tok.bytes().all(|b| b.is_ascii_digit()) || is_date_like_token(tok) {
+            continue;
+        }
+        let has_alpha = tok.bytes().any(|b| b.is_ascii_alphabetic());
+        if !has_alpha {
+            continue;
+        }
+        let has_sep = tok.contains('-') || tok.contains('_');
+        let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+        let has_inner_upper = tok.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+        let all_upper = tok.len() >= 4 && tok.bytes().all(|b| !b.is_ascii_lowercase());
+        if !(has_sep || has_digit || has_inner_upper || all_upper) {
+            continue;
+        }
+        if contains_ascii_word(&hay_low, &tok.to_lowercase()) {
+            return true;
+        }
+    }
+
+    // Track B: pure CJK proper phrases matching title/file_stem (>=4 contiguous CJK chars, or >=2 chars unique in vault).
+    let mut cjk_runs: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in said.chars() {
+        if is_cjk(ch) { cur.push(ch); }
+        else if !cur.is_empty() { cjk_runs.push(std::mem::take(&mut cur)); }
+    }
+    if !cur.is_empty() { cjk_runs.push(cur); }
+    for run in &cjk_runs {
+        let chars: Vec<char> = run.chars().collect();
+        if chars.len() >= 4 {
+            for win in chars.windows(4) {
+                let phrase: String = win.iter().collect();
+                if title_stem.contains(&phrase) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Track C: rare terms in medium/large vaults (n_docs >= 20) where a df==1 term hits title/file_stem and >=2 rare terms hit body.
+    if let Some(c) = con {
+        let n_docs: i64 = c.query_row(
+            "SELECT count(*) FROM docs_meta WHERE status NOT IN ('superseded','retired','rejected','archived')",
+            [], |r| r.get(0),
+        ).unwrap_or(0);
+        if n_docs >= 20 {
+            let mut rare_body = 0usize;
+            let mut rare_title = false;
+            let mut seen = HashSet::new();
+            for tok in crate::tokenize::tokens(said) {
+                if tok.chars().count() < 2
+                    || tok.bytes().all(|b| b.is_ascii_digit())
+                    || crate::tokenize::is_en_stopword(&tok)
+                    || (tok.is_ascii() && tok.len() < 4)
+                    || !seen.insert(tok.clone())
+                {
+                    continue;
+                }
+                let df: i64 = c.query_row("SELECT df FROM term_stats WHERE term = ?1", params![tok], |r| r.get(0)).unwrap_or(0);
+                let in_hay = if tok.is_ascii() { contains_ascii_word(&hay_low, &tok) } else { hay_low.contains(&tok) };
+                if df == 1 && in_hay {
+                    rare_body += 1;
+                    let in_title = if tok.is_ascii() { contains_ascii_word(&title_stem_low, &tok) } else { title_stem_low.contains(&tok) };
+                    if in_title { rare_title = true; }
+                    if rare_title && rare_body >= 2 { return true; }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn recollect_hits_with_routes(vault: &Path, text: &str, routes_filter: Option<&[&str]>) -> Vec<RecollectHit> {
@@ -520,6 +628,10 @@ pub fn recollect_hits_with_routes(vault: &Path, text: &str, routes_filter: Optio
 }
 
 pub fn recollect_hits_with_project(vault: &Path, text: &str, routes_filter: Option<&[&str]>, project_ctx: Option<&recall::RecallProjectCtx>) -> Vec<RecollectHit> {
+    recollect_hits_with_project_mode(vault, text, routes_filter, project_ctx, !crate::embed::remote_embedding_configured())
+}
+
+fn recollect_hits_with_project_mode(vault: &Path, text: &str, routes_filter: Option<&[&str]>, project_ctx: Option<&recall::RecallProjectCtx>, use_models: bool) -> Vec<RecollectHit> {
     let default_r = active_prompt_routes();
     let use_routes: &[&str] = routes_filter.unwrap_or(&default_r);
     if use_routes.is_empty() || !vault.is_dir() { return Vec::new(); }
@@ -576,12 +688,13 @@ pub fn recollect_hits_with_project(vault: &Path, text: &str, routes_filter: Opti
     chosen.sort_by(|a, b| (a.entry.route != "alias").cmp(&(b.entry.route != "alias")).then_with(|| (b.span.1 - b.span.0).cmp(&(a.span.1 - a.span.0))).then_with(|| a.span.0.cmp(&b.span.0)));
 
     let (db_p, gate_on) = (index::cache_path(vault), env_flag_on("LMEMORY_RECALL_GATE", true));
-    let r_opt = if db_p.is_file() && ((!chosen.is_empty() && gate_on) || use_routes.contains(&"recall")) {
-        index::connect(&db_p).ok().map(|mut con| recall::recall_with_models(
-            vault, &mut con, &said, "", (recall::DEFAULT_LIMIT, recall::DIRECT_FIRST), 0, false, true, project_ctx,
-            !crate::embed::remote_embedding_configured(),
-        ))
+    let mut con_opt = if db_p.is_file() && ((!chosen.is_empty() && gate_on) || use_routes.contains(&"recall")) {
+        index::connect(&db_p).ok()
     } else { None };
+    let r_opt = con_opt.as_mut().map(|con| recall::recall_with_models(
+        vault, con, &said, "", (recall::DEFAULT_LIMIT, recall::DIRECT_FIRST), 3, false, true, project_ctx,
+        use_models,
+    ));
     if !chosen.is_empty() && gate_on && r_opt.as_ref().is_none_or(|r| r.confidence != "none" || r.strong >= GATE_STRONG).then_some(()).is_none() {
         chosen.clear(); seen_p.clear();
     }
@@ -592,12 +705,37 @@ pub fn recollect_hits_with_project(vault: &Path, text: &str, routes_filter: Opti
 
     if use_routes.contains(&"recall") && out.len() < PER_PROMPT {
         if let Some(ref res) = r_opt.as_ref().filter(|r| !(crate::config::strict_mode(vault) && r.history_matches != Some(1)) && !r.partial && matches!(r.confidence.as_str(), "medium" | "high") && r.margin >= RECALL_MARGIN) {
-            if let Some(top) = res.hits.first().filter(|t| !matches!(t.tier.as_str(), "log" | "dead")) {
-                if let Some((cur, older)) = resolve_current_live_page(vault, &zones::real(vault, &top.rel), &today, project_ctx, "").filter(|(c, _)| !seen_p.contains(c)) {
-                    let dtype = split_frontmatter(&fs::read_to_string(vault.join(&cur)).unwrap_or_default()).0.get("type").map(|s| s.to_lowercase()).unwrap_or_default();
-                    if !matches!(dtype.as_str(), "log" | "daily-log" | "session" | "session-excerpt" | "correction-candidates") {
+            if let Some(top) = res.hits.first().filter(|t| t.tier != "dead") {
+                let top_real = zones::real(vault, &top.rel);
+                if let Some((cur, older)) = resolve_current_live_page(vault, &top_real, &today, project_ctx, "").filter(|(c, _)| !seen_p.contains(c)) {
+                    if let Ok(cur_raw) = fs::read_to_string(vault.join(&cur)) {
+                        let (cur_meta, cur_body) = split_frontmatter(&cur_raw);
+                        let dtype = cur_meta.get("type").map(|s| s.to_lowercase()).unwrap_or_default();
+                        let is_log_like = top.tier == "log" || matches!(dtype.as_str(), "log" | "daily-log" | "session" | "session-excerpt");
                         let old_eff = if !older.is_empty() { older } else { res.conflict.as_ref().filter(|c| c.newer == top.rel).map(|c| zones::real(vault, &c.older)).filter(|o| !o.is_empty() && o != &cur).unwrap_or_default() };
-                        out.push(describe_recollected_page(vault, project_ctx, &cur, "", &old_eff, &today, "recall", &res.query_tokens.iter().take(4).cloned().collect::<Vec<_>>().join(" "), &sentence_at_byte(&said, 0), false));
+                        let total_lines = cur_raw.lines().count();
+                        let hit_sn = if cur == top_real { crate::route::best_anchor_snippet(&top.snippets) } else { None };
+                        let res_uri = crate::route::safe_vault_resource_uri(vault, &cur, &cur_meta, total_lines, hit_sn.map(|s| s.line), is_log_like);
+                        let log_conf_ok = (res.confidence == "high" && res.margin >= LOG_RECALL_MARGIN && res.strong >= LOG_RECALL_MIN_STRONG)
+                            || (res.confidence == "medium" && res.margin >= 6.0 && res.strong >= LOG_RECALL_MIN_STRONG);
+                        if !is_log_like && dtype != "correction-candidates" {
+                            let mut hit = describe_recollected_page(vault, project_ctx, &cur, "", &old_eff, &today, "recall", &res.query_tokens.iter().take(4).cloned().collect::<Vec<_>>().join(" "), &sentence_at_byte(&said, 0), false);
+                            hit.resource_uri = res_uri;
+                            out.push(hit);
+                        } else if is_log_like && dtype != "correction-candidates"
+                            && log_conf_ok
+                            && res.missing_identifiers.is_empty()
+                            && hit_sn.is_some()
+                            && has_distinctive_log_term(con_opt.as_ref(), &said, cur_body, cur_meta.get("title").map_or("", String::as_str), &cur)
+                        {
+                            let sn = hit_sn.unwrap();
+                            let label = cur_meta.get("title").filter(|s| !s.trim().is_empty()).cloned()
+                                .unwrap_or_else(|| Path::new(&cur).file_stem().and_then(|s| s.to_str()).unwrap_or(&cur).to_string());
+                            let mut hit = describe_recollected_page(vault, project_ctx, &cur, "", &old_eff, &today, "recall", &label, &sentence_at_byte(&said, 0), false);
+                            hit.how = trunc_chars(&redact(&format!("L{}: {}", sn.line, sn.text)), HOW_MAX);
+                            hit.resource_uri = res_uri;
+                            out.push(hit);
+                        }
                     }
                 }
             }
@@ -699,6 +837,9 @@ pub fn render_recollected_hits(hits: &[RecollectHit]) -> String {
         };
         let pg = if h.real.is_empty() { &h.rel } else { &h.real };
         lines.push(if zh { format!("- 「{}」 → {} 〔{pg}，{via}〕", h.word, h.how) } else { format!("- \"{}\" → {} [{pg}, {via}]", h.word, h.how) });
+        if let Some(ref uri) = h.resource_uri {
+            lines.push(if zh { format!("  读原段：read_resource(\"{uri}\")") } else { format!("  read: read_resource(\"{uri}\")") });
+        }
         if !extra.is_empty() { lines.push(format!("  {}", extra.join(if zh { "；" } else { "; " }))); }
     }
     lines.push(if zh { "用到就注明出处页。" } else { "If you use it, cite the page." }.into());
@@ -713,10 +854,10 @@ pub fn recollect_prompt_for_cwd(vault: &Path, text: &str, agent: &str, session_i
     let remote = if !quiet && (cwd.is_empty() || Path::new(cwd).is_absolute()) && text.len() <= 32_768 {
         crate::mcp::shared_prompt(vault, text, cwd)
     } else { None };
-    let shared = remote.is_some();
     let mut hits = remote.unwrap_or_else(|| {
+        // Cold-start hook fallback stays strictly lexical so 10s hooks never block loading ONNX.
         let pctx = recall::RecallProjectCtx::from_arg(cwd);
-        recollect_hits_with_project(vault, text, None, pctx.as_ref())
+        recollect_hits_with_project_mode(vault, text, None, pctx.as_ref(), false)
     });
     if !quiet && !hits.is_empty() && !session_id.is_empty() {
         let sf = crate::config::vault_state_dir(vault).join("recalled").join(format!("{}.json", safe_session_key(agent, session_id)));
@@ -743,20 +884,28 @@ pub fn recollect_prompt_for_cwd(vault: &Path, text: &str, agent: &str, session_i
         }
     }
     let rendered = render_recollected_hits(&hits);
-    if rendered.is_empty() {
+    if !quiet && rendered.is_empty() {
         let stamp = state_dir().join(format!("recall-refresh-{}.stamp", &sha256_hex(vault.to_string_lossy().as_bytes())[..12]));
         let stale = fs::metadata(&stamp).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_none_or(|d| d.as_secs() >= 60);
         if stale {
             if let Some(par) = stamp.parent() { let _ = fs::create_dir_all(par); }
             let _ = fs::write(&stamp, b"1");
             if let Ok(exe) = env::current_exe() {
-                let mut cmd = Command::new(exe); cmd.args(["recall", "--stats", "--vault"]).arg(vault).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                if shared || crate::embed::remote_embedding_configured() { cmd.env("LMEMORY_EMBED", "0"); }
+                let mut cmd = build_bg_refresh_cmd(&exe, vault);
                 detach_command(&mut cmd); let _ = cmd.spawn();
             }
         }
     }
     rendered
+}
+
+fn build_bg_refresh_cmd(exe: &Path, vault: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.args(["recall", "--stats", "--vault"]).arg(vault)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        // Background hook refresh must stay lexical so cold prompt misses never spawn ONNX downloads/writes.
+        .env("LMEMORY_EMBED", "0");
+    cmd
 }
 
 pub fn cli_recollect(vault_opt: Option<&Path>, args: &[String]) -> i32 {
@@ -1940,5 +2089,100 @@ mod tests {
         assert!(st_txt.contains("\"last_reflect_turns\":1") && st_txt.contains("\"last_reflect_actions\":5"), "st_txt={st_txt}");
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cold_prompt_hook_uses_lexical_only_and_gates_log_hits_strictly() {
+        let _guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("lmemory-cap-log-{nanos}"));
+        let (vault, state, cache) = (tmp.join("vault"), tmp.join("state"), tmp.join("cache"));
+        fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
+        fs::create_dir_all(vault.join("工程规范")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        fs::write(vault.join("工程规范/文件上传大小.md"), "---\ntitle: 文件上传大小\nstatus: active\ndate: 2026-09-15\n---\n\n# 文件上传大小\n用户上传的文件最大 50MB，超过 50MB 走分片上传；图片长边 2560 像素。\n").unwrap();
+        fs::write(vault.join("工程规范/日志保留.md"), "---\ntitle: 日志保留\nstatus: active\n---\n\n# 日志保留\n普通应用日志保留 30 天。\n").unwrap();
+        fs::write(vault.join("工程规范/代码评审时限.md"), "---\ntitle: 代码评审时限\nstatus: active\n---\n\n# 代码评审时限\n评审须在 24 小时内完成。\n").unwrap();
+
+        // Real type: session-excerpt with >60-line reply so ask_line and matched answer line are >25 lines apart
+        let mut log_txt = String::from("---\ntitle: aurora-sync 迁移与回滚复盘\ntype: session-excerpt\nagent: antigravity\nstatus: active\ndate: 2026-10-18\n---\n\n# aurora-sync 迁移与回滚复盘\n\n## 会话摘录\n\n- **问**：aurora-sync 迁移最终回滚开关是什么？\n  **答**：以下为迁移演练过程，末尾为最终定稿：\n");
+        for i in 1..=65 {
+            log_txt.push_str(&format!("  - 演练步骤 #{i}: 集群节点常规巡检通过。\n"));
+        }
+        log_txt.push_str("  - 最终定稿 aurora-sync 并发 workers=6，最大退避 30s，回滚开关 AURORA_SYNC_SHADOW_OFF.\n");
+        fs::write(vault.join("05 时间日志/会话摘录/2026-10-18｜aurora-sync.md"), log_txt).unwrap();
+
+        // Pure-CJK proper-noun session log
+        let mut zh_log = String::from("---\ntitle: 星河同步灰度方案\ntype: session-excerpt\nstatus: active\ndate: 2026-10-20\n---\n\n# 星河同步灰度方案\n\n## 会话摘录\n\n- **问**：星河同步的灰度比例是多少？\n  **答**：星河同步按 10% 灰度放量，观察 24 小时。\n");
+        for i in 1..=65 { zh_log.push_str(&format!("  - 备注 #{i}\n")); }
+        fs::write(vault.join("05 时间日志/会话摘录/2026-10-20｜星河同步.md"), zh_log).unwrap();
+
+        fs::write(vault.join("05 时间日志/会话摘录/2026-10-19｜日常沟通.md"), "---\ntitle: 日常沟通\ntype: session-excerpt\nagent: antigravity\nstatus: active\ndate: 2026-10-19\n---\n\n# 日常沟通\n\n## 会话摘录\n\n- **问**：今天聊了什么？\n  **答**：今天聊了常规排期和发布窗口。We discussed the regular schedule and release window.\n").unwrap();
+
+        for (k, v) in [
+            ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
+            ("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned()),
+            ("LMEMORY_NO_QUERY_LOG", "1".into()),
+            ("LMEMORY_NO_CAPTURE", "1".into()),
+        ] {
+            _env.set(k, v);
+        }
+        _env.remove("LMEMORY_SHARED_SOCKET");
+        let mut con = index::connect(&index::cache_path(&vault)).unwrap();
+        index::refresh_with_embed(&vault, &mut con, false, false).unwrap();
+        drop(con);
+
+        // 1. Background refresh command unconditionally sets LMEMORY_EMBED=0
+        let bg_cmd = build_bg_refresh_cmd(Path::new("/bin/lmemory"), &vault);
+        assert!(
+            bg_cmd.get_envs().any(|(k, v)| k == "LMEMORY_EMBED" && v == Some(std::ffi::OsStr::new("0"))),
+            "bg refresh command must force LMEMORY_EMBED=0"
+        );
+
+        // 2. Normal rule/spec page hits cleanly
+        let h1 = recollect_prompt_for_cwd(&vault, "团队当前文件上传大小上限是多少？图片怎么压缩？", "antigravity", "s-h1", "", true);
+        assert!(h1.contains("50MB") && h1.contains("工程规范/文件上传大小.md"), "h1={h1}");
+
+        // 3. Real session-excerpt anchors on the ANSWER line (L80, not old question line L12) and round-trips through MCP resources/read
+        let h2 = recollect_prompt_for_cwd(&vault, "查证 aurora-sync 迁移最终敲定的回滚开关 AURORA_SYNC_SHADOW_OFF.", "antigravity", "s-h2", "", true);
+        assert!(!h2.contains("- **问**") && h2.contains("L80:") && h2.contains("AURORA_SYNC_SHADOW_OFF"), "must anchor on answer line, h2={h2}");
+        let uri_start = h2.find("lmemory://vault/").expect(&h2);
+        let uri_end = h2[uri_start..].find('"').expect(&h2) + uri_start;
+        let uri = &h2[uri_start..uri_end];
+        let mcp_resp = crate::mcp::handle_resources_read(json!(1), Some(&vault), uri);
+        assert!(mcp_resp.get("error").is_none(), "MCP rejected capture URI: {mcp_resp}");
+        assert!(mcp_resp["result"]["contents"][0]["text"].as_str().unwrap().contains("AURORA_SYNC_SHADOW_OFF"));
+
+        // 4. Distinctive-term boundary checks: sentence-end `.`, `.md` stem, frontmatter isolation, pure CJK proper noun, English casual rejection
+        assert!(has_distinctive_log_term(None, "Check AURORA_SYNC_SHADOW_OFF.", "Flag is AURORA_SYNC_SHADOW_OFF.", "title", "2026-10-18｜x.md"));
+        assert!(has_distinctive_log_term(None, "Check aurora-sync status", "body", "other", "2026-10-18｜aurora-sync.md"));
+        assert!(has_distinctive_log_term(None, "星河同步的灰度比例是多少", "按 10% 灰度放量", "星河同步灰度方案", "2026-10-20｜星河同步.md"));
+        assert!(!has_distinctive_log_term(None, "antigravity 2026-10-19 聊了什么", "常规排期", "日常沟通", "2026-10-19｜日常沟通.md"));
+        assert!(!has_distinctive_log_term(None, "What was the regular schedule and release window?", "We discussed the regular schedule and release window.", "Daily Sync", "2026-10-19｜daily.md"));
+
+        // 5. Neighbor & casual logs must NOT inject
+        let h3 = recollect_prompt_for_cwd(&vault, "请查证 search API timeout 和 object storage backup retention 规范", "antigravity", "s-h3", "", true);
+        assert!(h3.is_empty(), "neighbor query must not inject: {h3}");
+        let casual_zh = recollect_prompt_for_cwd(&vault, "今天聊的常规排期和发布窗口是什么", "antigravity", "s-casual-zh", "", true);
+        assert!(!casual_zh.contains("日常沟通"), "casual zh log must not inject: {casual_zh}");
+        let casual_en = recollect_prompt_for_cwd(&vault, "What was the regular schedule and release window?", "antigravity", "s-casual-en", "", true);
+        assert!(!casual_en.contains("日常沟通"), "casual en log must not inject: {casual_en}");
+
+        // 6. Track C (n_docs >= 20): reject date-digit & short/stopword ASCII substring matches, allow true rare proper term
+        for i in 1..=20 {
+            fs::write(vault.join(format!("工程规范/填充规范{i:02}.md")), format!("---\ntitle: 填充规范{i:02}\nstatus: active\n---\n\n# 填充规范{i:02}\n常规工程条目 {i}。\n")).unwrap();
+        }
+        fs::write(vault.join("05 时间日志/会话摘录/2026-10-22｜Routine Meeting.md"), "---\ntitle: Routine Meeting\ntype: session-excerpt\nstatus: active\n---\n\n# Routine Meeting\n\n## 会话摘录\n\n- **问**：What happened?\n  **答**：We discussed the regular schedule in detail.\n").unwrap();
+        fs::write(vault.join("05 时间日志/会话摘录/2026-10-23｜穹顶网关复盘.md"), "---\ntitle: 穹顶网关复盘\ntype: session-excerpt\nstatus: active\n---\n\n# 穹顶网关复盘\n\n## 会话摘录\n\n- **问**：穹顶限流阈值？\n  **答**：穹顶网关熔断阈值定为 500 QPS。\n").unwrap();
+        let mut con20 = index::connect(&index::cache_path(&vault)).unwrap();
+        index::refresh_with_embed(&vault, &mut con20, false, false).unwrap();
+        assert!(!has_distinctive_log_term(Some(&con20), "2026-10-19 聊了什么", "常规排期", "日常沟通", "2026-10-19｜日常沟通.md"));
+        assert!(!has_distinctive_log_term(Some(&con20), "What was discussed in detail?", "We discussed the regular schedule in detail.", "Routine Meeting", "2026-10-22｜Routine Meeting.md"));
+        assert!(has_distinctive_log_term(Some(&con20), "穹顶熔断阈值是多少", "穹顶网关熔断阈值定为 500 QPS。", "穹顶网关复盘", "2026-10-23｜穹顶网关复盘.md"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

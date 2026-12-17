@@ -498,7 +498,7 @@ fn rpc_err(id_val: Value, code: i64, message: &str, data: Option<Value>) -> Valu
     json!({"jsonrpc": "2.0", "id": id_val, "error": err})
 }
 
-fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri: &str) -> Value {
+pub(crate) fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri: &str) -> Value {
     if uri.len() > MAX_RESOURCE_URI_LEN {
         return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "uri too long"})));
     }

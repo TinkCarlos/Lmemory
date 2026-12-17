@@ -34,6 +34,7 @@ requirements and cross-project precedents separately, and tailor the query shape
 Then:
 
 - Answer from the `how` line and the matching lines, and say which page it came from (the path in the receipt).
+- If the receipt or memory hint does not close the question and gives `read: lmemory://vault/...` (or `read_resource("lmemory://vault/...")`), fetch that bounded range via MCP `resources/read` (`read_resource`, query forms: `?view=lines&start_line=A&end_line=B`, `?view=outline`, `?view=section&section_id=ID&expected_sha256=SHA`) directly instead of listing directories or reading the whole file.
 - A page with `status=superseded` is out of force; prefer the page that replaced it.
 - `recall: none` means the vault does not know. Say so plainly; do not guess and do not present your own memory as
   the vault's.
