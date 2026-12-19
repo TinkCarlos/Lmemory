@@ -814,7 +814,7 @@ function prepareBridge(launch) {
   if (result.status !== 0) throw new Error("Shared MCP unavailable. Use --shared to repair it. No direct server was registered.");
 }
 
-function upsertJsonMcp(cfgPath, launch, stateDir, dryRun) {
+export function upsertJsonMcp(cfgPath, launch, stateDir, dryRun) {
   const parsed = readJsonSafe(cfgPath);
   if (parsed === null) {
     return { status: "skipped-invalid-json", file: cfgPath };
@@ -845,7 +845,7 @@ function upsertJsonMcp(cfgPath, launch, stateDir, dryRun) {
       if (typeof v !== "string" || physicalPath(path.resolve(expandTilde(v, launch.env))) !== physicalPath(targets[k])) {
         throw new Error(`${cfgPath}: existing ${k} differs from the requested target`);
       }
-    } else if (launch.useShared && !(k === "LMEMORY_AUTO_SKILL_SYNC" && v === "1")) {
+    } else if (launch.useShared && !(k === "LMEMORY_AUTO_SKILL_SYNC" && (v === "0" || v === "1"))) {
       throw new Error(`${cfgPath}: the shared worker cannot inherit custom environment variables`);
     }
   }

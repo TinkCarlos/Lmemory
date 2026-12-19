@@ -129,10 +129,14 @@ def main():
 def maintain(args, engine, domain, service):
     if any(p.is_symlink() for p in (CLIENT, PLIST, ROOT / "mcp.sock")):
         raise ValueError("Unexpected symlink in shared service")
+    prev_sync = None
     if PLIST.exists():
         previous = plistlib.loads(PLIST.read_bytes())
-        if previous.get("Label") != LABEL or str(CLIENT) not in previous.get("ProgramArguments", []):
+        if not isinstance(previous, dict) or previous.get("Label") != LABEL or str(CLIENT) not in previous.get("ProgramArguments", []):
             raise ValueError("Unrecognized launch agent")
+        env_vars = previous.get("EnvironmentVariables")
+        if isinstance(env_vars, dict):
+            prev_sync = env_vars.get("LMEMORY_AUTO_SKILL_SYNC")
     if CLIENT.exists() and b"Local single-user Lmemory MCP" not in CLIENT.read_bytes()[:256]:
         raise ValueError("Unknown shared client, refusing to replace it")
     running = launch("print", service).returncode == 0
@@ -149,11 +153,13 @@ def maintain(args, engine, domain, service):
             raise ValueError("Use a Python interpreter with a short, space-free path")
         source = Path(__file__).with_name("shared.py").read_bytes().split(b"\n", 1)[1]
         script = f"#!{interpreter} -I\n".encode() + source
+        env_sync = os.environ.get("LMEMORY_AUTO_SKILL_SYNC")
+        auto_sync = (env_sync.strip() or "0") if env_sync is not None else (prev_sync if prev_sync in ("0", "1") else "0")
         spec = dict(Label=LABEL, ProgramArguments=[interpreter, "-I", str(CLIENT), "serve"],
                     KeepAlive=True, RunAtLoad=True, ThrottleInterval=3, WorkingDirectory=str(ROOT),
                     StandardErrorPath=str(ROOT / "service.log"),
                     EnvironmentVariables=dict(HOME=str(HOME), LMEMORY_STATE_DIR=str(STATE),
-                      LMEMORY_AUTO_SKILL_SYNC="1", LMEMORY_SHARED_ENGINE=str(engine),
+                      LMEMORY_AUTO_SKILL_SYNC=auto_sync, LMEMORY_SHARED_ENGINE=str(engine),
                       PATH=f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"))
     originals = {p: p.read_bytes() if p.exists() else None for p in (CLIENT, PLIST)}
     if running:

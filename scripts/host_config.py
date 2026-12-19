@@ -104,7 +104,7 @@ def owns_hook(command: object, agent: str, vault: Path | None = None, state: Pat
             if key == "LMEMORY_STATE_DIR":
                 check_target(key, value, state)
             elif key == "LMEMORY_AUTO_SKILL_SYNC":
-                if value != "1":
+                if value not in ("0", "1"):
                     raise ValueError("Preserving custom Auto Skill Sync setting")
             elif key != "LMEMORY_RUST_BIN":
                 check_target(key, value, vault, previous)
@@ -140,7 +140,7 @@ def validate(entry: dict, vault: Path, state: Path, shared: bool, previous: Path
     for key, target in targets.items():
         if key in custom:
             check_target(key, custom[key], target)
-    if shared and any(k not in targets and (k, v) != ("LMEMORY_AUTO_SKILL_SYNC", "1") for k, v in custom.items()):
+    if shared and any(k not in targets and not (k == "LMEMORY_AUTO_SKILL_SYNC" and v in ("0", "1")) for k, v in custom.items()):
         raise ValueError("The shared worker cannot inherit this client's custom environment")
 
 

@@ -26,6 +26,7 @@ import {
   runCommandStreaming,
   stripManagedRuleBlock,
   syncGlobalRules,
+  upsertJsonMcp,
 } from "../bin/lmemory-install.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -933,6 +934,29 @@ test("uninstall block removal restores original files, deletes pure managed file
     assert.ok(pluginSkill.includes('scope: "project"') && pluginSkill.includes('scope: "global"') && pluginSkill.includes("lmemory_ask"));
     const sharedSkill = fs.readFileSync(path.join(PKG_ROOT, "skill", "lmemory", "SKILL.md"), "utf8");
     assert.ok(sharedSkill.includes('scope: "project"') && sharedSkill.includes('scope: "global"'));
+
+    // Verify shared MCP preserves LMEMORY_AUTO_SKILL_SYNC="0" and "1" while rejecting unrelated custom env vars
+    const syncCfg = path.join(home, "claude-sync.json");
+    const fakeLaunch = {
+      useShared: true,
+      client: "/usr/local/share/lmemory-shared/shared.py",
+      native: { command: "/usr/local/bin/lmemory", args: ["--vault", path.join(home, "vault"), "mcp"] },
+      previous: "",
+      env: { HOME: home },
+    };
+    const fakeState = path.join(home, "state");
+    for (const val of ["0", "1"]) {
+      fs.writeFileSync(syncCfg, JSON.stringify({
+        mcpServers: { lmemory: { command: fakeLaunch.client, args: [], env: { LMEMORY_STATE_DIR: fakeState, LMEMORY_AUTO_SKILL_SYNC: val } } },
+      }));
+      const r = upsertJsonMcp(syncCfg, fakeLaunch, fakeState, false);
+      assert.equal(r.status, "ok");
+      assert.equal(JSON.parse(fs.readFileSync(syncCfg, "utf8")).mcpServers.lmemory.env.LMEMORY_AUTO_SKILL_SYNC, val);
+    }
+    fs.writeFileSync(syncCfg, JSON.stringify({
+      mcpServers: { lmemory: { command: fakeLaunch.client, args: [], env: { LMEMORY_STATE_DIR: fakeState, LMEMORY_AUTO_SKILL_SYNC: "custom" } } },
+    }));
+    assert.throws(() => upsertJsonMcp(syncCfg, fakeLaunch, fakeState, false), /custom environment/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

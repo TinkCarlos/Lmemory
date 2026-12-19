@@ -1960,7 +1960,7 @@ pub fn adopt_skill(vault: &Path, id_or_slug: &str, session: &str, why: &str, roo
     let (promoted, _) = skill_lifecycle_step_unlocked(vault);
     drop(_lock);
     let promoted_self = promoted.iter().any(|p| p["id"].as_str() == Some(sk.id.as_str()));
-    if !promoted.is_empty() && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
+    if !promoted.is_empty() && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", false) {
         sync_auto_skills_to_hosts(vault, None).map_err(|e| format!("skill change saved; host sync failed: {e}"))?;
     }
     Ok(json!({"skill_id": sk.id, "slug": sk.slug, "status": if promoted_self { "active" } else { sk.status.as_str() }, "promoted": promoted_self}))
@@ -1995,7 +1995,7 @@ pub fn promote_skill(vault: &Path, id_or_slug: &str) -> Result<Value, String> {
     let rid = format!("{}-promote-{}", Local::now().format("%Y%m%dT%H%M%S"), sk.id);
     let _ = record_ledger_and_commit(vault, &format!("技能转正：「{}」", sk.name), &[format!("- 手工转正〔{}〕{}", sk.id, canon_wikilink(vault, &sk.path))], std::slice::from_ref(&sk.rel), None, Some(&rid));
     drop(_lock);
-    if sk.managed == "auto" && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
+    if sk.managed == "auto" && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", false) {
         sync_auto_skills_to_hosts(vault, None).map_err(|e| format!("skill change saved; host sync failed: {e}"))?;
     }
     Ok(json!({"skill_id": sk.id, "slug": sk.slug, "status": "active", "changed": true}))
@@ -2011,7 +2011,7 @@ fn allowed_in_model_prompt(vault: &Path, rel: &str) -> bool {
 pub(crate) fn run_skills_nightly(vault: &Path, dry_run: bool, force: bool, cli_opt: Option<&str>, model_opt: Option<&str>) -> Value {
     if !skills_on() { return json!({"skills": "off"}); }
     let (promoted, withdrawn) = if dry_run { (Vec::new(), Vec::new()) } else { skill_lifecycle_step(vault) };
-    if !dry_run && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
+    if !dry_run && env_flag_on("LMEMORY_AUTO_SKILL_SYNC", false) {
         if let Err(e) = sync_auto_skills_to_hosts(vault, None) {
             return json!({"skills":"done", "drafting":"partial", "why":format!("host sync: {e}"),"promoted":promoted,"withdrawn":withdrawn});
         }
@@ -2896,7 +2896,7 @@ fn create_dir_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]>) -> Result<Value, String> {
-    if explicit_dests.is_none() && !env_flag_on("LMEMORY_AUTO_SKILL_SYNC", true) {
+    if explicit_dests.is_none() && !env_flag_on("LMEMORY_AUTO_SKILL_SYNC", false) {
         return Ok(json!({"sync": "off"}));
     }
     let env_dests: Option<Vec<PathBuf>> = if explicit_dests.is_none() {
@@ -4048,7 +4048,7 @@ mod tests {
         _env.set("HOME", fake_home.to_string_lossy().into_owned());
         _env.set("USERPROFILE", fake_home.to_string_lossy().into_owned());
         _env.remove("LMEMORY_SKILL_SYNC_DIRS");
-        _env.remove("LMEMORY_AUTO_SKILL_SYNC");
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "1");
         _env.remove("LMEMORY_AUTO_SKILL_SYNC_DRAFTS");
 
         let gres = upsert_guardrail(
@@ -4298,7 +4298,7 @@ mod tests {
         _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
         _env.set("LMEMORY_CACHE_DIR", base.join("cache").to_string_lossy().into_owned());
         _env.remove("LMEMORY_SKILL_SYNC_DIRS");
-        _env.remove("LMEMORY_AUTO_SKILL_SYNC");
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "1");
 
         // 1) 25 distinct global guardrails must ALL appear in lmemory-auto-global-guardrails (no 20-item cap)
         let topics = [
@@ -4420,7 +4420,7 @@ mod tests {
         _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
         _env.set("LMEMORY_CACHE_DIR", base.join("cache").to_string_lossy().into_owned());
         _env.remove("LMEMORY_SKILL_SYNC_DIRS");
-        _env.remove("LMEMORY_AUTO_SKILL_SYNC");
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "1");
 
         let act = crate::extract::SkillAction::Create {
             slug: "lmemory-auto-draft-adopt-flow".into(),
@@ -4592,7 +4592,26 @@ mod tests {
         _env.remove("LMEMORY_SKILL_SYNC_DIRS");
         _env.remove("LMEMORY_AUTO_SKILL_SYNC");
 
+        // 0) Default (unset LMEMORY_AUTO_SKILL_SYNC) skips host sync while keeping vault write & readback
+        let (g0_res, g0_check, _, g0_sync) = record_user_rule(
+            &vault,
+            GuardrailInput {
+                new_text: "所有项目默认关闭自动技能宿主同步",
+                scope: Some("global"),
+                when: Some("默认关闭自动技能同步"),
+                commit_git: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(g0_res.scope, "global");
+        assert_eq!(g0_check, "verified");
+        assert_eq!(g0_sync.as_deref(), Some("off"));
+        assert!(!canonical.join(AUTO_GLOBAL_GUARDRAILS_SLUG).exists());
+
         // 1) Project-scoped rule must NOT trigger global host skill sync
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "1");
         let (proj_res, proj_check, _, proj_sync) = record_user_rule(
             &vault,
             GuardrailInput {

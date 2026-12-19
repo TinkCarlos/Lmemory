@@ -1,65 +1,18 @@
 ---
 name: lmemory
-description: Lmemory Obsidian — route knowledge-dependent tasks to the smallest current evidence set in an Obsidian vault using deterministic local search. Use when a request depends on durable user preferences, prior corrections or superseded claims, long-term project history or results, reusable methods or evidence, or the current vault and automation state. Return evidence in-process; do not spawn a retrieval model or add embeddings.
+description: Route knowledge-dependent tasks to the smallest current evidence set in the Lmemory Obsidian vault (in-process, no embeddings).
 ---
 
 # Lmemory Obsidian
 
-Set `OBSIDIAN_VAULT` to the vault root. Run retrieval in the current process. Do not spawn a retrieval agent. Do not add vector storage.
+Set `OBSIDIAN_VAULT`. Run in-process via `$HOME/.agents/skills/lmemory/scripts/route_knowledge.sh` (Windows: `python3 route_knowledge.py`). No retrieval agent or vector DB.
 
-Router script (after install): `$HOME/.agents/skills/lmemory/scripts/route_knowledge.sh`. On Windows use `python3 route_knowledge.py` (same routes).
-
-## Lasting instructions (project vs global)
-
-For each project request, pass the absolute project root as `project` to `lmemory_ask`. Keep the user's short command intact. Read applicable active rules before using old examples. If the user refers to a missed decision, verify the original turn rather than treating search silence as absence.
-
-Treat corrections and words such as 不对、改进、优化、记住、必须、要求 as signals, not automatic permission. Use the whole turn to distinguish a lasting requirement from a question, example, quotation or one-off request. When a writable vault is available and the user sets a lasting rule, call **lmemory_correct** immediately, not `lmemory_learn` alone:
-
-- **Project rule**: `scope: "project"`, `project`: absolute root, `new`: the confirmed rule, `when`: a likely short request (first), optionally followed by equivalent requests separated by `|`. Optionally include `lesson`: independently generalized portable advice without private details, names, IDs, paths, access grants or invented results (reusable condition first).
-- **Cross-project / global rule**: `scope: "global"`, `new`: the confirmed general rule, `when`: a likely short request/trigger (`|`-separated aliases optional); omit `project` and `lesson`. Global rules sync automatically to hosts (`lmemory-auto-global-guardrails`). Do not promote a project-specific rule (with repo names, local paths, or private details) to `global`.
-- Pass `old` only when explicitly replacing an existing rule. Check `readback: verified` (and `experience:` when `lesson` was requested, plus any `host_sync:` notice). If a secondary step failed, report that without resubmitting a saved correction. Never claim future recall on a failed check. Without permission or safe generalization, report the limitation. A standalone lesson is advice only; it cannot replace a rule.
-
-## Workflow
-
-1. Run `route_knowledge.sh status`. If the receipt has `host_action:`, tell the host that line (paste `*_API_KEY` on `90 系统文件/自动化/自进化钥匙.md`, or log in `grok` / official Codex / `claude` once; or the nightly upkeep is skipped / failing — `nightly:` says which, `90 系统文件/自动化/夜间维护.md` says why). Do not print secrets. Then continue the user's question.
-2. Choose one route: `status` for current system state; otherwise `preference`, `correction`, `memory`, `project`, or `search`.
-3. Send one question per lookup and match the query shape to the route. Query current-project requirements and cross-project precedents separately:
-   - **Cross-project precedent / complex workflow (`search`)**: write one short sentence naming the subject, the action, and the evidence you want to verify.
-     - Example: “请找一个此前通过堡垒机和 Jenkins 首次上线的项目，确认如何创建发布任务、给用户授权，以及上线后如何验证发布成功。”
-   - **Past corrections (`correction`) & current-project rules**: keep only the concrete subject (project/module/component/config) plus change or constraint keywords. Do NOT add generic filler such as “之前纠正过哪些要求”, “有哪些规范”, or “当前项目” (it dilutes distinctive nouns or hits project template stubs).
-     - Example: use `案例库 原生下拉列表 AppSelect Logo` instead of `案例库前端页面下拉列表之前纠正过哪些要求？`.
-   - **Exact identifiers**: preserve exact identifiers (project names, build numbers, error codes) verbatim; use the identifier alone for a simple lookup.
-4. Run the router script: `route_knowledge.sh <route> [query]` (Windows: `python3 route_knowledge.py`).
-5. If the receipt has `canonical_match: true`, cite `canonical_source` as the source. Do not substitute the preferences note unless that is the mapped source.
-6. If the receipt has `host_prompt:`, ask the host that sentence and stop. Do not pick a winner among suggestions.
-7. On a miss the receipt carries `recall:` — ranked pages, each with `how`, the best matching line (`(passage L6-L8)` on it names the paragraph that holds the question's words together), and sometimes `answer (generated):`. The generated answer is a precomputed summary of that page, checked against it lexically and by a second model pass; use it to decide, but quote and act from the page itself. Open only the top hit, and only if its `how` / answer does not close the question. When a receipt or memory hint includes `read: lmemory://vault/...` (or `read_resource("lmemory://vault/...")`), call MCP `resources/read` (`read_resource`) directly with that URI (query forms: `?view=lines&start_line=A&end_line=B`, `?view=outline`, `?view=section&section_id=ID&expected_sha256=SHA`) instead of listing folders or reading the full file. `scope_widened: vault` means the route's own page had nothing; say where the answer came from.
-   - After the hits, `associated:` lists up to two pages the vault connects to them (a link, a replacement, the same session, words they share, or being cited together; the `via:` line says which). The question did not name them: read one only when the hits leave part of the question open, and say it came by association. `recall_conflict:` before the hits means two pages disagree; the newer one is listed first. A `recall_note:` that names words the top page does not mention (shown when the confidence is not `high`) means those words of the question are not on that page: unless the page states the answer outright, treat the question as not covered.
-8. The receipt's first line says what the memory has. `memory: direct`: answer from the page and cite it. `memory: related`: no direct answer, only related pages. Answer only if one of the pages below has a sentence that answers the question outright: quote that sentence and its page. If none does, tell the user the memory does not have it. The `recall_note:` naming words the top page does not mention tells you where to look first. `memory: none`: the memory does not have it. Under strict mode (`LMEMORY_STRICT=1`, or `strict|on` in the memory folder's `lmemory-settings.psv`) `related` comes as `memory: none` with the pages named on one `related_pages:` line, not as evidence.
-   `recall: none` means no page in the vault covers the question. Say so plainly; do not guess and do not answer from memory as if it were the vault.
-9. A `knowledge_base:` block lists pages of the user's knowledge base: reference material (articles, clippings, research, documents someone else wrote) in folders declared in `lmemory-kb.txt`, clippings, or pages recognised by how they read (`kb=auto`: a source address, a byline, an article's title and shape; nothing to declare). Cite one as a source with its path and title, never as something the user decided. When the receipt starts with `memory: none`, the user's own memory has nothing on the question: say that first, then what the reference material says, if it answers. `lmemory kb add FOLDER` declares a folder; `lmemory kb mine PAGE` says a page (or folder) taken for reference material is the user's own; `lmemory kb import FILE` turns a PDF, Word or HTML file into a page there (it needs `markitdown`, `pandoc` or `pdftotext` on the machine, except for plain HTML).
-9. Answer and stop when complete. If there is no `canonical_match: true`, no useful `recall:`, `conflict: no`, and `suggestions:` are listed, retry **one** suggested alias. Do not treat a suggestion as a hit until the next receipt says `canonical_match: true`. Report any remaining gap.
-
-## Ask (L3)
-
-At the start of a user utterance that is **starting work**, run:
-
-`python3 $HOME/.agents/skills/lmemory/scripts/ask_product.py ask --query "<user text>"`
-
-If `trigger.ask` is set, ask `prompt` and wait. At most one. After adopt / reject / defer, run `record --file NAME.md --decision …`. `record` does not write `active`. If adopt, do the work; on success run `promote --file NAME.md`. Only `promote` sets `status: active`. Miss / ambiguous / already-asked: continue. Triggers live on the provisional page (`triggers: a; b`) or the vault sidecar; this clone does not ship someone else’s table.
-
-## Secrets
-
-A page named or marked as secret (凭据 / 密钥 / 钥匙 / credential / secret / password, or `secret: true`) shows only its path; never open it to quote it. Key values anywhere print as `<redacted>`. Never ask the host to paste a key into chat or into the vault; keys go in `~/.dsh-lmemory-keys.env`.
-
-## Aliases
-
-The alias table is the host's: `90 系统文件/canonical_sources.psv` in the vault (`canonical_map:` on every receipt says which table is in force). To help a host start one, run `python3 $HOME/.agents/skills/lmemory/scripts/propose_aliases.py` and point them at `90 系统文件/自动化/别名候选.md`; they tick rows, then `--apply` appends only those. Never tick rows for them.
-
-## Boundaries
-
-- The script is read-only. Semantic vault writes need an explicit assignment.
-- Prefer canonical, current, `active` evidence. Use `correction` for `supersedes` conflicts.
-- Skip `Clippings/`, backups, and cold mirrors. If the mapped source is `candidate`, read it. A superseded / retired / rejected page never locks; if a recall hit shows `status=superseded`, prefer the page that replaced it.
-- Do not restart Obsidian or print secrets. Never echo API keys.
-- If `status` prints `host_action:`, tell the host. Do not skip that reminder.
-- A complete `status` result needs no second lookup.
+1. **Status & route**: run `status` first (relay any `host_action:` line; never print secrets), then pick one route (`status|preference|correction|memory|project|search`).
+2. **Query shape**: `correction`/project rules = concrete subject + constraint keywords (no filler); `search` = one short sentence (subject + action + evidence); exact IDs verbatim. Query project rules and cross-project precedents separately.
+3. **Evaluate receipt**:
+   - `canonical_match: true` → cite `canonical_source`. `host_prompt:` → ask user and stop.
+   - `memory: direct` → answer from page & cite. `memory: related` → answer only if a quoted sentence answers outright, else say memory lacks it. `memory: none` / `recall: none` → say so plainly (never guess).
+   - `knowledge_base:` → cite as external source (not user decision). `05 时间日志/会话摘录/` = clues, not rules. `status=superseded` = out of force.
+   - Bounded reads: call MCP `read_resource` on `lmemory://vault/...` (`?view=lines|outline|section`). Retry at most 1 `suggestions:` alias.
+4. **Save lasting rules** (`lmemory_correct`, not `lmemory_learn` alone): `scope: "project"` (`project`, `new`, `when`, optional portable `lesson`) vs `scope: "global"` (cross-project only, omit `project`/`lesson`; host auto-sync defaults off unless `LMEMORY_AUTO_SKILL_SYNC=1`). Pass `old` only on explicit replacement; verify `readback: verified`.
+5. **L3, secrets & aliases**: on starting work run `python3 $HOME/.agents/skills/lmemory/scripts/ask_product.py ask --query "<text>"` (max 1 `trigger.ask`; `record` then `promote` only on success). Never quote secret pages (`<redacted>`; keys live in `~/.dsh-lmemory-keys.env`). Aliases: `propose_aliases.py` (`--apply` only after user ticks rows). Script is read-only; semantic writes require explicit assignment.

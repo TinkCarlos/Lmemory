@@ -69,7 +69,7 @@
 | 变量 / 命令 | 默认值 | 说明 |
 |---|---|---|
 | `LMEMORY_SESSION_REFLECT` | `auto`（`LlmOrLocal`） | 设为 `local` 仅跑本地规则提取，设为 `0`/`off` 关闭对话后反思 |
-| `LMEMORY_AUTO_SKILL_SYNC` | `1`（开启） | 设为 `0`/`off` 关闭自动同步至宿主 Skill 目录 |
+| `LMEMORY_AUTO_SKILL_SYNC` | `0`（关闭） | 设为 `1`/`on` 开启自动同步至宿主 Skill 目录；默认关闭以免自动技能占用常驻上下文 |
 | `LMEMORY_AUTO_SKILL_SYNC_DRAFTS` | `0`（关闭） | 设为 `1` 时连同 `draft` 自动 Skill 一起同步到宿主目录 |
 | `LMEMORY_SKILL_SYNC_DIRS` | 空（自动探测已存在宿主目录） | 显式指定自动同步目标目录列表（路径分隔符分隔） |
 | `LMEMORY_AGY_STOP_MIN_TURNS` / `LMEMORY_AGY_STOP_COOLDOWN_SECS` | `4` / `300` | `agy-hook stop` 普通轮次触发反思的最小新增轮数与冷却秒数 |
