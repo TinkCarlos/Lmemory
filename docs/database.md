@@ -2,6 +2,16 @@
 
 ## 版本记录
 
+- `20261220-install-recovery` · 沿用本地索引与项目状态目录。`control.json` 新增默认关闭的 `enabled`，`view.json` 的 `runtime_gap` 指向待核对的原文行。`codex-pending.json` 保存本项目至多 64 个待核对的会话标识和路径，不存对话正文。后台每次检查至多 4 个旧会话，未完成或读写失败时保留重试机会。单独日封在调用模型前写 `daily_seal_started_at`，用于防止登录时重复提交。
+
+- `20261220-skill-revision` · 已允许记录的本机项目技能读取和采纳可附带 `skill_version` 与 `source_sha256`。沿用原使用记录，不改表，不给旧记录回填版本或任务结果。旧格式内部默认版本仍供编辑使用，不能作为已验证版本归因。
+
+- `20261220-assist-local` · D07 实施说明。沿用 recall-rust-v6 和同一份主库。仅在状态目录下按库和项目建立 assist/v1 的派生数据，不迁移主库。
+  - 本版项目键是规范库摘要前 16 位、斜线和规范项目根 UTF-8 拼接的 SHA-256。取值以本机 assist status 为准。跨库 ID 无效。view.json 仅保存定位引用、任务 ID、阶段、日期、词项摘要和可追溯观察，限 2 MiB。后台全量刷新限近 30 天最多 512 个候选、保留 256 项，增量入口按已发布页更新。被撤销的证据不得继续参与推荐。
+  - events-YYYYMM.jsonl 由当前授权来源派生，按事件标识去重。观察反馈没有实测分组凭据时 policy_version 为空。control.json 和不可变 policies 单独保留。pending.json 表明管理操作需对账，后续变更按 last_op 与 revision 判断结果，audit.jsonl 只记操作和版本等元数据。
+  - 问答卡和技能维护分别记录 answer_cards-inflight.json、skills-inflight.json。技能游标关联请求编号。同一来源的外部结果未知时不自动重新发起。健康页与报告以本轮编号和时间互相核实，沿用历史格式的读兼容。
+
+- `20261220-1404-proactive` · 2026-12-20 14:04 +08:00 · [主动协作与自进化方案](../.talking-us/20261220-1404-Lmemory-主动协作与自进化-开发设计文档.md) · D07 项目查询与派生状态，仅设计，未实施。
 - `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已本地实施并定向验证（无表结构变更，沿用 `recall-rust-v6`，严格零外键、无需迁移，未提交/未部署）：落地 Top-N `files(rel)` 主键点查回盘、写入锁序与文件级 CAS 持久化边界 → 影响 `files`/`docs_meta`/`doc_inputs`/`meta` 只读使用与 `${LMEMORY_STATE_DIR}/locks/` → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
 - `20261215-immediate-rules` · 无需迁移。guardrail 的 when 记录日常问法；memory_facts 与 docs_meta 检查项目身份和状态，复核原页。经验卡为独立 provisional 建议，适用于字段只从通用内容取词；不进入事实召回。
 - `20261214-skill-scope` · 技能沿用 Markdown 存储和版本字段，无需迁移索引或移动项目文件。仅本地。
@@ -110,3 +120,67 @@ REG-35 不改表。当前主题仅在 DeltaSession 中保存上一明确主体�
 3. **文件锁序与磁盘持久化边界（已本地落地）**：
    - 全局锁严格遵循单向层次，禁止反向重入与在持 `vault_lock` 时调 LLM：`外层作业锁 (nightly-<vault_hash16> / import / auto-skill-sync)` → `vault_lock (<vault_hash16>)` → `内层日志锁 (team-<vault_hash16>)`；`cli_nightly`/`cli_daily_evolution` 在入口顶部（模型探测与健康页写入前）即获取非阻塞 `nightly-<v>`。
    - `atomic_write` 已增加进程内 `AtomicU64` 序号 + `create_new(true)` + `sync_all()` + 父目录 `fsync`；新增 `cas_write_file`（拒写 symlink，macOS `renamex_np(RENAME_SWAP)` / Linux glibc `renameat2(RENAME_EXCHANGE)` 核验被换出旧字节 SHA-256，并发外部改动落盘 `0600` `.recovery` / `.recovery2` 保留且如实返回 `restored: bool`；Windows/不支持 FS 回退持锁二次核对 + `rename`）。
+
+---
+
+## D07 项目查询与派生状态
+
+**20261220-1404-proactive · 2026-12-20 14:04 +08:00 · 待实施**。对应 REQ-07 至 REQ-14。现状读自 `src/index.rs:37-53,208-217`、`src/markdown.rs:493-500`、`src/config.rs:94-110` 及本机缓存。保持 `recall-rust-v6`，不增表、不建外键、不做全库回填。
+
+### C. 现库约束与查询计划
+
+2026-12-20，系统 SQLite 3.54.0，以 `sqlite3 -readonly`、`query_only` 和读事务核对真实派生索引。`docs_meta` 4,055 行，`memory_facts` 3,681 行来自 1,096 页。以下取自 `sqlite_master`，仅列参与本轮查询的两表。SQLite 以此取代 SHOW CREATE TABLE。
+
+~~~sql
+CREATE TABLE docs_meta (
+ rid INTEGER PRIMARY KEY, rel TEXT NOT NULL UNIQUE, canon_rel TEXT NOT NULL,
+ tier TEXT NOT NULL, status TEXT NOT NULL, doc_type TEXT NOT NULL, scope TEXT NOT NULL,
+ date TEXT NOT NULL, project TEXT NOT NULL, project_root TEXT NOT NULL, session_id TEXT NOT NULL,
+ title_raw TEXT NOT NULL, how TEXT NOT NULL, name_norm TEXT NOT NULL,
+ kb_kind TEXT NOT NULL, kb_signals TEXT NOT NULL, source_url TEXT NOT NULL, is_undistilled INTEGER NOT NULL
+);
+CREATE TABLE memory_facts (
+ fact_id INTEGER PRIMARY KEY AUTOINCREMENT, project_root TEXT NOT NULL, entity TEXT NOT NULL,
+ slot TEXT NOT NULL, value TEXT NOT NULL, old_value TEXT NOT NULL,
+ supersedes_id INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, confidence TEXT NOT NULL,
+ day TEXT NOT NULL, hm TEXT NOT NULL, rel TEXT NOT NULL, line_no INTEGER NOT NULL,
+ scope TEXT NOT NULL DEFAULT 'project', fact_kind TEXT NOT NULL DEFAULT 'fact',
+ occurrences INTEGER NOT NULL DEFAULT 1, aliases TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_facts_proj ON memory_facts(project_root, status, day DESC);
+CREATE INDEX idx_facts_guardrail ON memory_facts(fact_kind, scope, project_root, status);
+~~~
+
+`rel` 在 docs_meta 唯一，在 memory_facts 不唯一。`fact_id` 仅用于当前索引内确定顺序，不能跨重建引用。业务去重按规范库、项目根、来源页、行号和原文版本，继承会话另按源任务去重。正常增量刷新后重算受影响的派生项。
+
+~~~sql
+SELECT f.rel,f.entity,f.project_root,f.value,f.line_no,d.date,d.title_raw
+FROM memory_facts f JOIN docs_meta d ON d.rel=f.rel
+WHERE f.fact_kind='guardrail' AND f.scope='project'
+  AND f.project_root IN (?1,'') AND f.status='active'
+  AND d.status='active' AND d.doc_type='guardrail' AND d.scope='project';
+~~~
+
+| EXPLAIN QUERY PLAN 实查 | 访问路径 | 限制与方案 |
+|---|---|---|
+| 原 `src/recall.rs:1366` | `SEARCH f USING INDEX idx_facts_guardrail (fact_kind=? AND scope=?)`，按 rel 查 d 的唯一索引，`USE TEMP B-TREE FOR ORDER BY` | 当前符合连接条件 527 条。范围过滤在 Rust 中，不能把 527 当作实际读盘数 |
+| 上述建议 SQL | `SEARCH f USING INDEX idx_facts_guardrail (fact_kind=? AND scope=? AND project_root=? AND status=?)`，`SEARCH d USING INDEX sqlite_autoindex_docs_meta_1 (rel=?)` | 57 条同根、70 条无根，后者中 3 条项目名相同。无根数据仍经 matches_rule 和文件验证。仅对通过的结果按原 slot 长度、日期、fact_id 降序排序，空根不能获得新增个人推断 |
+| 现有近期事实 `src/capture.rs:129` | `SEARCH memory_facts USING INDEX idx_facts_proj (project_root=? AND status=?)`，有临时排序 | 现有优先级不能随意删除。候选视图在后台按项目构建，热路径不得重跑全库 |
+| 候选分页 `day>=?2 ORDER BY day DESC LIMIT ?3` | 同一索引可带 `day>?`，无临时排序 | 不能直接替换原查询。日期缺失、同日多条和纠正优先需要独立处理，未证明等价前保留现有生成逻辑 |
+
+计划来自系统 SQLite，仍需用 Rust 自带 SQLite 重测。上述根路径筛选只适用能保证路径比较等价的平台。Windows 大小写、旧路径别名与无根项目名场景若不能等价，继续走原分支。别名、状态、原页类型、有效期、密钥与软链检查保留，禁止提前 LIMIT 导致有效规则消失。性能验证要分列 SQL 行数、实际回盘页数、解析次数和锁等待。
+
+### 拟议的本地状态
+
+放在 `vault_state_dir(vault)/assist/v1/<project_key>/`。沿用规范路径与库隔离，项目键来自已核对根目录的摘要，摘要只用于分区，不能代替访问校验。目录仅限当前用户，拒绝软链与路径逃逸。控制记录和可重建缓存分开存放，不写入可检索 Markdown，不进入知识库或宿主同步。
+
+| 记录 | 字段及中文含义 | 更新与保留 |
+|---|---|---|
+| `view.json` | `revision` 视图代次、`source_refs` 来源页/行/版本、`task_id` 任务、`stage` 阶段、`checked_at` 核验时间、`candidate_id` 建议、`support/contra` 支持与反例引用 | 每项目一个派生视图，仅保存引用及必要元数据。源页撤销、删除、排除或版本不符立刻拒用，下一轮重建。无可靠身份不归并 |
+| `events-YYYYMM.jsonl` | `event_id` 去重键、`task_id`、`turn_id`、`subject_id`、`subject_version`、`kind`、`observed_at`、`evidence_ref`、`policy_version`、`result`。证据缺失为 unknown | 仅允许的导入路径产生学习事件。按原始任务、源轮次、事项版本、事件种类和证据版本算键，重放只计一次。建议原始学习事件保留 30 天，过期删除或源撤销时重算，禁记原问原答 |
+| `control.json` | `revision`、`active_version` 当前策略、`previous_version` 旧版、`dismissed` 明确停用的逻辑建议 ID、`last_op` 最近一次管理请求与结果 | 明确停用跨重建生效，以项目、任务场景与建议逻辑身份匹配，文案变更不恢复。不可读取时停止派生建议。用户明确要求遗忘时清理相关引用及内容，只在获准范围保留最小排除标记 |
+| `policies/<version>.json` | `parent` 父版、`change` 白名单参数差异、`evaluation_ref` 评估凭据、`approved_scope` 允许范围 | 不可原地改写。不含可执行脚本。先写新版本再原子替换控制指针，保留上版，切换失败沿用旧版 |
+
+**身份与重试。** 任务 ID 取有可信来源的任务标识。无该标识时使用项目、宿主、原始会话和开始轮次的本地稳定键。跨宿主只有同一原任务或明确的续接关系才合并，不能单凭关键词。来源撤销需通过反向引用同步失效，旧快照失效检查优先于读取。因重新索引变化的行号不得复用旧引用。
+
+写入沿用 `auto-skill-sync/导入/夜间作业锁 → vault_lock → 内层日志锁`。同级作业锁不嵌套。模型请求、回放、生成快照在锁外，锁内重查许可和来源版本、去重、短写与原子替换。提议事件只在后台写。新增控制操作以期望 revision 比较后写入，先持久化脱敏意图，再写控制状态，最后补终态。意图失败不切换。终态失败重查 last_op，在未对账前阻止后续切换，禁止盲重试。坏尾行隔离并报告，不推进对应游标。迁移是首次按需生成独立目录，旧二进制忽略，回滚保留用户停用记录。

@@ -132,6 +132,23 @@ def test_import_keeps_asks_and_closing_answers_only_and_redacts(env):
     assert "原来 30 分钟，改成 10 分钟。" in codex_page and "environment_context" not in codex_page
 
 
+def test_native_multi_source_import_excludes_cursor_children_and_is_idempotent(env):
+    _cursor_session(env["cursor"], REPO / "extras" / "claude-code", 2)
+    _codex_session(env["codex"], 2)
+    _claude_session(env["claude"], "aaaa1111-s", 1, title="发版流程")
+    env["env"]["LMEMORY_REDACT"] = "1"
+    receipt = _run(env, "--consent", "--all", "--local", "--agents", "cursor,codex,claude-code")
+    assert receipt["agents"] == {"claude-code": 1, "codex": 1, "cursor": 1}
+    pages = _pages(env)
+    assert len(pages) == receipt["pages"] == 3
+    assert all("subagent prompt" not in p and KEY not in p for p in pages.values())
+    assert any("（09:07）" in p and "生产环境 info" in p and "先看看配置" not in p for p in pages.values())
+    assert any("原来 30 分钟，改成 10 分钟" in p for p in pages.values())
+    assert any("定了：发版只从 main 打 tag。" in p for p in pages.values())
+    assert _run(env, "--all", "--local")["pages"] == 0
+    assert _pages(env) == pages
+
+
 def test_cursor_sessions_import_with_their_own_time_and_project(env):
     project = REPO / "extras" / "claude-code"
     _cursor_session(env["cursor"], project, 2)

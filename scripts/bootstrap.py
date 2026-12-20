@@ -15,8 +15,8 @@ latest release; can also be run from a clone. What it does, in order:
    listed at the end) and start remembering from now on: turns are recorded as they end, on this machine,
    no model. Past sessions are not imported by default; the last line says the one command that brings in the last
    7 days. `--all` does that too (the old default); `--no-import` records nothing (lookup only). `--ask` asks about
-   importing (and claude-mem's memory), distilling and the nightly job; `--import`, `--import-distill` and `--timer`
-   say yes in advance. An upgrade where the host said yes before keeps what is on.
+   importing (and claude-mem's memory), distilling and the nightly job. `--import-distill` authorizes full history
+   and future model processing for the selected sources. A normal upgrade preserves existing consent.
 6. Open the new vault in Obsidian when Obsidian is installed and this runs in a terminal (`--open` forces it,
    `--no-open` never); run by an agent, with no terminal, nothing is opened.
 
@@ -73,13 +73,15 @@ MSG = {
         "lookup_only": "装的是只查询的版本：不导入会话、不装夜间任务，没有任何内容离开这台机器。\n"
         "想让它开始记住你和 agent 定下的事（会先问你、先说清发出多少字），运行：{cmd}",
         "import_ask": "找到 {start} 至 {end} 的 {agents} 会话，共 {sessions} 个会话日、{turns} 轮。导入本机记忆文件夹并开启后续记录？默认保留本地原文，不发给模型。[y/N] ",
-        "distill_ask": "允许 {lane} 提炼最近的会话并开启后续提炼吗？预计 {n} 个会话日，原文约 {chars} 字，另含提示词、工具和上下文。会向模型发送内容。[y/N] ",
+        "distill_ask": "允许后台把所选渠道的历史和后续对话分批发给模型提炼吗？{lane}。历史预计 {n} 个会话日，原文约 {chars} 字，另含提示词、工具和上下文。[y/N] ",
+        "auto_lane": "优先匹配来源工具，允许回退至其他已配置的 CLI 或 API",
         "unknown": "无法估算",
         "import_none": "所选时间范围内未找到可导入的会话。",
         "import_off": "没有导入会话。想导的时候运行：{cmd}",
         "import_done": "导入了 {pages} 页会话摘录（{folder}）{distilled}。",
         "distilled": "，其中 {n} 个会话已提炼出定下来的事",
-        "distilling": "正在提炼（每个会话一次模型调用）…",
+        "distilling": "授权渠道为 {agents}，提炼方式为 {lane}。先本地导入，后台分批向模型发送历史和后续对话，可能消耗模型额度。",
+        "queued": "已启动后台提炼，入队时有 {n} 个会话日待处理。",
         "try": "现在就可以问你的 agent，比如：「{q}」——它会先查这个记忆文件夹，答案带出处页；没有的会直说没有。",
         "mcp": "已把 Lmemory 注册成 {cli} 的 MCP 工具（lmemory_ask）。",
         "mcp_desktop": "已把 Lmemory 加进 Claude Desktop 的 MCP 设置（重启 Claude Desktop 后生效）。",
@@ -151,13 +153,15 @@ MSG = {
         "lookup_only": "Installed for lookup only: no session import, no nightly job, nothing leaves this machine.\n"
         "To have it start remembering what you and your agents decide (it asks first and says how much it sends): {cmd}",
         "import_ask": "Found {sessions} session days ({turns} turns) from {agents}, {start} to {end}. Import locally and enable future capture? Text is kept locally by default, with no model call. [y/N] ",
-        "distill_ask": "Allow {lane} to distill recent sessions and enable future distillation? Estimated session days {n}, about {chars} source characters plus prompts, tools and context sent to the model. [y/N] ",
+        "distill_ask": "Allow background model processing of selected sources' entire history and future conversations? {lane}. Estimated {n} session days, about {chars} source characters plus prompts, tools and context. [y/N] ",
+        "auto_lane": "Prefer the source tool and allow fallback to other configured CLIs or APIs",
         "unknown": "unknown",
         "import_none": "No sessions to import in the selected date range.",
         "import_off": "Sessions were not imported. To import them later: {cmd}",
         "import_done": "Imported {pages} session excerpt pages ({folder}){distilled}.",
         "distilled": "; {n} sessions distilled into what was decided",
-        "distilling": "Distilling (one model call per session) …",
+        "distilling": "Authorized sources {agents}. Model selection {lane}. After local import, background processing of past and future conversations may consume model quota.",
+        "queued": "Started background distillation with {n} session days pending at enqueue time.",
         "try": "Ask your agent now, for example: \"{q}\" — it checks this memory folder first and cites the page; what it "
         "does not hold, it says so.",
         "mcp": "Registered Lmemory as an MCP tool for {cli} (lmemory_ask).",
@@ -426,9 +430,6 @@ def install_windows(vault: Path, dry: bool, timer: bool, lookup_only: bool = Fal
         sample = (ROOT / "skill/lmemory/scripts/canonical_sources.psv").read_bytes()
         table.write_bytes(old if old and old != sample else sample)
     env = {**os.environ, "OBSIDIAN_VAULT": str(vault)}
-    if not lookup_only:
-        subprocess.run([sys.executable, str(ROOT / "extras/host-daily-evolution/resolve.py"), "--sync-health", "--offline"],
-                       env=env, capture_output=True)
     if timer:
         ps = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "scripts/install_windows_task.ps1"),
               "-Vault", str(vault), "-Python", sys.executable]
@@ -438,19 +439,16 @@ def install_windows(vault: Path, dry: bool, timer: bool, lookup_only: bool = Fal
     return 0
 
 
-def model_lane(vault: Path) -> str:
-    """The lane the writer would really use: keys are probed, CLIs must be logged in (resolve.py --status)."""
-    res = subprocess.run([sys.executable, str(ROOT / "extras/host-daily-evolution/resolve.py"), "--status"],
-                         env={**os.environ, "OBSIDIAN_VAULT": str(vault)}, capture_output=True, text=True, timeout=180)
-    try:
-        st = json.loads(res.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return ""
-    if st.get("lane") == "cli-login":
-        return f"{Path(st.get('writer_path') or '').name or st.get('kind')} (CLI)"
-    if st.get("lane") == "api-key":
-        return "API key"
-    return ""
+def preview_nightly_step(vault: Path, step: str) -> dict:
+    """Keep setup probes read-only and separate from session import, even with an older engine."""
+    env = {**os.environ, "OBSIDIAN_VAULT": str(vault), "LMEMORY_NO_QUERY_LOG": "1"}
+    cmd = [sys.executable, str(ROOT / "skill/lmemory/scripts/nightly.py"), "--vault", str(vault),
+           "--dry-run", "--steps", step]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    if res.returncode:
+        print(f"Nightly preview unavailable (exit {res.returncode})", file=sys.stderr)
+        return {}
+    return json.loads(res.stdout)
 
 
 def ask_tty(prompt: str) -> str | None:
@@ -473,34 +471,13 @@ def ask_tty(prompt: str) -> str | None:
         return None
 
 
-def nightly_preview(vault: Path) -> tuple[str, str, int, int]:
-    """(lane kind, CLI name, pages that would be sent, est tokens) — from resolve --status and nightly --dry-run."""
-    env = {**os.environ, "OBSIDIAN_VAULT": str(vault), "LMEMORY_NO_QUERY_LOG": "1"}
-    kind, cli = "", ""
-    res = subprocess.run([sys.executable, str(ROOT / "extras/host-daily-evolution/resolve.py"), "--status"], env=env,
-                         capture_output=True, text=True, timeout=180)
-    try:
-        st = json.loads(res.stdout.strip().splitlines()[-1])
-        if st.get("lane") == "cli-login":
-            kind, cli = st.get("kind") or "other", Path(st.get("writer_path") or "").name
-        elif st.get("lane") == "api-key":
-            kind = "key"
-    except (ValueError, IndexError):
-        pass
-    pages = tokens = 0
-    dry = subprocess.run([sys.executable, str(ROOT / "skill/lmemory/scripts/nightly.py"), "--vault", str(vault),
-                          "--dry-run"], env=env, capture_output=True, text=True, timeout=600)
-    try:
-        tokens = int(json.loads(dry.stdout).get("est_tokens_total") or 0)
-    except ValueError:
-        pass
-    cards = subprocess.run([sys.executable, str(ROOT / "skill/lmemory/scripts/answer_cards.py"), "--vault", str(vault),
-                            "--dry-run"], env=env, capture_output=True, text=True, timeout=600)
-    try:
-        pages = len(json.loads(cards.stdout.strip().splitlines()[-1]).get("would_send_pages") or [])
-    except (ValueError, IndexError):
-        pass
-    return kind, cli, pages, tokens
+def nightly_preview(vault: Path) -> tuple[str, str, int | None, int | None, int | None]:
+    plan = preview_nightly_step(vault, "answer_cards")
+    lane = plan.get("lane", "")
+    cli = lane.split()[1] if lane.startswith("cli ") else ""
+    kind = "key" if lane.startswith("api:") else cli
+    pages = next((s.get("would_send_pages") for s in plan.get("steps", []) if s.get("step") == "answer_cards"), None)
+    return kind, cli, len(pages) if pages is not None else None, plan.get("est_tokens_total"), plan.get("host_cli_max")
 
 
 def decide_timer(args: argparse.Namespace, vault: Path, t: dict) -> tuple[bool, bool]:
@@ -510,16 +487,16 @@ def decide_timer(args: argparse.Namespace, vault: Path, t: dict) -> tuple[bool, 
         return True, True
     if args.no_timer or not args.ask:
         return False, True
-    kind, cli, pages, tokens = nightly_preview(vault)
+    kind, cli, pages, tokens, *quota = nightly_preview(vault)
     lane = t["lane_cli"].format(cli=cli) if kind not in ("", "key") else (t["lane_key"] if kind == "key" else t["lane_none"])
     perm = t.get(f"perm_{kind}", t["perm_other"]) if kind else ""
     sub = ""
     if kind not in ("", "key"):
-        sys.path.insert(0, str(ROOT / "skill/lmemory/scripts"))
-        import llm
-
-        sub = t["sub_note"].format(cli=cli, n=llm.host_cli_max())  # 借订阅：先说清额度、上限、怎么关
-    prompt = (t["prefer_key"] if kind not in ("", "key") else "") + sub + t["ask"].format(lane=lane, perm=perm, pages=pages, tokens=tokens)
+        limit = quota[0] if quota and quota[0] is not None else t["unknown"]
+        sub = t["sub_note"].format(cli=cli, n=limit)
+    prompt = (t["prefer_key"] if kind not in ("", "key") else "") + sub + t["ask"].format(
+        lane=lane, perm=perm, pages=pages if pages is not None else t["unknown"],
+        tokens=tokens if tokens is not None else t["unknown"])
     answer = ask_tty(prompt)
     if answer is None:
         return False, False
@@ -554,7 +531,7 @@ def remembering_already() -> bool:
     return remembering_timer()
 
 
-DISTILL_AT_INSTALL = 8  # 安装时只提炼最近几个会话，免得一装就等十几分钟
+HISTORY_APPS = {"pi", "codex", "antigravity", "cursor", "claude", "opencode", "gemini-cli"}
 
 
 def _rust_lmemory_bin() -> str | None:
@@ -575,9 +552,13 @@ def install_native_engine() -> str | None:
 
 
 def import_options(args: argparse.Namespace, distill: bool = False) -> list[str]:
-    options = ["--all"] if args.all_history else []
+    if not args.history_agents:
+        raise ValueError("No selected app supports conversation history")
+    options = ["--agents", ",".join(args.history_agents)]
+    if distill or args.all_history or (args.ask and not args.import_sessions):
+        options.append("--all")
     if distill:
-        options.extend(["--distill", "--distill-max", str(DISTILL_AT_INSTALL)])
+        options.extend(["--distill", "--queue", "--distill-max", str(args.distill_max), "--cli", args.cli])
     return options
 
 
@@ -590,13 +571,31 @@ def import_receipt(res: subprocess.CompletedProcess) -> dict:
     return data
 
 
-def run_import(vault: Path, *extra: str) -> dict:
+def run_import(engine: str, vault: Path, *extra: str) -> dict:
     env = {**os.environ, "OBSIDIAN_VAULT": str(vault), "LMEMORY_NO_QUERY_LOG": "1"}
-    rust_bin = _rust_lmemory_bin()
-    cmd = ([rust_bin, "--vault", str(vault), "import", *extra]
-           if rust_bin else [sys.executable, str(IMPORT), "--vault", str(vault), *extra])
+    cmd = [engine, "--vault", str(vault), "import", *extra]
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3600)
-    return import_receipt(res)
+    data = import_receipt(res)
+    allowed = {"dry-run"} if "--dry-run" in extra else {"done", "queued"} if "--queue" in extra else {"done"}
+    if data.get("import") not in allowed or data.get("failed_sessions"):
+        raise RuntimeError("Missing or incomplete session import receipt")
+    if data["import"] == "queued" and (type(data.get("pending")) is not int or data["pending"] < 0):
+        raise RuntimeError("Missing queue count")
+    return data
+
+
+def require_queue(engine: str) -> None:
+    # An older binary ignores unknown flags and could send history immediately.
+    help_text = subprocess.run([engine, "--help"], capture_output=True, text=True, timeout=10, check=True).stdout
+    if "--queue" not in help_text or "--worker" not in help_text:
+        raise RuntimeError("This engine lacks background distillation. Update the native engine first.")
+
+
+def start_worker(engine: str, vault: Path) -> None:
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0
+    subprocess.Popen([engine, "--vault", str(vault), "import", "--worker"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=not WINDOWS, creationflags=flags)
 
 
 def previous_consent() -> bool | None:
@@ -614,7 +613,7 @@ def previous_consent() -> bool | None:
     return state["consent"]
 
 
-def consent_from_now() -> bool:
+def consent_from_now(agents: list[str]) -> bool:
     """Initialize once, without overwriting an existing or concurrent revocation."""
     from datetime import datetime, timezone
 
@@ -623,7 +622,7 @@ def consent_from_now() -> bool:
         return known
     path = state_path() / "import.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    content = json.dumps({"consent": True, "distill": False, "overlap": "link", "exclude_roots": [],
+    content = json.dumps({"consent": True, "distill": False, "agents": agents, "overlap": "link", "exclude_roots": [],
                           "past_imported": False, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}).encode()
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp.write(content)
@@ -643,21 +642,22 @@ def decide_import(args: argparse.Namespace, vault: Path, t: dict, lane_kind: str
         return False, False, False
     if not (args.ask or args.import_sessions or args.import_distill):
         return False, False, False  # 默认：不导入以前的会话，只从现在起记（main 里记下同意、接上钩子）
-    preview = run_import(vault, "--dry-run", *import_options(args))
+    if args.import_sessions or args.import_distill:
+        # Explicit consent applies to future sessions even when there is no history or model today.
+        return True, args.import_distill, False
+    preview = run_import(args.engine, vault, "--dry-run", "--consent", *import_options(args))
     if not preview.get("pages"):
         print(t["import_none"])
-        return False, False, False
-    if args.import_sessions or args.import_distill:
-        return True, bool(args.import_distill and lane_kind), False
     answer = ask_tty(t["import_ask"].format(start=preview["from"], end=preview["through"],
                                             sessions=preview["sessions"], turns=preview["turns"],
-                                            agents=" / ".join(preview.get("agents") or [])))
+                                            agents=" / ".join(args.history_agents)))
     if answer is None or answer.strip().lower() not in {"y", "yes", "是", "好", "导"}:
         return False, False, True
-    if not lane_kind:
+    if not lane_kind and args.cli == "auto":
         return True, False, False
-    est = run_import(vault, "--dry-run", *import_options(args, True))
-    lane = "your API key" if lane_kind == "key" else lane_kind
+    est = run_import(args.engine, vault, "--dry-run", "--consent", *import_options(args),
+                     "--distill", "--distill-max", "0", "--cli", args.cli)
+    lane = t["auto_lane"] if args.cli == "auto" else args.cli
     answer = ask_tty(t["distill_ask"].format(lane=lane, n=est.get("estimated_sessions", t["unknown"]),
                                              chars=est.get("chars", t["unknown"])))
     return True, bool(answer and answer.strip().lower() in {"y", "yes", "是", "好"}), False
@@ -679,6 +679,8 @@ def offer_claude_mem(args: argparse.Namespace, vault: Path, t: dict, distill: bo
     if args.no_import or os.environ.get("LMEMORY_NO_IMPORT") == "1":
         return {}
     if not (args.ask or args.import_sessions or args.import_distill):
+        return {}
+    if "claude-code" not in args.history_agents:
         return {}
     preview = run_claude_mem(vault, "--dry-run")
     if preview.get("claude_mem") == "missing":
@@ -1551,18 +1553,23 @@ def main() -> int:
                     help="lookup only: no session import, nightly job, plugin, hooks or Cursor rules; connects only --apps")
     ap.add_argument("--apps", default=None,
                     help="comma-separated apps to connect (claude, codex, cursor, claude-desktop, vscode, copilot-cli, "
-                         "gemini-cli, kiro, zed, cline, pi); default: every one installed, none with --minimal")
+                         "gemini-cli, kiro, zed, cline, pi, opencode, antigravity). OpenCode and Antigravity import "
+                         "history only. Also restricts history and model consent to the selected sources.")
     ap.add_argument("--import", dest="import_sessions", action="store_true",
                     help="import the last 7 days of agent sessions, and claude-mem's memory if present, without asking (local only)")
-    ap.add_argument("--import-distill", action="store_true", help="import, and have the model lane distill the latest sessions")
+    ap.add_argument("--import-distill", action="store_true",
+                    help="authorize local import and background model processing of selected sources' full history and future conversations")
+    ap.add_argument("--distill-max", type=int, default=10,
+                    help="session days per background batch (0 = unlimited, default 10)")
+    ap.add_argument("--cli", default="auto", help="auto (allow fallback), pi, agy, codex, claude, grok or api:NAME_API_KEY")
     ap.add_argument("--no-import", action="store_true", help="do not record sessions at all (lookup only), and do not ask")
     ap.add_argument("--all", action="store_true",
                     help="everything the install can do without a model: also import the last 7 days of sessions and "
                          "claude-mem's memory (the old default)")
     ap.add_argument("--all-history", action="store_true",
-                    help="when importing sessions, import all available history (not just the last 7 days)")
+                    help="import all available history locally (also implied by --import-distill)")
     ap.add_argument("--ask", action="store_true",
-                    help="ask before importing sessions, and about distilling and the nightly job (default: import locally without asking, no model, no nightly job)")
+                    help="ask separately about full history, model processing and the nightly job")
     ap.add_argument("--backfill-pi", action="store_true",
                     help="opt in to the Pi-only pilot: backfill the last 7 days into an existing vault, locally")
     ap.add_argument("--dry-run", action="store_true")
@@ -1571,6 +1578,10 @@ def main() -> int:
     ap.add_argument("--connect", default="", metavar="APP",
                     help="only connect this app's MCP settings (e.g. claude-desktop, after quitting it), then stop")
     args = ap.parse_args()
+    if not 0 <= args.distill_max <= 2**53 - 1:
+        ap.error("--distill-max requires a nonnegative safe integer")
+    if not re.fullmatch(r"auto|pi|agy|antigravity|codex|claude|grok|api:[A-Z][A-Z0-9_]*_API_KEY", args.cli):
+        ap.error("Invalid --cli selector. Pass the provider variable name, never a key value.")
     if args.backfill_pi:
         if (args.unregister_mcp or args.remove_global_rules or args.connect or args.timer or args.apps is not None or args.ask or args.all
                 or args.all_history or args.import_sessions or args.import_distill or args.minimal or args.no_import
@@ -1645,15 +1656,26 @@ def main() -> int:
         elif app_config(app) is None:
             print(f"{app['name']} is not installed here (no {app['dir']()}).")
         return 0 if ok or args.dry_run else 1
-    apps = {a.strip() for a in args.apps.split(",") if a.strip()} if args.apps is not None else (set() if args.minimal else None)
-    if args.all:
+    aliases = {"claude-code": "claude", "claude_code": "claude", "agy": "antigravity", "gemini": "gemini-cli",
+               "gemini_cli": "gemini-cli", "open-code": "opencode"}
+    apps = set() if args.minimal else None
+    if args.apps is not None:
+        names = (a.strip().lower() for a in args.apps.split(","))
+        apps = {aliases.get(a, a) for a in names if a}
+    sources = HISTORY_APPS if apps is None else HISTORY_APPS.intersection(apps)
+    args.history_agents = sorted("claude-code" if a == "claude" else a for a in sources)
+    if args.all or (args.all_history and not args.ask):
         args.import_sessions = True
+    if apps is not None and "cursor" not in apps:
+        os.environ["LMEMORY_NO_CURSOR_RULES"] = "1"
     if args.minimal:
         args.no_import, args.no_timer, args.ask = True, True, False
         args.timer = False
-        if apps is not None and "cursor" not in apps:
-            os.environ["LMEMORY_NO_CURSOR_RULES"] = "1"
         os.environ["LMEMORY_NO_PLUGIN"] = "1"
+    if not args.history_agents:
+        if (args.import_distill or args.import_sessions) and not args.no_import and os.environ.get("LMEMORY_NO_IMPORT") != "1":
+            ap.error("--apps has no supported conversation history source")
+        args.no_import = True
     from lmemory_home import vault_file
     shared = args.shared or host.requested()
     default = host.PI_VAULT if shared else default_vault(lang)
@@ -1672,6 +1694,9 @@ def main() -> int:
     engine = "lmemory" if args.dry_run else install_native_engine()
     if not engine:
         return 1
+    args.engine = engine
+    if import_enabled and args.import_distill and not args.dry_run:
+        require_queue(engine)
     os.environ["LMEMORY_VAULT"] = os.environ["OBSIDIAN_VAULT"] = str(vault)
     os.environ.pop("LMEMORY_ZONES", None)  # 安装使用目标库自己的映射，查询才允许显式覆盖
     state = vault_state(vault)
@@ -1706,9 +1731,14 @@ def main() -> int:
             register_hooks(t, True, apps)
         print("  nightly job: " + ("yes (--timer)" if args.timer else "no (--no-timer)" if args.no_timer
                                    else "asks first (--ask)" if args.ask else "no (--ask to be asked)"))
-        print("  session import: " + ("no (--no-import)" if args.no_import else "last 7 days (--import / --all)" if args.import_sessions
-                                      else "asks first (--ask)" if args.ask else "none from the past; turns recorded from now on, "
-                                      "local only, no model (--all also imports the last 7 days)"))
+        print("  session import: " + ("disabled" if not import_enabled
+                                      else f"all history, queued model processing via {args.cli}, batch {args.distill_max}" if args.import_distill
+                                      else "all history locally" if args.all_history and args.import_sessions
+                                      else "last 7 days (--import / --all)" if args.import_sessions
+                                      else "asks first (--ask)" if args.ask else "keep existing consent" if consent is not None
+                                      else "none from the past, local capture from now on"))
+        if import_enabled:
+            print("  history sources: " + ", ".join(args.history_agents))
         print("  open in Obsidian: " + ("no (--no-open)" if args.no_open else "yes (--open)" if args.open and state == "new"
                                         else "only if run from a terminal and Obsidian is installed" if state == "new"
                                         else "no (existing vault)"))
@@ -1735,12 +1765,16 @@ def main() -> int:
     elif args.ask:
         cmd = f"{'python' if WINDOWS else 'python3'} \"{ROOT / 'scripts' / 'bootstrap.py'}\" --timer --vault \"{vault}\""
         print((t["timer_off"] if asked else t["timer_skip_noninteractive"]).format(cmd=cmd))
-    lane = "" if args.minimal else model_lane(vault)
+    lane = "" if args.minimal else preview_nightly_step(vault, "checkup").get("lane", "")
+    if lane == "none":
+        lane = ""
     if not args.minimal:
         keys = os.environ.get("LMEMORY_KEYS_ENV") or str(Path.home() / ".dsh-lmemory-keys.env")
         print(f"{t['model_ok']}: {lane}" if lane else t["model_none"].format(keys=keys))
     lane_kind = "" if not lane else ("key" if lane == "API key" else lane.split(" ")[0])
     do_import, do_distill, tell_later = decide_import(args, vault, t, lane_kind)
+    if do_distill and not args.import_distill:
+        require_queue(engine)
     if required_hooks and not (do_import or capture_only or consent is True):
         raise ValueError("Cannot switch the vault without updating existing capture hooks")
     mcp = register_mcp(t, False, apps, not args.minimal, vault, client, previous)
@@ -1749,8 +1783,11 @@ def main() -> int:
     if do_import:
         extra = ["--consent", *import_options(args, do_distill)]
         if do_distill:
-            print(t["distilling"])
-        imported = run_import(vault, *extra)
+            print(t["distilling"].format(agents=", ".join(args.history_agents),
+                                         lane=t["auto_lane"] if args.cli == "auto" else args.cli))
+        else:
+            extra.append("--local")
+        imported = run_import(engine, vault, *extra)
         hooked = register_hooks(t, False, apps, vault, previous) if capture_consented() else []
         n = imported.get("distilled") or 0
         if imported.get("pages"):
@@ -1764,7 +1801,7 @@ def main() -> int:
                                      revoke=f'{py} "{IMPORT}" --revoke',
                                      ledger=zones.real(vault, "90 系统文件/自动化/记忆变更记录.md")))
     elif capture_only:
-        if not consent_from_now():
+        if not consent_from_now(args.history_agents):
             raise RuntimeError("Capture consent was revoked during setup")
         hooked = register_hooks(t, False, apps, vault, previous)
         py = "python" if WINDOWS else "python3"
@@ -1788,6 +1825,10 @@ def main() -> int:
     HOST_WRITES.clear()
     if not args.minimal:
         set_lamp(vault, timer or remembering_timer())
+    if do_distill and imported.get("import") == "queued" and imported["pending"] > 0:
+        start_worker(engine, vault)
+        print(t["queued"].format(n=imported["pending"]))
+        imported["worker"] = "started"
     if args.minimal:
         print(t["minimal"].format(apps=", ".join(mcp) or "-"))
     elif not (timer or do_import or args.ask or remembering_already()):
@@ -1811,6 +1852,7 @@ def main() -> int:
             print(t["obsidian_skip"].format(vault=vault))
     print(json.dumps({"vault": str(vault), "lang": lang, "state": state, "added": len(added), "model": lane or None,
                       "timer": timer, "imported": imported.get("pages", 0), "distilled": imported.get("distilled", 0),
+                      "history_model": args.cli if do_distill else None, "import_result": imported,
                       "claude_mem": cmem.get("observations", 0),
                       "mcp": mcp, "hooks": hooked, "claude_desktop_extension": DESKTOP_DEFERRED.get("mcpb")},
                      ensure_ascii=False))

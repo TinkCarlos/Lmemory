@@ -7,7 +7,10 @@
   <key>ProgramArguments</key>
   <array>
     <string>__RUN_SH__</string>
+    <string>--if-due</string>
   </array>
+  <key>RunAtLoad</key>
+  <true/>
   <key>StartCalendarInterval</key>
   <dict>
     <key>Hour</key>

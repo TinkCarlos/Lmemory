@@ -132,7 +132,7 @@ pub(crate) fn model_source_allowed(rel: &str, meta: &BTreeMap<String, String>, a
     { return false; }
     let session = rel.starts_with("05 时间日志/会话摘录/") || field("type") == "session-excerpt";
     let sid = field("session");
-    (!session || allow_sessions) && (sid.is_empty() || !crate::capture::session_opted_out(field("agent"), sid))
+    (!session || (allow_sessions && crate::import::agent_allowed(field("agent")))) && (sid.is_empty() || !crate::capture::session_opted_out(field("agent"), sid))
 }
 
 pub(crate) fn page_scope(canon_rel: &str, meta: &BTreeMap<String, String>) -> String {

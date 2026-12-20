@@ -53,6 +53,7 @@ pub struct ConflictInfo {
     pub older_day: String,
     pub sure: bool,
     pub reorder: bool,
+    pub reason: &'static str,
 }
 
 pub fn weight_of(kind: &str) -> f64 {
@@ -73,6 +74,8 @@ pub fn resolve_name(con: &Connection, key: &str) -> Option<String> {
     con.query_row("SELECT rel FROM names WHERE key = ?1 ORDER BY length(rel) ASC, rel ASC LIMIT 1", params![nk], |r| r.get(0)).ok()
 }
 
+// Historical link inventory for checkup and the viewer, including broken or
+// superseded sources. Never use this inventory to adjudicate a retrieval result.
 pub fn supersede_sides(con: &Connection, vault: &Path, rel: &str) -> (Vec<String>, Vec<String>) {
     let (mut replaces, mut replaced_by) = (Vec::new(), Vec::new());
     let collect_targets = |meta: &BTreeMap<String, String>, keys: &[&str], dst: &mut Vec<String>| {
@@ -110,6 +113,157 @@ pub fn supersede_sides(con: &Connection, vault: &Path, rel: &str) -> (Vec<String
         }
     }
     (replaces, replaced_by)
+}
+
+type Meta = BTreeMap<String, String>;
+
+fn same_scope(a: &Meta, b: &Meta) -> bool {
+    fn field<'a>(m: &'a Meta, k: &str) -> &'a str { m.get(k).map_or("",String::as_str) }
+    let (root, other) = (field(a,"project_root"), field(b,"project_root"));
+    (root == other || (cfg!(windows) && root.eq_ignore_ascii_case(other)))
+        && (!root.is_empty() || field(a,"project").eq_ignore_ascii_case(field(b,"project")))
+        && (field(a,"scope") != "project" || !root.is_empty() || !field(a,"project").is_empty())
+        && ["scope", "condition", "conditions", "applies_to"].iter().all(|k| a.get(*k) == b.get(*k))
+}
+
+#[derive(Debug)]
+pub(crate) struct DecisionSource {
+    pub(crate) meta: Meta,
+    pub(crate) raw: String,
+    body_start: usize,
+    line_changes: HashSet<String>,
+}
+
+type Sides = (Vec<String>, Vec<String>);
+
+// One retrieval snapshot owns these checks, including misses. A later request
+// always reads the source again, even when the SQLite refresh is on cooldown.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Relations {
+    sources: std::cell::RefCell<HashMap<String, Option<std::rc::Rc<DecisionSource>>>>,
+    sides: std::cell::RefCell<HashMap<String, Option<Sides>>>,
+    names: std::cell::RefCell<HashMap<String, Option<String>>>,
+}
+
+pub(crate) fn inline_change(line: &str) -> bool {
+    let s = line.trim_start();
+    s.starts_with("- ⚠ 已改") || s.starts_with("- ⚠ changed")
+}
+
+fn decision_source(vault: &Path, rel: &str) -> Option<DecisionSource> {
+    let path = crate::zones::normalize_inside_vault(vault, rel).ok()?;
+    if fs::metadata(&path).ok()?.len() > 2_097_152 { return None; }
+    let raw = fs::read_to_string(path).ok()?;
+    let (mut meta, body) = crate::markdown::split_frontmatter(&raw);
+    let canon = crate::zones::canon(vault, rel);
+    let status = meta.get("status").map_or("", String::as_str);
+    if crate::redact::is_outbound_secret_page(&canon, &meta)
+        || !crate::kb::classify_page(vault,&crate::kb::read_kb_config(vault).ok()?,crate::kb::kb_auto_on(vault),rel,&canon,&meta,body).0.is_empty()
+        || canon.starts_with("02 经验与方法/经验卡/") || canon.starts_with("02 经验与方法/技能/")
+        || (status != "superseded" && (!crate::markdown::in_force(&meta, &crate::ops::effective_today().to_string())
+            || status == "generated" || (meta.get("type").is_some_and(|t| t == "guardrail") && status != "active")))
+    { return None; }
+    let scope = crate::markdown::page_scope(&canon, &meta);
+    meta.insert("scope".into(), scope);
+    let line_changes = body.lines().filter(|s| inline_change(s))
+        .filter_map(|s| crate::markdown::extract_wikilinks(s).pop())
+        .map(|s| format!("{}.md",s.trim_end_matches(".md"))).collect();
+    Some(DecisionSource { meta, body_start: raw.len()-body.len(), raw, line_changes })
+}
+
+// The index folds punctuation and stores both directions under the same edge kind.
+// Re-read the actual field and require one unambiguous target before following it.
+fn unique_target(con: &Connection, link: &str) -> Option<String> {
+    let mut st = con.prepare_cached("SELECT DISTINCT n.rel,d.title_raw FROM names n JOIN docs_meta d USING(rel) WHERE n.key=?1 LIMIT 2").ok()?;
+    let mut rows = st.query([compact_norm(link)]).ok()?;
+    let row = rows.next().ok()??;
+    let rel: String = row.get(0).ok()?;
+    let title: String = row.get(1).ok()?;
+    if rows.next().ok()?.is_some() { return None; }
+    let path = rel.trim_end_matches(".md");
+    if link != title && link.trim_end_matches(".md") != path
+        && link.trim_end_matches(".md") != path.rsplit('/').next()? { return None; }
+    Some(rel)
+}
+
+impl Relations {
+    pub(crate) fn source(&self, vault: &Path, rel: &str) -> Option<std::rc::Rc<DecisionSource>> {
+        self.sources.borrow_mut().entry(rel.to_owned())
+            .or_insert_with(|| decision_source(vault,rel).map(std::rc::Rc::new)).clone()
+    }
+
+    fn targets(&self, con: &Connection, meta: &Meta, keys: &[&str]) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for value in keys.iter().filter_map(|k| meta.get(*k)) {
+            for part in value.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let mut links = crate::markdown::extract_wikilinks(part);
+                if links.is_empty() { links.push(part.to_owned()); }
+                for link in links {
+                    let rel = self.names.borrow_mut().entry(link.clone()).or_insert_with(|| unique_target(con,&link)).clone()?;
+                    if !out.contains(&rel) { out.push(rel); }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn checked_sides(&self, con: &Connection, vault: &Path, rel: &str) -> Option<Sides> {
+        if let Some(sides) = self.sides.borrow().get(rel) { return sides.clone(); }
+        let sides = self.check(con,vault,rel);
+        self.sides.borrow_mut().insert(rel.to_owned(),sides.clone());
+        sides
+    }
+
+    fn check(&self, con: &Connection, vault: &Path, rel: &str) -> Option<Sides> {
+        const OLD: &[&str] = &["supersedes", "replaces"];
+        const NEW: &[&str] = &["superseded_by", "replaced_by"];
+        let source = self.source(vault,rel)?;
+        let mut old = self.targets(con,&source.meta,OLD)?;
+        let mut new = self.targets(con,&source.meta,NEW)?;
+        for target in old.iter().chain(&new) {
+            if target == rel || !same_scope(&source.meta,&self.source(vault,target)?.meta) { return None; }
+        }
+        let mut st = con.prepare_cached("SELECT DISTINCT e.rel FROM names n INDEXED BY idx_names_rel
+            CROSS JOIN edges e INDEXED BY idx_edges_kind_key
+            WHERE n.rel=?1 AND e.kind='supersedes' AND e.key=n.key AND e.rel<>?1").ok()?;
+        let rows = st.query_map([rel], |row| row.get::<_,String>(0)).ok()?;
+        for row in rows {
+            let other = row.ok()?;
+            let Some(peer) = self.source(vault,&other) else { continue; };
+            if !same_scope(&source.meta,&peer.meta) { continue; }
+            for (keys, dest) in [(OLD,&mut new), (NEW,&mut old)] {
+                if !dest.contains(&other) && self.targets(con,&peer.meta,keys)?.iter().any(|r| r == rel) { dest.push(other.clone()); }
+            }
+        }
+        // The writer also puts a supersedes link on a correction of just one
+        // line. The original page remains authoritative for every other line.
+        old.retain(|r| self.source(vault,r).is_some_and(|s| !s.line_changes.contains(rel)));
+        new.retain(|r| !source.line_changes.contains(r));
+        Some((old,new))
+    }
+
+    pub(crate) fn verified_sides(&self, con: &Connection, vault: &Path, rel: &str) -> Sides {
+        self.checked_sides(con,vault,rel).unwrap_or_default()
+    }
+
+    pub(crate) fn replacement_head(&self, con: &Connection, vault: &Path, rel: &str) -> Option<String> {
+        let mut seen = HashSet::new();
+        let mut cur = rel.to_owned();
+        for _ in 0..32 {
+            if !seen.insert(cur.clone()) { return None; }
+            let (_, mut next) = self.checked_sides(con,vault,&cur)?;
+            match next.len() {
+                0 if cur != rel && self.source(vault,&cur)?.meta.get("status").is_none_or(|s| s != "superseded") => return Some(cur),
+                1 => cur = next.pop()?,
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn replacement_head(con: &Connection, vault: &Path, rel: &str) -> Option<String> {
+    Relations::default().replacement_head(con,vault,rel)
 }
 
 pub fn spread(con: &Connection, seeds: &[(String, f64)], exclude: &HashSet<String>, scope_prefix: &str, limit: usize) -> Vec<AssocHit> {
@@ -279,56 +433,114 @@ fn distinctive_subject_tokens(body: &str) -> HashSet<String> {
     out
 }
 
-fn links_target(con: &Connection, text: &str, target_rel: &str) -> bool {
-    let target_stem = Path::new(target_rel).file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    crate::markdown::extract_wikilinks(text).into_iter().any(|lk| {
-        resolve_name(con, &lk).as_deref() == Some(target_rel)
-            || (!target_stem.is_empty() && Path::new(&lk).file_stem().and_then(|s| s.to_str()) == Some(target_stem))
+// A change verb alone can describe an unrelated task. A text-only replacement
+// needs the same named subject and an explicit old → new statement.
+fn explicit_change(old: &str, new: &str) -> bool {
+    static SWITCH: Lazy<Regex> = Lazy::new(|| Regex::new(
+        r"(?i)^(?:we\s+)?(?:switched|changed|moved)\s+from\s+(.{2,80}?)\s+to\s+(.{2,80})$"
+    ).unwrap());
+    let subject = |s: &str| crate::markdown::first_heading(s).to_lowercase();
+    let topic = subject(old);
+    if topic.is_empty() || topic != subject(new).split([',','，']).next().unwrap_or_default().trim() { return false; }
+    let peer = settled_clauses(old);
+    settled_clauses(new).iter().any(|line| {
+        if REJECT_WORDING_RE.is_match(line) || PENDING_WORDING_RE.is_match(line) || line.ends_with('?') { return false; }
+        let Some(c) = SWITCH.captures(line).or_else(|| WORDING_CHANGE_RE.captures(line)) else { return false; };
+        let (from, to) = (c[1].trim(), c[2].trim().trim_end_matches('.'));
+        from != to && !agrees_with_wording_change(from,to,&peer) && peer.iter().any(|s| !s.starts_with('#')
+            && s.contains(from) && !s.contains(to) && !REJECT_WORDING_RE.is_match(s) && !PAST_WORDING_RE.is_match(s))
     })
 }
 
-pub fn resolve_top_conflict(
+#[cfg(test)]
+fn resolve_top_conflict(
     vault: &Path, con: &Connection, hits: &mut [(String, String, String, String, f64)], strong_counts: (usize, usize),
 ) -> Option<ConflictInfo> {
+    resolve_evidence_conflict(vault,con,hits,strong_counts,&Relations::default(),|_,_| true)
+}
+
+pub(crate) fn resolve_evidence_conflict(
+    vault: &Path, con: &Connection, hits: &mut [(String, String, String, String, f64)], strong_counts: (usize, usize),
+    relations: &Relations, visible: impl Fn(usize,&crate::markdown::ExtractedFact)->bool,
+) -> Option<ConflictInfo> {
     if !crate::config::env_flag_on("LMEMORY_CONFLICT", true) || hits.len() < 2 { return None; }
-    let (rel0, tier0, status0, day0, sc0) = hits[0].clone();
-    let (rel1, tier1, status1, day1, sc1) = hits[1].clone();
-    if day0.len() != 10 || day1.len() != 10 || sc1 * 2.2 < sc0 || day0 == day1
-        || tier0 == "dead" || tier1 == "dead" || (tier0 == "log" && tier1 == "log")
-        || crate::markdown::DEAD_STATUSES.contains(&status0.as_str())
-        || crate::markdown::DEAD_STATUSES.contains(&status1.as_str())
-    { return None; }
-    let (newer_rel, older_rel, newer_strong, older_strong) = if day1 > day0 {
-        (&rel1, &rel0, strong_counts.1, strong_counts.0)
-    } else {
-        (&rel0, &rel1, strong_counts.0, strong_counts.1)
+    let mut edges = Vec::new();
+    let mut alternatives = Vec::new();
+    let mut related_rule = false;
+    let mut pages = Vec::new();
+    for (i, (rel,tier,status,_,_)) in hits.iter().enumerate() {
+        if tier == "dead" || crate::markdown::DEAD_STATUSES.contains(&status.as_str()) { continue; }
+        let Some(source) = relations.source(vault,rel) else { continue; };
+        let meta = &source.meta;
+        if meta.get("status").is_some_and(|s| s != status) { continue; }
+        let canon = crate::zones::canon(vault,rel);
+        let mut facts = if meta.get("type").is_some_and(|s| s == "guardrail") || source.raw.contains("lmemory-item:") {
+            crate::markdown::extract_facts_from_page(rel,&canon,meta,&source.raw,tier,status)
+        } else { Vec::new() };
+        facts.retain(|f| !f.slot.is_empty() && visible(i,f));
+        pages.push((i,source,facts,None));
+    }
+    if pages.iter().any(|p| ["supersedes","superseded_by","replaces","replaced_by"].iter().any(|k| p.1.meta.contains_key(*k))) {
+        for (i,_,_,head) in &mut pages { *head = relations.replacement_head(con,vault,&hits[*i].0); }
+    }
+    for (idx, (a,l,afacts,anext)) in pages.iter().enumerate() {
+        for (b,r,bfacts,bnext) in &pages[idx+1..] {
+            let (a,b) = (*a,*b);
+            if l.line_changes.contains(&hits[b].0) || r.line_changes.contains(&hits[a].0) { continue; }
+            let (left,right) = (&l.meta,&r.meta);
+            let (abody,bbody) = (&l.raw[l.body_start..],&r.raw[r.body_start..]);
+            // Current, applicable guardrails may rank ahead of an ordinary log.
+            // This preference has no bearing on whether either page is obsolete.
+            if (a,b) == (0,1) && strong_counts.0 >= 2 && strong_counts.1 >= 2
+                && hits[a].1 == "log" && hits[b].1 == "rule" && hits[b].2 == "active"
+                && left.get("project_root") == right.get("project_root") && left.get("project") == right.get("project")
+                && right.get("scope").is_some_and(|s| s == "project")
+                && distinctive_subject_tokens(abody).intersection(&distinctive_subject_tokens(bbody)).take(2).count() == 2 {
+                related_rule = true;
+            }
+            if !same_scope(left,right) { continue; }
+            if anext.as_ref() == Some(&hits[b].0) { edges.push((a,b)); continue; }
+            if bnext.as_ref() == Some(&hits[a].0) { edges.push((b,a)); continue; }
+            for af in afacts {
+                for bf in bfacts {
+                    if af.entity != bf.entity || af.scope != bf.scope || af.fact_kind != bf.fact_kind
+                        || af.value == bf.value { continue; }
+                    let keyed = af.fact_kind != "guardrail" && !af.entity.is_empty() && af.slot == bf.slot
+                        && left.get("when") == right.get("when");
+                    if !keyed && af.fact_kind != "guardrail" { continue; }
+                    if !af.old_value.is_empty() && af.old_value == bf.value { edges.push((b,a)); }
+                    if !bf.old_value.is_empty() && bf.old_value == af.value { edges.push((a,b)); }
+                    if keyed { alternatives.push((a,b)); }
+                }
+            }
+            if hits[a].1 == "rule" && hits[b].1 == "rule" {
+                if explicit_change(abody,bbody) { edges.push((a,b)); }
+                if explicit_change(bbody,abody) { edges.push((b,a)); }
+            }
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let terminal = |mut from: usize| {
+        for _ in 0..hits.len() {
+            let mut next = edges.iter().filter(|(src,_)| *src == from);
+            let Some(&(_,target)) = next.next() else { return Some(from); };
+            if next.next().is_some() { return None; }
+            from = target;
+        }
+        None
     };
-    let (Ok(nt), Ok(ot)) = (fs::read_to_string(vault.join(newer_rel)), fs::read_to_string(vault.join(older_rel))) else {
-        return None;
+    let unresolved = alternatives.iter().chain(&edges).find(|&&(a,b)| terminal(a).is_none() || terminal(a) != terminal(b));
+    let (a,b,reason) = if let Some(&(a,b)) = unresolved { (a,b,"unresolved") }
+        else if let Some(&(from,_)) = edges.first() { (from,terminal(from)?,"explicit_replacement") }
+        else if related_rule { (0,1,"applicable_rule") } else { return None; };
+    let info = ConflictInfo {
+        newer: hits[b].0.clone(), newer_day: hits[b].3.clone(),
+        older: hits[a].0.clone(), older_day: hits[a].3.clone(),
+        sure: reason == "explicit_replacement", reorder: reason != "unresolved" && b > a, reason,
     };
-    let (_, nb) = crate::markdown::split_frontmatter(&nt);
-    let (_, ob) = crate::markdown::split_frontmatter(&ot);
-    let (sup_rep, _) = supersede_sides(con, vault, newer_rel);
-    let explicit_rel = sup_rep.iter().any(|r| r == older_rel)
-        || links_target(con, &nt, older_rel)
-        || links_target(con, &ot, newer_rel);
-    if !explicit_rel {
-        if newer_strong == 0 && older_strong >= 2 { return None; }
-        let ntoks = distinctive_subject_tokens(nb);
-        let otoks = distinctive_subject_tokens(ob);
-        if ntoks.intersection(&otoks).count() < 2 { return None; }
-    }
-    let renames: Vec<_> = nb.lines().flat_map(|l| WORDING_CHANGE_RE.captures_iter(l).map(|c| (c[1].to_string(), c[2].to_string()))).collect();
-    if !renames.is_empty() {
-        let peer = settled_clauses(ob);
-        if renames.iter().all(|(o, n)| agrees_with_wording_change(o, n, &peer)) { return None; }
-    }
-    if day1 > day0 {
-        hits.swap(0, 1);
-        Some(ConflictInfo { newer: rel1, newer_day: day1, older: rel0, older_day: day0, sure: true, reorder: true })
-    } else {
-        Some(ConflictInfo { newer: rel0, newer_day: day0, older: rel1, older_day: day1, sure: true, reorder: false })
-    }
+    if info.reorder { hits.swap(a,b); }
+    Some(info)
 }
 
 pub fn reinforce_cocite(vault: &Path, pages: &[String], delta: f64) {

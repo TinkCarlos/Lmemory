@@ -4,6 +4,14 @@
 
 ---
 
+## 历史提炼与生效依据
+
+首次安装在用户选择模型后按[安装指南](INSTALL.zh.md)建立后台队列。状态目录按记忆库隔离，队列只保留任务、来源定位标识和版本摘要。来源内容变化、会话排除、权限撤销和未决回执都会阻止自动发送。已确认的分段先保存，后续从已核实的轮次继续。
+
+- 决定和规则必须能回到本段对应的用户原话。助手对事实的陈述单独标明来源。审查结论、示例、提议和疑问不能直接变成人工纠正。成功段还会用本地规则复查被遗漏的明确长期要求。
+- 规则保留原始时间及摘录页内的轮次。与已有规则冲突或重提已失效规则时，在库对应的本地状态目录 `rule-review/` 保存待核对记录，不加入生效规则。旧证据不能更新后来修订的 Skill。
+- 只有能对照操作记录和验证结果的高置信创建才可直接生效，证据不足的流程保留为草稿。修改、合并和退役要检查来源、目标、项目及版本。模型提出合并时只合并已有流程，不采纳附加命令。手工技能仍受保护。
+
 ## 1. 分层承载模型
 
 | 层级 | 存储位置（Vault 真相源） | 适用条件 | 宿主同步产物 |
@@ -23,7 +31,7 @@
 ```json
 {
   "items": [
-    {"kind": "decision|fact|preference|correction|guardrail", "scope": "project|global", "entity": "...", "slot": "...", "value": "...", "old_value": "...", "when": "...", "category": "wrong_edit|bad_advice|missing_test|better_practice|process_rule", "ts": "HH:MM", "turn_idx": 1, "aliases": "..."}
+    {"kind": "decision|fact|preference|correction|guardrail", "scope": "project|global", "entity": "...", "slot": "...", "value": "...", "old_value": "...", "when": "...", "category": "wrong_edit|bad_advice|missing_test|better_practice|process_rule", "ts": "HH:MM", "turn_idx": 1, "source_role": "user|assistant", "aliases": "..."}
   ],
   "skill_actions": [
     {"action": "noop|create|update|merge|retire", "...": "..."}
@@ -37,7 +45,7 @@
 
 ### 状态流转规则（`apply_skill_actions` + `skill_lifecycle_step`）
 
-1. **`Create`**：校验 `name`、`use_when`、`steps.len() >= 2` 且不含密钥格式；同范围按标识、触发描述及实际步骤查重。重名不能覆盖原流程，原步骤顺序完整保留时可补充缺失步骤；`confidence == "high"` 且未达作用域活跃上限时直接写为 `status: active`，否则先写为 `status: draft`。
+1. **`Create`**：校验 `name`、`use_when`、`steps.len() >= 2` 且不含密钥格式；同范围按标识、触发描述及实际步骤查重。重名不能覆盖原流程，原步骤顺序完整保留时可补充缺失步骤；`confidence == "high"` 且有可核验的操作与验收证据、未达作用域活跃上限时直接写为 `status: active`，否则先写为 `status: draft`。
 2. **`Draft -> Active`**：自动 Skill（`managed: auto`）在夜间/生命周期检查中被用户采纳 **1 次**（`PROMOTE_ADOPTED_AUTO = 1`；经验卡长出的传统 Skill 保持 `PROMOTE_ADOPTED = 2`）或后续反思给出 `Update { promote: true }` 即转正为 `active`。
 3. **`Update`**：按 `skill_id` 或 `slug` 匹配且要求 `managed == "auto"`；默认补充步骤和避坑，内容与状态不变时不写入。精简时必须读到完整候选，传入与当前版本一致的 `rewrite_version`、理由、完整步骤、避坑和验证命令。可用空数组和空字符串明确移除过时的避坑和验证命令。有效更新保留原 ID 和出处并递增版本。
 4. **`Merge`**：仅合并同范围的自动技能。保留原步骤顺序、避坑和验证。步骤顺序冲突时跳过合并。先写入 `keep_id` 并置 `drop_ids` 为 `status: superseded`、`superseded_by: "[[...]]"`。

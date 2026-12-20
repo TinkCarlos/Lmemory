@@ -1,0 +1,363 @@
+//! A manifest never contains conversation text, paths or provider credentials.
+//! Bind each job to the current vault, permission generation and exact input revision.
+use super::*;
+use crate::config::{sha256_hex, try_acquire_named_lock, vault_state_dir};
+use serde_json::json;
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Job {
+    id: String,
+    agent: String,
+    day: String,
+    database_session: Option<String>,
+    sources: Vec<String>,
+    turns: Vec<String>,
+    revision: String,
+    priority: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Plan {
+    generation: String,
+    batch: usize,
+    jobs: Vec<Job>,
+}
+
+pub(super) fn key(sess: &RawSession, day: NaiveDate) -> String {
+    sha256_hex(format!("{}\0{}\0{day}", sess.agent, sess.session_id).as_bytes())
+}
+
+pub(super) fn source_id(path: &Path) -> String {
+    sha256_hex(path.as_os_str().as_encoded_bytes())
+}
+
+fn revision(sess: &RawSession, turns: &[RawTurn]) -> String {
+    let mut hash = sha2::Sha256::new();
+    hash.update(sess.cwd.as_bytes());
+    for turn in turns {
+        for s in [&turn.ts, &turn.ask, &turn.answer].into_iter().chain(turn.actions.iter()) {
+            hash.update((s.len() as u64).to_le_bytes());
+            hash.update(s.as_bytes());
+        }
+    }
+    hex::encode(hash.finalize())
+}
+
+impl Job {
+    pub(super) fn new(sess: &RawSession, day: NaiveDate, turns: &[RawTurn], sources: Vec<String>) -> Self {
+        Self {
+            id: key(sess, day),
+            agent: sess.agent.clone(),
+            day: day.to_string(),
+            database_session: (sess.agent == "opencode").then(|| sess.session_id.clone()),
+            sources,
+            turns: turns.iter().map(turn_fingerprint).collect(),
+            revision: revision(sess, turns),
+            priority: turns.iter().any(|t| crate::extract::has_durable_evidence(&t.ask)),
+        }
+    }
+}
+
+fn manifest(v: &Path, generation: &str) -> PathBuf {
+    // A failed permission write leaves the last authorized manifest intact.
+    vault_state_dir(v).join(format!("history-queue-{}.json", sha256_hex(generation.as_bytes())))
+}
+fn finished(v: &Path) -> PathBuf {
+    vault_state_dir(v).join("history-finished")
+}
+pub(super) fn needs_work(v: &Path, st: &ImportState) -> bool {
+    fs::read_to_string(finished(v)).as_deref().ok() != Some(st.queue_id.as_str())
+}
+fn receipt(v: &Path, id: &str) -> PathBuf {
+    vault_state_dir(v).join("history-receipts").join(format!("{id}.json"))
+}
+
+pub(super) fn publish(v: &Path, st: &ImportState, batch: usize, mut jobs: Vec<Job>) -> Result<(), String> {
+    // Recent evidence first within each class. Give each channel a turn before its next item.
+    let mut ranks = HashMap::new();
+    jobs.sort_by_cached_key(|j| {
+        let n = ranks.entry((j.priority, j.agent.clone())).or_insert(0usize);
+        *n += 1;
+        (!j.priority, *n)
+    });
+    let plan = Plan { generation: st.queue_id.clone(), batch, jobs };
+    write_verified(&manifest(v, &st.queue_id), &serde_json::to_vec(&plan).map_err(|e| e.to_string())?)
+}
+
+fn read_receipt(v: &Path, id: &str) -> Result<Value, String> {
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid job ID".into());
+    }
+    match fs::read(receipt(v, id)) {
+        Ok(raw) => {
+            let r: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            if !matches!(
+                r["status"].as_str(),
+                Some("running" | "unknown" | "complete" | "empty" | "excluded" | "failed" | "deferred" | "changed")
+            ) || !r["generation"].is_string()
+            {
+                return Err("invalid history receipt".into());
+            }
+            Ok(r)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub(super) fn uncertain(v: &Path, id: &str) -> Result<bool, String> {
+    Ok(matches!(read_receipt(v, id)?["status"].as_str(), Some("running" | "unknown")))
+}
+
+fn status(v: &Path, job: &Job, generation: &str) -> Result<String, String> {
+    let row = read_receipt(v, &job.id)?;
+    if matches!(row["status"].as_str(), Some("running" | "unknown")) {
+        return Ok("unknown".into());
+    }
+    if row["generation"] != generation {
+        return Ok("pending".into());
+    }
+    Ok(row["status"].as_str().unwrap_or("pending").into())
+}
+
+pub(super) fn record(v: &Path, id: &str, generation: &str, state: &str, stats: &ImportProgress) -> Result<(), String> {
+    let row = json!({"generation":generation,"status":state,"at":Utc::now().to_rfc3339(),
+        "conflicts":stats.conflicts,"rejected_items":stats.rejected_items,"rejected_actions":stats.rejected_actions});
+    write_verified(&receipt(v, id), row.to_string().as_bytes())
+}
+
+fn process(
+    v: &Path,
+    st: &ImportState,
+    job: &Job,
+    paths: &HashMap<String, PathBuf>,
+    existing: &ExistingPages,
+    progress: &mut ImportProgress,
+) -> Result<&'static str, String> {
+    let day = NaiveDate::parse_from_str(&job.day, "%Y-%m-%d").map_err(|e| e.to_string())?;
+    let mut origin: Option<RawSession> = None;
+    let mut turns = Vec::new();
+    for source in &job.sources {
+        let path = paths.get(source).ok_or("source missing")?;
+        let sessions = if job.agent == "opencode" {
+            sources::read_opencode(path, Some(job.database_session.as_deref().ok_or("missing database session")?))?
+        } else {
+            read_source(&job.agent, path)?
+        };
+        for mut s in sessions {
+            if key(&s, day) != job.id {
+                continue;
+            }
+            if s.nocapture {
+                // A marker added after enqueue must also protect the previously imported excerpt.
+                crate::capture::persist_session_opt_out(&s.agent, &s.session_id)?;
+                if !crate::capture::session_opt_out_status(&s.agent, &s.session_id)? {
+                    return Err("session opt-out was not persisted".into());
+                }
+                return Ok("excluded");
+            }
+            if is_excluded_eval_session(&s) || skip_session(existing, &s, s.nocapture, progress, None, true)? {
+                return Ok("excluded");
+            }
+            turns.extend(std::mem::take(&mut s.turns).into_iter().filter(|t| t.day == day));
+            if origin.as_ref().is_none_or(|o| o.cwd.is_empty()) {
+                origin = Some(s);
+            }
+        }
+    }
+    let s = origin.ok_or("source session unavailable")?;
+    let mut turns = normalize_turns(&s.agent, turns);
+    let expected: HashSet<_> = job.turns.iter().collect();
+    turns.retain(|t| expected.contains(&turn_fingerprint(t)));
+    if revision(&s, &turns) != job.revision {
+        return Ok("changed");
+    }
+    let folder = zones::path(v, FOLDER_DEFAULT);
+    if !slice_needs_distill(&s, day, &turns, existing) {
+        return Ok("complete");
+    }
+    let cli = (!st.cli.trim().is_empty()).then_some(st.cli.as_str());
+    let (_, produced, failed, _, _) = write_session_day_pages(
+        v,
+        &folder,
+        zones::lang(v) == "en",
+        &s,
+        day,
+        &turns,
+        existing,
+        DistillMode::LlmOnly,
+        cli,
+        None,
+        false,
+        progress,
+    )?;
+    Ok(if progress.unknown {
+        "unknown"
+    } else if progress.deferred {
+        "deferred"
+    } else if failed || progress.preserved > 0 {
+        "failed"
+    } else if progress.completed == 0 {
+        "excluded"
+    } else if produced {
+        "complete"
+    } else {
+        "empty"
+    })
+}
+
+fn unresolved(v: &Path, id: &str) -> Result<Value, String> {
+    let row = read_receipt(v, id)?;
+    Ok(json!({"job":id,"at":row["at"],"revision":sha256_hex(row.to_string().as_bytes())}))
+}
+
+// This operation only records a human-confirmed non-execution. It cannot call a provider,
+// act on a stale receipt, or race an in-flight import.
+pub(super) fn confirm_unexecuted(v: &Path, id: &str, revision: &str, dry: bool) -> Result<(), String> {
+    let _lock = if dry { None } else { Some(acquire_named_lock("import").map_err(|e| e.to_string())?) };
+    if !uncertain(v, id)? || unresolved(v, id)?["revision"] != revision {
+        return Err("no matching unresolved request".into());
+    }
+    if !dry {
+        let mut r = read_receipt(v, id)?;
+        r["status"] = json!("deferred");
+        r["verified_unexecuted_at"] = json!(Utc::now().to_rfc3339());
+        write_verified(&receipt(v, id), r.to_string().as_bytes())?;
+    }
+    Ok(())
+}
+
+fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
+    let st = read_import_state()?;
+    let mut unresolved_rows = Vec::new();
+    if op == "--queue-status" {
+        // Live captures and prior queue generations share the same uncertainty barrier.
+        let folder = vault_state_dir(v).join("history-receipts");
+        if folder.try_exists().map_err(|e| e.to_string())? {
+            for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                if let Some(id) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".json")) {
+                    if uncertain(v, id)? {
+                        unresolved_rows.push(unresolved(v, id)?);
+                    }
+                }
+            }
+        }
+    }
+    if !st.allows_model() || !st.applies_to(v) || st.queue_id.is_empty() {
+        return Ok(json!({"import":"off","pending":0,"unknown":unresolved_rows.len(),"unresolved":unresolved_rows}));
+    }
+    let plan: Plan = serde_json::from_slice(&fs::read(manifest(v, &st.queue_id)).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if plan.batch == 0 || plan.generation != st.queue_id {
+        return Err("history authorization changed".into());
+    }
+    if !dry && op != "--queue-status" && !plan.jobs.is_empty() {
+        let Some(_worker) = try_acquire_named_lock("history-worker").map_err(|e| e.to_string())? else {
+            return Ok(json!({"import":"busy"}));
+        };
+        let mut attempted = 0;
+        // Don't monopolize the import lock. Recheck revocation before every session day.
+        let mut due = Vec::new();
+        for j in &plan.jobs {
+            let state = status(v, j, &plan.generation)?;
+            if matches!(state.as_str(), "pending" | "failed" | "deferred") {
+                due.push((state != "pending", j));
+            }
+        }
+        due.sort_by_key(|(retry, _)| *retry);
+        let paths: HashMap<_, _> = if due.is_empty() {
+            HashMap::new()
+        } else {
+            discover_all_transcript_files()
+                .into_iter()
+                .filter(|(k, _)| st.includes(k))
+                .map(|(_, p)| (source_id(&p), p))
+                .collect()
+        };
+        let mut existing = ExistingPages::new();
+        for (_, j) in due {
+            if attempted >= plan.batch {
+                if op == "--resume" {
+                    break;
+                }
+                // Yield between batches, allowing foreground imports and revocation to run.
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                attempted = 0;
+            }
+            let _lock = acquire_named_lock("import").map_err(|e| e.to_string())?;
+            let current = read_import_state()?;
+            if !current.allows_model()
+                || !current.applies_to(v)
+                || current.queue_id != plan.generation
+                || !current.includes(&j.agent)
+            {
+                return Ok(json!({"import":"off","reason":"authorization_changed"}));
+            }
+            if !matches!(status(v, j, &plan.generation)?.as_str(), "pending" | "failed" | "deferred") {
+                continue;
+            }
+            if attempted == 0 {
+                existing = index_existing_imported_pages(&zones::path(v, FOLDER_DEFAULT));
+            }
+            let mut stats = ImportProgress {
+                limit: 1,
+                exclusions: current.exclude_roots.clone(),
+                queued_run: true,
+                ..Default::default()
+            };
+            let result = match process(v, &current, j, &paths, &existing, &mut stats) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("history {} {}: {}", j.agent, &j.id[..12], redact_secrets_always(&e));
+                    if stats.sessions > 0 {
+                        "unknown"
+                    } else {
+                        "failed"
+                    }
+                }
+            };
+            record(v, &j.id, &plan.generation, result, &stats)?;
+            attempted += 1;
+            if matches!(result, "deferred" | "unknown") {
+                break;
+            }
+        }
+    }
+    let mut counts = BTreeMap::<String, BTreeMap<String, usize>>::new();
+    let (mut pending, mut failed) = (0, 0);
+    for j in &plan.jobs {
+        let state = status(v, j, &plan.generation)?;
+        if matches!(state.as_str(), "pending" | "deferred" | "failed") {
+            pending += 1;
+        }
+        if state == "unknown" && !unresolved_rows.iter().any(|r| r["job"] == j.id) {
+            unresolved_rows.push(unresolved(v, &j.id)?);
+        }
+        if matches!(state.as_str(), "failed" | "changed") {
+            failed += 1;
+        }
+        *counts.entry(j.agent.clone()).or_default().entry(state).or_default() += 1;
+    }
+    let unknown = unresolved_rows.len();
+    if !dry && op != "--queue-status" && pending + failed + unknown == 0 && needs_work(v, &st) {
+        write_verified(&finished(v), st.queue_id.as_bytes())?;
+    }
+    Ok(
+        json!({"import":if dry {"dry-run"} else if unknown+failed>0 {"partial"} else if pending>0 {"queued"} else {"done"},
+        "total":plan.jobs.len(),"pending":pending,"unknown":unknown,"unresolved":unresolved_rows,"failed":failed,"channels":counts}),
+    )
+}
+
+pub(super) fn command(v: &Path, op: &str, dry: bool, summary: &mut Value) -> i32 {
+    match run(v, op, dry) {
+        Ok(row) => {
+            *summary = row;
+            i32::from(summary["import"] == "partial" && op != "--queue-status")
+        }
+        Err(e) => {
+            eprintln!("history queue: {e}");
+            1
+        }
+    }
+}

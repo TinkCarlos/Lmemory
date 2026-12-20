@@ -17,6 +17,8 @@ import { fileURLToPath } from "node:url";
 const SELF_REAL = fs.realpathSync(fileURLToPath(import.meta.url));
 export const PKG_ROOT = path.resolve(path.dirname(SELF_REAL), "..");
 const REPO_SLUG = "TinkCarlos/Lmemory";
+const HISTORY_ONLY = new Set(["opencode", "gemini-cli"]);
+const API_SELECTOR = /^api:[A-Z][A-Z0-9_]*_API_KEY$/;
 
 const KNOWN_KEY_VARS = new Map([
   ["deepseek", "DEEPSEEK_API_KEY"],
@@ -47,14 +49,16 @@ const I18N = {
     vaultReusedNote: "记忆库目录（沿用已有）",
     importTitle: "请选择历史对话初始化方式：",
     importChoices: [
-      "全量导入所选工具的历史对话原文（推荐，纯本地几秒完成，0 模型消耗）",
-      "全量导入 + 调用大模型提炼最近历史会话",
-      "暂不导入历史对话，仅从现在起自动记录新对话",
+      "全量导入所选工具的历史对话，仅在本地处理，关闭模型提炼",
+      "全量导入，授权后台分批向模型发送所选渠道的历史和后续对话进行提炼",
+      "跳过历史，保留已有授权（首次安装仅从现在起本地采集）",
     ],
-    distillMaxPrompt: "本次最多提炼多少个最近会话（0 表示不限）",
+    distillMaxPrompt: "后台每批最多提炼多少个会话日（0 表示不限）",
+    queueNote: "将后台分批提炼已授权的历史和后续对话，可能消耗模型额度。",
+    historyOnly: "仅导入历史，不配置 MCP 或钩子",
     modelTitle: "请选择提炼使用的大模型策略：",
     modelChoices: [
-      "自动匹配各宿主自身模型 + 失败自动回退（默认推荐，分摊订阅额度）",
+      "优先匹配来源工具，允许回退至其他已配置的 CLI 或 API",
       "指定单一宿主机 CLI 统一提炼",
       "配置独立 API Key（写入 ~/.dsh-lmemory-keys.env，chmod 600）",
     ],
@@ -62,7 +66,7 @@ const I18N = {
     apiKeyPrompt: "请输入 API Key（格式如 DEEPSEEK_API_KEY=sk-...，或直接粘贴 key 值）",
     apiProviderPrompt: "无法从前缀自动识别服务商，请输入变量名（如 DEEPSEEK_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY）",
     dryRunNote: "[dry-run] 预演模式：不会修改任何文件。",
-    doneTitle: "安装与初始化完成",
+    doneTitle: "安装结果",
     stepSkill: "同步本地技能文件",
     stepEngine: "解析运行引擎",
     stepVault: "初始化记忆库与跨端软链",
@@ -81,14 +85,16 @@ const I18N = {
     vaultReusedNote: "Memory vault (existing, reused)",
     importTitle: "How would you like to initialize conversation history?",
     importChoices: [
-      "Import full history locally for selected tools (recommended, fast, 0 model calls)",
-      "Import full history + distill recent sessions with an LLM",
-      "Skip past history; record new conversations from now on",
+      "Import selected tools' full history locally and turn off model distillation",
+      "Import full history and allow background model processing of selected tools' past and future sessions",
+      "Skip history and keep existing consent (new installs start local capture now)",
     ],
-    distillMaxPrompt: "Maximum recent sessions to distill in this initial run (0 = unlimited)",
+    distillMaxPrompt: "Session days per background batch (0 = unlimited)",
+    queueNote: "Background distillation of authorized history and future conversations may consume model quota.",
+    historyOnly: "history only, no MCP or hooks",
     modelTitle: "Choose model strategy for distillation:",
     modelChoices: [
-      "Auto-match each host's own model + automatic fallback (recommended)",
+      "Prefer the source tool and allow fallback to other configured CLIs or APIs",
       "Pin a single host CLI for all sessions",
       "Configure an API key (saved chmod 600 to ~/.dsh-lmemory-keys.env)",
     ],
@@ -96,7 +102,7 @@ const I18N = {
     apiKeyPrompt: "Enter API key (e.g. DEEPSEEK_API_KEY=sk-... or raw key value)",
     apiProviderPrompt: "Could not infer provider from prefix; enter env var name (e.g. DEEPSEEK_API_KEY)",
     dryRunNote: "[dry-run] Preview mode: no files will be modified.",
-    doneTitle: "Setup & initialization complete",
+    doneTitle: "Setup result",
     stepSkill: "Syncing local skill files",
     stepEngine: "Resolving runtime engine",
     stepVault: "Initializing memory vault & links",
@@ -138,8 +144,17 @@ function normalizeHostId(raw) {
   const s = String(raw || "").trim().toLowerCase();
   if (s === "agy" || s === "antigravity") return "antigravity";
   if (s === "claude" || s === "claude-code" || s === "claude_code") return "claude";
-  if (s === "codex" || s === "cursor" || s === "pi") return s;
+  if (s === "gemini" || s === "gemini_cli") return "gemini-cli";
+  if (s === "open-code") return "opencode";
+  if (s === "codex" || s === "cursor" || s === "pi" || HISTORY_ONLY.has(s)) return s;
   return "";
+}
+
+function batchSize(value) {
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw new Error("--distill-max requires a nonnegative integer");
+  }
+  return Number(value);
 }
 
 export function parseArgs(argv) {
@@ -160,34 +175,43 @@ export function parseArgs(argv) {
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    const next = () => (i + 1 < argv.length ? argv[++i] : "");
+    const eq = argv[i].indexOf("=");
+    const a = eq < 0 ? argv[i] : argv[i].slice(0, eq);
+    let inline = eq < 0 ? undefined : argv[i].slice(eq + 1);
+    const next = () => {
+      if (inline !== undefined) {
+        const value = inline;
+        inline = undefined;
+        if (!value) throw new Error(`Missing value for ${a}`);
+        return value;
+      }
+      if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) throw new Error(`Missing value for ${a}`);
+      return argv[++i];
+    };
     if (a === "-h" || a === "--help") opts.help = true;
     else if (a === "--shared") opts.shared = true;
     else if (a === "-y" || a === "--yes") opts.yes = true;
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--no-download") opts.noDownload = true;
+    else if (a === "--no-import") opts.noImport = true;
     else if (a === "--no-global-rules") opts.noGlobalRules = true;
     else if (a === "--apps" || a === "--agents") {
-      opts.apps = [
-        ...new Set(
-          next()
-            .split(",")
-            .map(normalizeHostId)
-            .filter(Boolean)
-        ),
-      ];
+      opts.apps = [...new Set(next().split(",").map(normalizeHostId))];
+      if (opts.apps.includes("")) throw new Error("Unknown or empty agent in --apps");
     } else if (a === "--vault") opts.vault = next().trim();
     else if (a === "--import") opts.importMode = next().toLowerCase();
     else if (a === "--import-all") opts.importMode = "all";
-    else if (a === "--distill-max") {
-      const n = Number.parseInt(next(), 10);
-      opts.distillMax = Number.isFinite(n) && n >= 0 ? n : 10;
-    } else if (a === "--model-mode") opts.modelMode = next().toLowerCase();
-    else if (a === "--cli") opts.cli = next().trim();
-    else if (a === "--api-key") opts.apiKey = next().trim();
-    else if (a === "--rust-bin") opts.rustBin = next().trim();
+    else if (a === "--distill-max") opts.distillMax = batchSize(next());
+    else if (a === "--model-mode") opts.modelMode = next().toLowerCase();
+    else if (a === "--cli" || a === "--api-key") {
+      const value = next().trim();
+      if (!value) throw new Error(`Missing value for ${a}`);
+      if (a === "--cli") opts.cli = value;
+      else opts.apiKey = value;
+    } else if (a === "--rust-bin") opts.rustBin = next().trim();
     else if (a === "--lang") opts.lang = next().toLowerCase();
+    else if (a !== "--") throw new Error("Unknown installer option. See --help.");
+    if (inline !== undefined) throw new Error("Unexpected option value. See --help.");
   }
   return opts;
 }
@@ -380,6 +404,19 @@ function codexDirLooksUsed(codexDir) {
 export function detectHosts(env = process.env) {
   const home = getHome(env);
   const p = hostPaths(home, env);
+  const opencodeDb = expandTilde(env.LMEMORY_OPENCODE_DB ??
+    path.join(env.XDG_DATA_HOME || path.join(home, ".local/share"), "opencode/opencode.db"), env);
+  const geminiRoots = env.LMEMORY_GEMINI_TMP !== undefined ? [expandTilde(env.LMEMORY_GEMINI_TMP, env)].filter(Boolean)
+    : [path.join(home, ".gemini/tmp"), path.join(home, ".cache/.gemini/tmp")];
+  const hasGemini = (geminiRoots.length > 0 && Boolean(whichSync("gemini", env))) || geminiRoots.some((root) => {
+    try {
+      return fs.readdirSync(root, {withFileTypes: true}).some((entry) =>
+        entry.isDirectory() && fs.existsSync(path.join(root, entry.name, "chats")));
+    } catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }
+  });
   const hasAgy =
     fs.existsSync(p.agyDir) ||
     fs.existsSync(path.join(home, ".gemini", "antigravity")) ||
@@ -430,6 +467,9 @@ export function detectHosts(env = process.env) {
       detected: hasCursor,
       wired: Boolean(readJsonSafe(path.join(p.cursorDir, "mcp.json"))?.mcpServers?.lmemory),
     },
+    { id: "opencode", label: "OpenCode", wired: false,
+      detected: Boolean(opencodeDb) && (fs.existsSync(opencodeDb) || Boolean(whichSync("opencode", env))) },
+    { id: "gemini-cli", label: "Gemini CLI", wired: false, detected: hasGemini },
   ];
 }
 
@@ -448,6 +488,8 @@ export function hostVaultPath(hostId, env = process.env) {
   const p = hostPaths(home, env);
   const rootMap = {
     pi: p.piDir,
+    opencode: p.piDir,
+    "gemini-cli": p.piDir,
     codex: p.codexDir,
     antigravity: p.agyRootDir,
     claude: p.claudeDir,
@@ -493,7 +535,7 @@ function existingVaultPath(env = process.env) {
  * root and shares it with the remaining selected tools via symlinks.
  */
 export function resolveVaultPlan(selectedHosts, opts = {}, env = process.env) {
-  const hosts = [...new Set((selectedHosts || []).map(normalizeHostId).filter(Boolean))];
+  const hosts = [...new Set((selectedHosts || []).map(normalizeHostId).filter((id) => id && !HISTORY_ONLY.has(id)))];
   const explicitRaw = String(opts.vault || "").trim() || String(env.LMEMORY_VAULT || "").trim();
   if (explicitRaw) {
     return {
@@ -1008,6 +1050,7 @@ function syncSymlinkOrCopySkill(srcSkillDir, dstSkillDir, dryRun) {
 }
 
 export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = false) {
+  if (HISTORY_ONLY.has(hostId)) return { host: hostId, status: "history-only" };
   const home = getHome(env);
   const p = hostPaths(home, env);
   const notes = [];
@@ -1696,9 +1739,10 @@ async function promptSingleSelect(title, choices, defaultIdx = 0, reader) {
     console.log(`  ${idx + 1}. ${c}${defMark}`);
   });
   const ans = await reader.ask(`[1-${choices.length}, default ${defaultIdx + 1}]: `);
-  const n = Number.parseInt(ans, 10);
-  if (n >= 1 && n <= choices.length) return n - 1;
-  return defaultIdx;
+  if (!ans) return defaultIdx;
+  const n = Number(ans);
+  if (!/^\d+$/.test(ans) || n < 1 || n > choices.length) throw new Error("Invalid selection");
+  return n - 1;
 }
 
 async function promptText(question, defaultVal = "", reader) {
@@ -1910,12 +1954,12 @@ function existingConsent(stateDir) {
   return state.consent;
 }
 
-function saveConsentOnlyState(stateDir) {
+function saveConsentOnlyState(stateDir, agents) {
   const prior = existingConsent(stateDir);
   if (prior !== undefined) return { import: prior ? "consent-kept" : "revoked", pages: 0 };
   const file = path.join(stateDir, "import.json");
   const tmp = path.join(stateDir, `.consent-${crypto.randomUUID()}`);
-  const content = JSON.stringify({consent: true, distill: false, overlap: "link", exclude_roots: [],
+  const content = JSON.stringify({consent: true, distill: false, agents, past_imported: false, overlap: "link", exclude_roots: [],
     at: new Date().toISOString()}, null, 2) + "\n";
   fs.mkdirSync(stateDir, {recursive: true});
   fs.writeFileSync(tmp, content, {flag: "wx", mode: 0o600});
@@ -1929,23 +1973,38 @@ function saveConsentOnlyState(stateDir) {
 }
 
 function finishImportStep(imp, stepIdx, totalSteps, label, progress) {
-  const lastLine = (imp.stdout || "").trim().split(/\r?\n/).pop() || "{}";
+  const lastLine = (imp.stdout || "").trim().split(/\r?\n/).pop();
   let result;
   try {
     result = JSON.parse(lastLine);
-  } catch {
-    result = {
-      import: imp.status === 0 ? "done" : "error",
-      timedOut: imp.timedOut || undefined,
-      raw: lastLine || imp.stderr,
-    };
+    if (!result || typeof result !== "object") throw new Error("Missing import result");
+  } catch (error) {
+    progress.warn(stepIdx, totalSteps, label, imp.timedOut ? "timed out" : "invalid receipt");
+    throw new Error("Session import returned no valid receipt. Check the import log.", {cause: error});
   }
-  const summary = `pages: ${result.pages ?? 0}, distilled: ${result.distilled ?? 0}`;
-  if (imp.status === 0 && result.import === "off" && result.reason === "revoked") {
+  const summary = `pages: ${result.pages ?? 0}, distilled: ${result.distilled ?? 0}, pending: ${result.pending ?? 0}`;
+  if (!imp.timedOut && imp.status === 0 && result.import === "off" && result.reason === "revoked") {
     progress.done(stepIdx, totalSteps, label, "revoked");
-  } else if (imp.status === 0) progress.done(stepIdx, totalSteps, label, summary);
-  else progress.warn(stepIdx, totalSteps, label, imp.timedOut ? "timed out" : summary);
+  } else if (!imp.timedOut && imp.status === 0 && ["done", "queued"].includes(result.import) &&
+      !result.failed_sessions && !result.distill_failed && (result.import !== "queued" ||
+      (Number.isSafeInteger(result.pending) && result.pending >= 0))) {
+    progress.done(stepIdx, totalSteps, label, summary);
+  } else {
+    progress.warn(stepIdx, totalSteps, label, imp.timedOut ? "timed out" : summary);
+    throw new Error("Session import incomplete. Check the import log.");
+  }
   return result;
+}
+
+async function startWorker(engine, vault, env) {
+  const child = spawn(engine, ["--vault", vault, "import", "--worker"], {
+    env: {...env, LMEMORY_PROGRESS: "0"}, detached: true, stdio: "ignore", windowsHide: true,
+  });
+  await new Promise((resolve, reject) => {
+    child.once("spawn", resolve);
+    child.once("error", reject);
+  });
+  child.unref();
 }
 
 export async function runInstaller(opts, env = process.env) {
@@ -1960,12 +2019,13 @@ export async function runInstaller(opts, env = process.env) {
     console.log(`\n=== ${t.banner} (v${readPkgVersion()}) ===`);
     if (opts.dryRun) console.log(t.dryRunNote);
 
-    const detected = detectHosts(env);
     let selectedHosts = opts.apps;
     if (!selectedHosts) {
+      const detected = detectHosts(env);
       const anyDetected = detected.some((d) => d.detected);
       const items = detected.map((d) => ({
         ...d,
+        label: HISTORY_ONLY.has(d.id) ? `${d.label} (${t.historyOnly})` : d.label,
         selected: anyDetected ? d.detected : ["pi", "codex", "antigravity"].includes(d.id),
       }));
       if (opts.yes) {
@@ -1975,6 +2035,7 @@ export async function runInstaller(opts, env = process.env) {
       }
     }
     selectedHosts = [...new Set((selectedHosts || []).map(normalizeHostId).filter(Boolean))];
+    const agents = selectedHosts.map((id) => id === "claude" ? "claude-code" : id);
     if (selectedHosts.length === 0) {
       console.log(t.noHostsSelected);
       return { status: "cancelled", hosts: [] };
@@ -1988,36 +2049,44 @@ export async function runInstaller(opts, env = process.env) {
     const vaultNote = vaultPlan.explicit ? t.vaultExplicitNote : vaultPlan.reused ? t.vaultReusedNote : t.vaultAutoNote;
     console.log(`\n${vaultNote}: ${vaultDir}`);
 
-    const consent = existingConsent(p.stateDir);
-    let importMode = opts.importMode;
+    const skipImport = opts.noImport || env.LMEMORY_NO_IMPORT === "1";
+    const consent = skipImport ? undefined : existingConsent(p.stateDir);
+    let importMode = skipImport ? "disabled" : opts.importMode;
     if (!importMode) {
       if (opts.yes) {
-        importMode = consent === false ? "none" : "all";
+        importMode = consent === undefined ? "all" : "none";
       } else {
-        const idx = await promptSingleSelect(t.importTitle, t.importChoices, 0, reader);
+        const idx = await promptSingleSelect(t.importTitle, t.importChoices, consent === undefined ? 0 : 2, reader);
         importMode = idx === 0 ? "all" : idx === 1 ? "distill" : "none";
       }
+    }
+    if (!skipImport && !["all", "distill", "none"].includes(importMode)) {
+      throw new Error("--import expects all, distill or none");
     }
 
     let distillMax = opts.distillMax;
     let modelMode = opts.modelMode || "auto";
-    let pinnedCli = opts.cli || "";
-    let keyUpdate = {};
+    let pinnedCli = "";
+    const keyUpdate = {};
 
     if (importMode === "distill") {
+      console.log(t.queueNote);
       if (!opts.yes && !opts.importMode) {
-        const rawMax = await promptText(t.distillMaxPrompt, String(distillMax), reader);
-        const n = Number.parseInt(rawMax, 10);
-        if (Number.isFinite(n) && n >= 0) distillMax = n;
+        distillMax = batchSize(await promptText(t.distillMaxPrompt, String(distillMax), reader));
       }
       const lanes = detectModelLanes(env);
-      if (!opts.modelMode && !opts.yes && !opts.cli && !opts.apiKey) {
+      if (opts.apiKey && opts.cli) throw new Error("Choose --api-key or --cli");
+      const selectorMode = opts.apiKey || API_SELECTOR.test(opts.cli) ? "api"
+        : opts.cli && opts.cli !== "auto" ? "cli" : "auto";
+      if (opts.modelMode && (opts.apiKey || opts.cli) && opts.modelMode !== selectorMode) {
+        throw new Error("Conflicting model selector and --model-mode");
+      }
+      if (opts.apiKey || opts.cli) {
+        modelMode = selectorMode;
+        pinnedCli = opts.cli;
+      } else if (!opts.modelMode && !opts.yes) {
         const mIdx = await promptSingleSelect(t.modelTitle, t.modelChoices, 0, reader);
         modelMode = mIdx === 0 ? "auto" : mIdx === 1 ? "cli" : "api";
-      } else if (opts.cli) {
-        modelMode = "cli";
-      } else if (opts.apiKey) {
-        modelMode = "api";
       }
 
       if (modelMode === "cli") {
@@ -2029,23 +2098,27 @@ export async function runInstaller(opts, env = process.env) {
             reader
           );
           pinnedCli = lanes[cIdx]?.id || lanes[0].id;
-        } else if (!pinnedCli && lanes.length > 0) {
-          pinnedCli = lanes[0].id;
         }
-        if (pinnedCli) keyUpdate.LMEMORY_LEARN_CLI = pinnedCli;
-      } else if (modelMode === "api") {
+        if (!["pi", "agy", "antigravity", "codex", "claude", "grok"].includes(pinnedCli)) {
+          throw new Error("Choose one supported CLI with --cli");
+        }
+      } else if (modelMode === "api" && !pinnedCli) {
         let rawKey = opts.apiKey;
         if (!rawKey && !opts.yes) {
           rawKey = await promptText(t.apiKeyPrompt, "", reader);
         }
         let pair = inferKeyPair(rawKey);
         if (!pair && rawKey && !opts.yes) {
-          const prov = await promptText(t.apiProviderPrompt, "DEEPSEEK_API_KEY", reader);
+          const prov = await promptText(t.apiProviderPrompt, "", reader);
           pair = inferKeyPair(rawKey, prov);
         }
-        if (pair) {
-          keyUpdate[pair[0]] = pair[1];
+        if (!pair || !API_SELECTOR.test(`api:${pair[0]}`) || /[\r\n]/.test(pair[1])) {
+          throw new Error("Expected an API key assignment or --cli api:NAME_API_KEY");
         }
+        keyUpdate[pair[0]] = pair[1];
+        pinnedCli = `api:${pair[0]}`;
+      } else if (modelMode !== "auto" && modelMode !== "api") {
+        throw new Error("--model-mode expects auto, cli or api");
       }
     }
     reader?.close();
@@ -2060,11 +2133,12 @@ export async function runInstaller(opts, env = process.env) {
       const switching = current && current !== vaultDir;
       const previous = switching && opts.vault ? current : undefined;
       if (switching) {
-        hostConfig({hosts: selectedHosts, vault: vaultDir, shared, previous}, env, "Cannot switch vaults");
+        const hosts = selectedHosts.filter((id) => !HISTORY_ONLY.has(id));
+        hostConfig({hosts, vault: vaultDir, shared, previous}, env, "Cannot switch vaults");
       }
       const wire = (engine, dryRun) => selectedHosts.map((id) => {
         const result = wireHost(id, vaultDir, {...engine, previous}, env, dryRun);
-        if (result.status !== "ok" || (result.hooks && result.hooks !== "ok")) {
+        if (!["ok", "history-only"].includes(result.status) || (result.hooks && result.hooks !== "ok")) {
           throw new Error(`${id}: ${result.status} / ${result.hooks || "no hooks"} (${result.file})`);
         }
         return result;
@@ -2077,6 +2151,13 @@ export async function runInstaller(opts, env = process.env) {
         prepareBridge(mcpLaunch(home, vaultDir, currentEngine, p.stateDir, env));
       }
       const engine = await ensureBinary(opts, env, (msg) => progress.detail(msg));
+      if (!opts.dryRun && importMode === "distill") {
+        // Older engines ignore unknown import flags and could start sending history in the foreground.
+        const help = spawnSync(engine.bin, ["--help"], {env, encoding: "utf8", timeout: 10000});
+        if (help.status !== 0 || !help.stdout.includes("--queue") || !help.stdout.includes("--worker")) {
+          throw new Error("This engine lacks background distillation. Update the native engine first.");
+        }
+      }
       progress.done(1, totalSteps, t.stepEngine, `${engine.mode} (${engine.source})`);
 
       // [2] Skill files
@@ -2136,40 +2217,27 @@ export async function runInstaller(opts, env = process.env) {
           LMEMORY_PROGRESS: "1",
           PYTHONUNBUFFERED: "1",
         };
-        const importHardTimeoutMs =
-          importMode === "distill"
-            ? distillMax === 0
-              ? 3_600_000
-              : Math.max(600_000, Math.min(3_600_000, distillMax * 30_000))
-            : 600_000;
-        const importIdleTimeoutMs = importMode === "distill" ? 300_000 : 120_000;
-
-        // [5] History import / distill
+        // [5] Local import only. The worker starts after setup and rechecks stored consent.
         progress.start(5, totalSteps, t.stepImport);
-        if (importMode === "none") {
-          importResult = saveConsentOnlyState(p.stateDir);
+        if (skipImport || importMode === "none") {
+          if (!skipImport) importResult = saveConsentOnlyState(p.stateDir, agents);
           progress.done(5, totalSteps, t.stepImport, importResult.import);
         } else {
-          const impArgs = ["--vault", vaultDir, "import", "--all", "--agents", selectedHosts.join(","), "--consent"];
+          const impArgs = ["--vault", vaultDir, "import", "--all", "--agents", agents.join(","), "--consent"];
           if (opts.yes && !opts.importMode) impArgs.push("--if-not-revoked");
           if (importMode === "distill") {
-            impArgs.push("--distill", "--distill-max", String(distillMax));
-            if (modelMode === "cli" && pinnedCli) impArgs.push("--cli", pinnedCli);
+            impArgs.push("--distill", "--queue", "--distill-max", String(distillMax), "--cli", pinnedCli || "auto");
           } else {
             impArgs.push("--local");
           }
           const imp = await runCommandStreaming(engine.bin, impArgs, {
             env: childEnv,
-            timeoutMs: importHardTimeoutMs,
-            idleTimeoutMs: importIdleTimeoutMs,
+            timeoutMs: 3_600_000,
+            idleTimeoutMs: 300_000,
             onProgress: (msg) => progress.detail(msg),
             onStderr: (line) => progress.detail(line, true),
           });
           importResult = finishImportStep(imp, 5, totalSteps, t.stepImport, progress);
-          const revoked = importResult.import === "off" && importResult.reason === "revoked";
-          if (imp.status !== 0 || (importResult.import !== "done" && !revoked)) {
-            throw new Error("Session import incomplete; check the import log");
-          }
         }
 
         // [6] Index rebuild
@@ -2192,12 +2260,16 @@ export async function runInstaller(opts, env = process.env) {
         });
         doctorOutput = (doc.stdout || "").trim();
         progress.done(7, totalSteps, t.stepDoctor, doc.status === 0 ? "" : `diagnostic exit ${doc.status}`);
+        if (importMode === "distill" && importResult.import === "queued" && importResult.pending > 0) {
+          await startWorker(engine.bin, vaultDir, childEnv);
+          importResult.worker = "started";
+        }
       }
 
       progress.stop();
 
       const summary = {
-        status: opts.dryRun ? "dry-run" : "done",
+        status: opts.dryRun ? "dry-run" : importResult.import === "queued" ? "queued" : "done",
         engine: { mode: engine.mode, bin: engine.bin },
         vault: vaultDir,
         vaultAdded: vaultRes.addedCount,
@@ -2205,7 +2277,9 @@ export async function runInstaller(opts, env = process.env) {
         hosts: wired,
         globalRules,
         importMode,
-        modelMode,
+        agents,
+        batchSize: importMode === "distill" ? distillMax : undefined,
+        modelMode: importMode === "distill" ? modelMode : null,
         pinnedCli: pinnedCli || null,
         importResult,
       };
@@ -2230,20 +2304,21 @@ USAGE:
   npx github:${REPO_SLUG} [OPTIONS]
 
 OPTIONS:
-  --apps <list>        Comma-separated agents: pi,codex,antigravity,claude,cursor
+  --apps <list>        pi,codex,antigravity,claude,cursor,opencode,gemini-cli (last two history only)
   --shared             Install or repair the macOS shared MCP service for Pi
   --vault <path>       Override memory vault path (default: keep the existing vault; fresh installs create <first-tool-root>/lmemory)
-  --import <mode>      all | distill | none (default: interactive prompt, or 'all' with --yes)
-  --distill-max <N>    Max recent sessions to distill on init (0 = unlimited, default: 10)
+  --import <mode>      all (local), distill (full history and future model processing), none (skip history)
+  --no-import          Skip history and leave capture consent unchanged
+  --distill-max <N>    Session days per background batch (0 = unlimited, default: 10)
   --model-mode <mode>  auto | cli | api (default: auto per-host matching + fallback)
-  --cli <name>         Pin a single host CLI when --model-mode cli (pi, agy, codex, claude)
+  --cli <name>         auto, pi, agy, codex, claude, grok or api:NAME_API_KEY for a configured API
   --api-key <K=V>      API key pair for --model-mode api (saved chmod 600, never echoed)
   --rust-bin <path>    Use a specific native lmemory binary
   --no-download        Skip GitHub Release binary download if local binary missing
   --no-global-rules    Skip writing Lmemory proactive rule blocks to global host rule files
   --lang <zh|en>       Prompt & template language (default: auto)
   --dry-run            Preview actions without writing files
-  -y, --yes            Non-interactive mode using detected hosts & defaults
+  -y, --yes            Detected hosts, local import on first install, preserve consent on upgrades
   -h, --help           Show this help message`);
 }
 

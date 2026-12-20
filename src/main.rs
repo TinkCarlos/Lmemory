@@ -1,4 +1,5 @@
 pub mod associate;
+mod assist;
 pub mod canonical;
 pub mod capture;
 pub mod config;
@@ -39,6 +40,7 @@ CORE SUBCOMMANDS:
   why <question> [--project P] [--lang en|zh] [--json]         Explain how a lookup ranked & gated
   view [--port 0] [--open] [--demo] [--lang ..]  Read-only loopback web viewer (127.0.0.1)
   status                                         Vault & nightly upkeep health receipt
+  assist <refresh|enable|disable|status|effects|compare|dismiss|rollback|evaluate|approve> --project ROOT    Local task context
   doctor [--json]                                One-verdict environment & lookup check
   note <text> [--kind decision|correction|note]  Record a 1-line note with git audit trail
   kb <list|add|remove|mine|unmine|suggest|import> Manage reference knowledge-base folders
@@ -46,7 +48,10 @@ CORE SUBCOMMANDS:
   mcp [--http HOST:PORT] [--token-file FILE] ..  Run MCP server (stdio or Streamable HTTP)
 
 OPERATIONS, HOOKS & NIGHTLY SUBCOMMANDS:
-  import [--days N|--all] [--agents LIST] [--distill] ... Import Claude/Codex/Cursor/Antigravity/Pi sessions
+  import [--days N|--all] [--agents LIST] [--distill] ... Import Claude/Codex/Cursor/Antigravity/Pi/OpenCode/Gemini CLI sessions
+  import --all --consent --distill --queue [--agents LIST] [--cli auto|CLI|api:NAME]  Save local excerpts and queue reflection
+  import --queue-status | --resume | --worker    Inspect, run one batch, or drain authorized history
+  import --confirm-unexecuted JOB REVISION       Record verified non-execution, without sending
   import-claude-mem ...                          Import claude-mem observations
   pi-backfill [--dry-run] [--distill] ...        Backfill Pi coding agent sessions (full history)
   route [--compact] <route> [query]              Direct router receipt entrypoint
@@ -62,7 +67,7 @@ OPERATIONS, HOOKS & NIGHTLY SUBCOMMANDS:
   experience [digest|learn|suggest] ...          Experience card manager
   skills [nightly|list|show|use|adopt|promote|export|sync|undo] ...  Skill lifecycle & exporter
   nightly [--steps ...] [--dry-run]              12-step nightly self-evolution runner
-  daily-evolution [--dry-run]                    Daily seal + nightly runner
+  daily-evolution [--dry-run] [--if-due]         Daily seal + nightly runner
   backup [status|init|run|verify|restore|saved]  Encrypted restore-verified archive manager
   checkup [--days 60] [--json]                   Memory health & stale rule audit
   cocite [--dry-run]                             Co-citation edge reinforcement
@@ -121,6 +126,7 @@ fn run_cli() -> i32 {
     let v_ref = global_vault.as_deref();
 
     match cmd {
+        "assist" => assist::cli(v_ref,rest),
         "ask" => {
             let mut route_name = "search".to_string();
             let mut compact = env::var("LMEMORY_COMPACT").ok().as_deref() == Some("1");
@@ -812,6 +818,18 @@ mod tests {
         assert_eq!(r_a2.mode, "superseded");
         assert!(fs::read_to_string(vault.join(&r_a.written)).unwrap().contains("status: superseded"));
         assert!(fs::read_to_string(vault.join(&r_a2.written)).unwrap().contains("supersedes:"));
+
+        // A historical import of the same superseded request must not reactivate it.
+        let old = fs::read_to_string(vault.join(&r_a.written)).unwrap();
+        let old_text=old.lines().find_map(|l|l.strip_prefix("- 正确规则：")).unwrap();
+        let newer=fs::read(vault.join(&r_a2.written)).unwrap();
+        let historical=ops::upsert_guardrail(&vault,&ops::GuardrailInput {
+            new_text:old_text,scope:Some("project"),project:proj_a.to_str(),source:Some("lmemory-distill"),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(historical.mode,"candidate");
+        assert_eq!(newer,fs::read(vault.join(&r_a2.written)).unwrap());
+        assert_eq!(old,fs::read_to_string(vault.join(&r_a.written)).unwrap());
 
         // 6) Conservative fallback (ambiguous rule -> project uncertain) + dot-segment guard + promote to global
         let r_dot = ops::upsert_guardrail(

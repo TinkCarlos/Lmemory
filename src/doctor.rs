@@ -382,7 +382,18 @@ fn collect_managed_hook_scripts(v: &Value, out: &mut Vec<String>) {
             }
         }
         Value::Array(arr) => for it in arr { collect_managed_hook_scripts(it, out); },
-        Value::Object(map) => for (_, val) in map { collect_managed_hook_scripts(val, out); },
+        Value::Object(map) => {
+            if let Some(cmd) = map.get("command").and_then(Value::as_str) {
+                // Native installers register the binary directly, including
+                // quoted paths and an optional leading env assignment.
+                static BIN: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(||
+                    regex::Regex::new(r#"(?i)(?:^|\s)("[^"]*[/\\]lmemory(?:\.exe)?"|'[^']*[/\\]lmemory(?:\.exe)?'|(?:\S+[/\\])?lmemory(?:\.exe)?)\s+(?:--vault\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?(?:capture|agy-hook)\s"#).unwrap());
+                if let Some(c) = BIN.captures(cmd) {
+                    out.push(c[1].trim_matches(['\'', '"']).to_string());
+                }
+            }
+            for val in map.values() { collect_managed_hook_scripts(val, out); }
+        }
         _ => {}
     }
 }
@@ -411,16 +422,16 @@ fn check_host_hooks(home: &Path, zh: bool) -> DoctorCheck {
     let mut missing_stop_arg: Vec<String> = Vec::new();
     for cfg_p in &cfg_paths {
         let Ok(raw) = fs::read_to_string(cfg_p) else { continue; };
-        if raw.contains("lmemory_capture") || raw.contains("lmemory-agy") || raw.contains("lmemory@lmemory") {
+        let mut scripts = Vec::new();
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            collect_managed_hook_scripts(&val, &mut scripts);
+        }
+        if !scripts.is_empty() || raw.contains("lmemory_capture") || raw.contains("lmemory-agy") || raw.contains("lmemory@lmemory") {
             managed += 1;
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                let mut scripts = Vec::new();
-                collect_managed_hook_scripts(&val, &mut scripts);
-                for sp in scripts {
-                    let p = expand_tilde(&sp);
-                    if p.is_absolute() && !p.is_file() && !missing_scripts.contains(&sp) {
-                        missing_scripts.push(sp);
-                    }
+            for sp in scripts {
+                let p = expand_tilde(&sp);
+                if p.is_absolute() && !p.is_file() && !missing_scripts.contains(&sp) {
+                    missing_scripts.push(sp);
                 }
             }
         }

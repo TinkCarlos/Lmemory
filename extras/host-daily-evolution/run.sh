@@ -18,13 +18,25 @@ case "${LMEMORY_ROUTER:-}" in
   *obsidian-knowledge-router*) LMEMORY_ROUTER="" ;;
 esac
 export LMEMORY_ROUTER="${LMEMORY_ROUTER:-$BUNDLED_ROUTER}"
+due_only=0
+for arg in "$@"; do
+  if [ "$arg" = "--if-due" ]; then due_only=1; fi
+done
 
 if [ "${LMEMORY_FORCE_PYTHON:-0}" != 1 ]; then
   for _rb in "${LMEMORY_RUST_BIN:-}" "$ROOT/target/release/lmemory" "$HOME/.local/share/lmemory/bin/lmemory" "$HOME/.local/bin/lmemory"; do
     if [ -n "$_rb" ] && [ -x "$_rb" ] && [ "$(dd if="$_rb" bs=1 count=2 2>/dev/null || true)" != "#!" ]; then
+      if [ "$due_only" = 1 ] && ! "$_rb" --help 2>&1 | grep -q 'daily-evolution .*--if-due'; then
+        continue
+      fi
       exec "$_rb" --vault "$OBSIDIAN_VAULT" daily-evolution "$@"
     fi
   done
+fi
+
+if [ "$due_only" = 1 ]; then
+  echo "Lmemory: no installed engine supports --if-due. Skipping automatic run." >&2
+  exit 1
 fi
 
 for arg in "$@"; do

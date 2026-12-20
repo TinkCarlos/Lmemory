@@ -962,7 +962,7 @@ pub(crate) fn parse_candidate(line: &str) -> Option<CorrectionCandidate> {
 }
 
 fn append_correction_candidate(vault: &Path, agent: &str, session_id: &str, cwd: &str, text: &str, quiet: bool) {
-    if quiet || session_id.is_empty() || text.chars().count() > PROMPT_MAX || !consented() || !vault.is_dir() { return; }
+    if !import::agent_allowed(agent) || !import::load_import_state().applies_to(vault) || quiet || session_id.is_empty() || text.chars().count() > PROMPT_MAX || !consented() || !vault.is_dir() { return; }
     let Some(cue) = correction_cue(text) else { return; };
     let (project, project_root) = crate::ops::resolve_proj_pair(None, Some(cwd));
     if project.is_empty() || !Path::new(&project_root).is_absolute() { return; }
@@ -1002,12 +1002,16 @@ fn detach_command(cmd: &mut Command) {
 }
 
 fn spawn_detached_args(args: &[&std::ffi::OsStr]) {
-    let Ok(exe) = env::current_exe() else { return; };
+    let exe = match env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => { eprintln!("lmemory: cannot resolve capture worker: {e}"); return; }
+    };
     let ldir = state_dir(); let _ = fs::create_dir_all(&ldir);
     let log_p = ldir.join("session-hook.log");
     let open_log = || OpenOptions::new().create(true).append(true).open(&log_p).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
     let mut cmd = Command::new(exe); cmd.args(args).stdin(Stdio::null()).stdout(open_log()).stderr(open_log());
-    detach_command(&mut cmd); let _ = cmd.spawn();
+    detach_command(&mut cmd);
+    if let Err(e) = cmd.spawn() { eprintln!("lmemory: cannot start capture worker: {e}"); }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -1092,6 +1096,20 @@ fn capture_reflect_state_file(agent: &str, sid: &str, tf: &Path) -> PathBuf {
     state_dir().join(format!("capture-reflect-{agent}-{}.json", &sha256_hex(key.as_bytes())[..16]))
 }
 
+// Some Codex hosts emit start/prompt but omit Stop. Only check the file
+// observed by this project's own previous hook, never walk old sessions.
+fn resume_codex_capture(vault: &Path, cwd: &str, sid: &str, file: &str, remember: bool) {
+    if !import::agent_allowed("codex") || import::capture_disabled_by_env() || !consented() || !Path::new(cwd).is_absolute()
+        || import::is_eval_or_temp_cwd(cwd) || import::excluded_project(cwd)
+        || session_opted_out("codex", sid) { return; }
+    let root = project_root(cwd);
+    if crate::assist::enabled_for(vault, &root) {
+        spawn_detached_args(&["capture".as_ref(), "--vault".as_ref(), vault.as_os_str(),
+            "--agent".as_ref(), "codex".as_ref(), "import-bg".as_ref(), file.as_ref(),
+            sid.as_ref(), root.as_ref(), if remember { "handoff-prompt" } else { "handoff-start" }.as_ref()]);
+    }
+}
+
 pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let (mut which, mut agent, mut vault_ov, mut rest, mut i) = (String::new(), "claude".to_string(), vault_opt.map(Path::to_path_buf), Vec::new(), 0);
     while i < args.len() {
@@ -1102,6 +1120,7 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             _ => { rest.push(args[i].clone()); i += 1; }
         }
     }
+    if !import::agent_allowed(&agent) && which!="start" { return 0; }
     if which == "import-bg" {
         if rest.is_empty() || in_distill_env() || import::capture_disabled_by_env() || !consented() { return 0; }
         let (tp, sid, cwd, trigger) = (
@@ -1111,6 +1130,15 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             rest.get(3).map(String::as_str).unwrap_or("end"),
         );
         if import::is_eval_or_temp_cwd(cwd) { return 0; }
+        if agent == "codex" && matches!(trigger, "handoff-prompt" | "handoff-start") {
+            if let Some(v) = vault_ov.or_else(|| vault_path(None)).filter(|p| p.is_dir()) {
+                if let Err(e) = crate::assist::reconcile_codex(&v, cwd, sid, &tp, trigger == "handoff-prompt") {
+                    eprintln!("lmemory: Codex handoff failed: {e}");
+                    return 1;
+                }
+            }
+            return 0;
+        }
         let lock_name = capture_import_lock_name(&agent, sid, &rest[0]);
         let Ok(Some(_bg_guard)) = (if trigger == "turn" {
             try_acquire_named_lock(&lock_name)
@@ -1126,19 +1154,23 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                         .map(|(asks, actions)| should_reflect_from_asks(&sf, &asks, actions))
                         .unwrap_or((false, 0, 0));
                     if do_reflect {
-                        if let Ok((_, _, _, dist_fail)) = import::import_single_file_reflect(&v, &tp, Some(&agent), cid_o, cwd_o) {
-                            if !dist_fail {
-                                record_reflect_state(&sf, turn_count, action_count);
-                            }
+                        match import::import_single_file_reflect(&v, &tp, Some(&agent), cid_o, cwd_o) {
+                            Ok((_, _, _, false)) => record_reflect_state(&sf, turn_count, action_count),
+                            Ok(_) => eprintln!("lmemory: {agent} reflection incomplete, keeping previous checkpoint"),
+                            Err(e) => { eprintln!("lmemory: {agent} turn import failed: {e}"); return 1; }
                         }
-                    } else {
-                        let _ = import::import_single_file_local(&v, &tp, Some(&agent), cid_o, cwd_o);
+                    } else if let Err(e) = import::import_single_file_local(&v, &tp, Some(&agent), cid_o, cwd_o) {
+                        eprintln!("lmemory: {agent} local turn import failed: {e}");
+                        return 1;
                     }
-                } else if let Ok((_, _, _, dist_fail)) = import::import_single_file_reflect(&v, &tp, Some(&agent), cid_o, cwd_o) {
-                    if !dist_fail {
-                        if let Some((asks, actions)) = import::inspect_session_for_throttle(&tp, Some(&agent)) {
+                } else {
+                    match import::import_single_file_reflect(&v, &tp, Some(&agent), cid_o, cwd_o) {
+                        Ok((_, _, _, false)) => if let Some((asks, actions)) = import::inspect_session_for_throttle(&tp, Some(&agent)) {
                             record_reflect_state(&sf, asks.len(), actions);
-                        }
+                            if trigger=="end" {import::resume_after_capture(&v);}
+                        },
+                        Ok(_) => eprintln!("lmemory: {agent} reflection incomplete, keeping previous checkpoint"),
+                        Err(e) => { eprintln!("lmemory: {agent} end import failed: {e}"); return 1; }
                     }
                 }
             }
@@ -1171,6 +1203,9 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 if matches!(pl["source"].as_str().unwrap_or("").to_lowercase().as_str(), "compact" | "clear") { if let Some(v) = &res_v { reset_session_recalled(v, &agent, &sid); } }
                 if !tstr.is_empty() && Path::new(&tstr).is_file() { let (sc, _) = scan_agent_transcript(&agent, &sid, Path::new(&tstr)); mark_rehyd(sc.compacts); }
             }
+            if agent == "codex" {
+                if let Some(v) = &res_v { resume_codex_capture(v, &cwd, &sid, &tstr, false); }
+            }
             let mode = env::var("LMEMORY_INJECT").unwrap_or_default();
             if mode != "0" { if let Some(v) = res_v.filter(|p| p.is_dir()) { let t = hook_start(&v, &cwd, &mode, &agent, &sid); if !t.is_empty() {
                 if agent == "cursor" { println!("{}", json!({"additional_context": t})); }
@@ -1184,6 +1219,9 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 let quiet = session_nocapture(&agent, &sid, contains_no_capture(&text) || sc_opt.as_ref().is_some_and(|(s, _)| s.nocapture))
                     || import::excluded_project(&cwd);
                 let skip_capture = quiet || import::is_eval_or_temp_cwd(&cwd) || import::is_eval_prompt_text(&text);
+                if agent == "codex" && !skip_capture {
+                    resume_codex_capture(v, &cwd, &sid, &tstr, true);
+                }
                 if !import::capture_disabled_by_env() { append_correction_candidate(v, &agent, &sid, &cwd, &text, skip_capture); }
                 if agent != "cursor" {
                     let mode = env::var("LMEMORY_INJECT").unwrap_or_default();
@@ -1364,6 +1402,7 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         else if sub.is_empty() && !args[i].starts_with('-') { sub = args[i].clone(); i += 1; }
         else { rest.push(args[i].clone()); i += 1; }
     }
+    if !import::agent_allowed("antigravity") && sub!="start" { return 0; }
     if sub == "import-bg" {
         if rest.is_empty() || in_distill_env() || import::capture_disabled_by_env() || !consented() { return 0; }
         let (tp, cid, cwd, trigger) = (
@@ -1399,6 +1438,7 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                     if !dist_fail {
                         if let Some((asks, actions)) = import::inspect_session_for_throttle(&ftp, Some("antigravity")) {
                             record_agy_reflect_state(cid, &ftp, asks.len(), actions);
+                            if trigger=="end" {import::resume_after_capture(&v);}
                         }
                     }
                 }
@@ -1668,6 +1708,15 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
+    fn verify_existing_server_failure(vault:&Path) {
+        let mut status=Value::Null;
+        assert_eq!(import::import_sessions(Some(vault),&["--queue-status".into()],&mut status),0);
+        assert_eq!(status["unknown"],1);
+        let receipt=&status["unresolved"][0];
+        let args=["--confirm-unexecuted".into(),receipt["job"].as_str().unwrap().to_owned(),receipt["revision"].as_str().unwrap().to_owned()];
+        assert_eq!(import::import_sessions(Some(vault),&args,&mut status),0);
+    }
+
     #[test]
     fn agy_hook_stop_does_not_advance_throttle_state_on_distill_failure() {
         use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
@@ -1738,7 +1787,11 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(!sf.exists(), "throttle cursor must NOT advance when distill failed");
 
-        // Retry same turn without adding new turns -> must retry reflection and then record state
+        assert_eq!(cli_agy_hook(Some(&vault), &["import-bg".into(), tf_str.clone(), cid.into(), "/work/demo".into(), "stop".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst),1);
+        assert!(!sf.exists());
+        verify_existing_server_failure(&vault);
+        // A verified non-execution allows the same turn to be retried.
         assert_eq!(cli_agy_hook(Some(&vault), &["import-bg".into(), tf_str, cid.into(), "/work/demo".into(), "stop".into()]), 0);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         let st_txt = fs::read_to_string(&sf).expect("throttle state should exist after successful retry");
@@ -1933,6 +1986,10 @@ mod tests {
         assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str.clone(), sid.into(), "/work/demo".into(), "turn".into()]), 0);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(!sf.exists(), "codex throttle cursor must NOT advance when distill failed");
+        assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str.clone(), sid.into(), "/work/demo".into(), "turn".into()]), 0);
+        assert_eq!(hits.load(Ordering::SeqCst),1);
+        assert!(!sf.exists());
+        verify_existing_server_failure(&vault);
 
         assert_eq!(cli_capture(Some(&vault), &["--agent".into(), "codex".into(), "import-bg".into(), tf_str, sid.into(), "/work/demo".into(), "turn".into()]), 0);
         assert_eq!(hits.load(Ordering::SeqCst), 2);

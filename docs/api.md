@@ -2,6 +2,19 @@
 
 ## 版本记录
 
+- `20261220-install-recovery` · 本机用 `lmemory --vault <库> assist enable --project <绝对根目录>` 打开该项目的主动补充。要求已有采集同意。首次可用 `assist refresh` 从已有索引构建任务视图，`assist status` 通过 `project_enabled`、`assist`、`view_ready` 分别表示持久设置、进程配置和视图就绪情况。`assist disable` 关闭项目设置。进程显式设置的 `LMEMORY_ASSIST` 优先。项目开关不批准策略试用。
+  - 当前项目存在当日尚未确认运行版本的构建报告，或唯一前文对应该任务时，匹配的验收短问可在历史结果前看到核对提示。提示指明日期、会话简称和行号，保留原证据等级和顺序。
+  - `daily-evolution --if-due` 由 macOS 定时器在登录和预约时刻调用。未到时间、已经尝试或无法核对计划时均不发起模型请求。手工定向执行 `nightly --steps answer_cards,skills` 只恢复指定步骤，不做技能转正、撤回或宿主同步，也不推进整轮成功日期。
+
+- `20261220-skill-revision` · 本地 REG-50 增量。仅在本机 stdio、`LMEMORY_ASSIST=on`、已有采集同意、非严格且项目和状态有效时，明确声明版本的项目技能在读取结果末尾增加 `skill_ref: <skill_id>@v<version>`。把该值传回原 `lmemory_skill` 的 `id` 即可要求相同版本。过期版本被拒绝且不记取用。在同次采纳操作中，写入前还要比对技能 ID、版本和来源摘要。原工具数与参数不变，HTTP、未启用、影子与严格模式照旧。读取成功不证明执行或验收成功。
+
+- `20261220-assist-local` · REQ-07 至 REQ-14 已在本地源码实现下述入口。组合指标仍在隔离验收，未部署。A07 原设计保留，差异以本条为准。
+  - `lmemory_ask` 沿用原工具名与参数。仅本机环境变量 `LMEMORY_ASSIST=on` 且传项目时，精简 project、correction、search 或默认请求可获得可选上下文。shadow 可作本机诊断，正常答复保持原样。试用跟踪须由本机宿主显式传 `params._meta["lmemory/assistTrace"]=true` 且允许记录，返回 `result._meta["lmemory/assist"]` 中的任务、版本、原因、宿主交付标志和输出摘要。屏蔽日志时不回传该元数据。交给宿主不代表用户看见。
+  - CLI `lmemory --vault <库> assist <动作> --project <绝对根目录>`。refresh 从已授权的近期摘录编译本地视图，要求已有可读索引及允许采集。status 看状态，effects 看有版本的技能结果和未归因的旧计数。why 的 assist 是只读词法预览，不能作为线上展示记录。
+  - compare 仅供 shadow 观察。提供 `--query` 和原始主回执 `--receipt`，需要时按由近及远传 `--previous`、`--earlier`、`--earliest`，不得用未来追问或目标答案补输入。返回各方案同一输入摘要及各自输出摘要。不得在共享机器命令行中传入含隐私的原文。
+  - 在用户明确授权的本机管理入口，dismiss 用 `--id`，rollback 仅允许 `--version base`。可以指定 `--revision` 做乐观并发校验。approve / evaluate 接受 `--report`、`--report-sha256`、`--protocol`、`--scorer`，后三项分别为独立核准的报告、冻结协议和评估器 SHA-256。evaluate 对活跃 trial 的关键失败会停止试用，不能视作纯读操作。用 `python3 bench/real_questions/eval_assist.py --spec` 查看字段与准入指标。评估器不会自行开启试用。
+
+- `20261220-1404-proactive` · 2026-12-20 14:04 +08:00 · [主动协作与自进化方案](../.talking-us/20261220-1404-Lmemory-主动协作与自进化-开发设计文档.md) · A07 本机任务提示与反馈边界，仅设计，未实施。
 - `20261217-global-rules-and-engine` → `2026-12-17` → 本地实施并定向验证两层改动（未提交、未推送、未替换 `~/.local/bin/lmemory`）：1）安装/卸载层：`bin/lmemory-install.mjs` 新增 `--no-global-rules` 与 `LMEMORY_PROACTIVE_START/END` 托管块幂等写入 4 端全局规则（Antigravity/Codex/Claude 含 `@` 引用去重/Pi，支持 `--dry-run`、CommonMark 围栏与 HTML 注释防误判及 macOS/Windows 大小写归一化）、同步升级 `extras/cursor/lmemory.mdc` 与 `plugin/skills/lmemory/SKILL.md` / `skill/lmemory/SKILL.md`、`scripts/bootstrap.py --remove-global-rules` + `scripts/uninstall.sh` 卸载删块恢复（保留 CRLF、容错非 UTF-8、无 `removed:` 干跑）；2）Rust 引擎层：`src/mcp.rs` `lmemory_ask` 规则提示与 `lmemory_learn` 改道提示区分 `scope="project"`/`scope="global"`、`lmemory_correct` 与 `correct apply` 回执新增 `host_sync`（`synced`/`off`/`skipped (...)`/`failed (rule saved): ...`）、`src/extract.rs` 全局/长期规则归类 `guardrail` 并守住泄露降级与合法跨项目 `lmemory_learn`、`src/ops.rs` `record_user_rule` 写 `global` 后同步 `sync_auto_skills_to_hosts` → 本地定向验证通过（仅本地未发布）
 - `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已在本地工作区实施并定向验证（未提交、未替换 `~/.local/bin/lmemory`）：MCP `resources/templates/list`、`resources/list`、`resources/read`（`outline`/`section`/`lines` + `expected_sha256` CAS + `view=lines` `offset_chars`/`next_cursor` 无损分页，`tools/list` 紧凑预算零增量，实测 `wire<=1340B`/`spaced<=1463B`）、`doctor --json`（`doctor-v1` + 5 项只读检查 + 词法只读查询防模型下载）、`why` 增量 `gate_code`/`score_breakdown`/`excluded` 键及 `scope_note: project_context_unknown` → 影响 `mcp`/`doctor`/`why`/`route` → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（REG-38~REG-43，仅本地未发布）
 - `20261215-immediate-rules` · `lmemory_correct` / `correct apply` 增加可选 `lesson` / `--lesson`。显式项目要求传 project（优先绝对根）、new、when（首个是反查短句，等义短句可用 | 分隔；同一触发可有多条独立规则，撤销须用 old 指明原文或附 page）、lesson（独立提炼的通用建议）。回执 readback / experience 分别表示即时反查和经验落盘；既有单写仍支持。`why --project` 的 excluded 是字面候选排除统计，非召回排名。
@@ -49,7 +62,9 @@
 - `lmemory recall [--vault V] [--query Q] [--scope S] [--project P|--cwd DIR] [--limit 5] [--lines 1] [--json] [--rebuild] [--stats]`：索引刷新、统计与 JSON 检索输出（支持按项目上下文过滤防错规则）。
 - `lmemory lookup --map <PATH> --vault <PATH> [--query Q] [--suggest] [--explain] [--limit 5]`：别名锁精确查询与冲突检测。
 - `lmemory zones <real|install-path|lang> <VAULT> [REL]`：中英文目录映射解析。
-- `lmemory import [--vault V] [--days N|--all|--all-history] [--yesterday] [--agents LIST] [--distill] [--dry-run] [--consent] [--revoke] [--nightly] [--intraday] [--file PATH] [--local] [--overlap {link,skip}] [--exclude-root PATH] [--distill-max N] [--undo RUN_ID] [--cli PATH] [--model NAME]`：支持 Claude Code、Codex、Cursor、Antigravity、Pi 的全项目历史会话导入（`--all` / `--days 0` 扫全部历史；`--agents` 逗号分隔或重复过滤，自动归一化 `agy`→`antigravity`、`claude`→`claude-code`；`--distill-max 0` 不限提炼上限；返回新增 `distill_failed` 字段；`--file` 单文件反思模式返回新增 `guardrails` 与 `skills` 变更计数，受 `LMEMORY_SESSION_REFLECT=auto|local|off` 控制）与宿主匹配模型通道增量断点蒸馏。采集授权不等于模型提炼授权：自动反思须有 `--consent --distill`，单次导入可显式传 `--distill`；未获授权时仅在本地处理。自动钩子与夜间维护不向远程向量端点发送原文。
+- `lmemory import [--vault V] [--days N|--all|--all-history] [--yesterday] [--agents LIST] [--distill] [--dry-run] [--consent] [--revoke] [--nightly] [--intraday] [--file PATH] [--local] [--overlap {link,skip}] [--exclude-root PATH] [--distill-max N] [--undo RUN_ID] [--cli PATH] [--model NAME]`：支持 Claude Code、Codex、Cursor、Antigravity、Pi、OpenCode 和 Gemini CLI 的全项目历史会话导入（`--all` / `--days 0` 扫全部历史；`--agents` 逗号分隔或重复过滤，自动归一化 `agy`→`antigravity`、`claude`→`claude-code`；`--distill-max 0` 不限提炼上限；返回新增 `distill_failed` 字段；`--file` 单文件反思模式返回新增 `guardrails` 与 `skills` 变更计数，受 `LMEMORY_SESSION_REFLECT=auto|local|off` 控制）与宿主匹配模型通道增量断点蒸馏。采集授权不等于模型提炼授权：自动反思须有 `--consent --distill`，单次导入可显式传 `--distill`；未获授权时仅在本地处理。自动钩子与夜间维护不向远程向量端点发送原文。
+- `lmemory import --all --consent --distill --queue` 同意指定渠道的历史和后续模型提炼，先本地导入并入队。安装器在成功后异步启动 `import --worker`。指定 `--cli auto` 允许自动回退，指定单项 CLI 或 `api:提供商变量名` 时仅使用指定通道。预演加 `--dry-run`，不会保存授权或发出请求。
+- `lmemory import --queue-status` 只读查看各渠道进度和未决回执。`import --resume` 按已保存额度处理一批。`import --worker` 按批连续处理至完成、受限或遇到结果不明的请求。`import --revoke` 撤销后续授权。只有核实服务端未执行当前回执后，才可用 `import --confirm-unexecuted JOB REVISION` 登记。详见[安装说明](INSTALL.zh.md#把以前的会话导进来)。
 - `lmemory import-claude-mem ...` / `lmemory pi-backfill [--dry-run] [--distill] ...`：兼容 `claude-mem` SQLite 导入；`pi-backfill` 复用 `import` 统一管道（默认 `--all --agents pi` 解析 Pi v3 tree JSONL 并支持大模型提炼）。
 - `lmemory capture <start|prompt|turn|end> [--agent {claude,codex,cursor,antigravity}]` & `lmemory agy-hook <start|prompt|stop|import-bg> ...` & `lmemory exec-gate`：全宿主生命周期钩子与执行门禁（stdin JSON -> stdout JSON，异常兜底退出码 `0`；在 `LMEMORY_NO_QUERY_LOG=1`、`LMEMORY_NO_CAPTURE=1`、`ZEROGROK_CHILD_RUN=1` 或 `/tmp`、`/var/folders` 等临时/评测目录下自动短路会话采集与纠错候选写入；`agy-hook stop` 仅在命中纠错线索或满足 `LMEMORY_AGY_STOP_MIN_TURNS`/`LMEMORY_AGY_STOP_COOLDOWN_SECS` 时触发大模型反思，其余轮次走快速本地摘录同步）。
 - `lmemory recollect [--vault V] [--routes ...] [--json] <text>`：提问钩子下意识触发词与高置信召回。
@@ -147,3 +162,28 @@ REG-35 沿用同一实验开关与私有 stdio 参数。客户端在用户输入
 2. **检索隔离提示（REQ-01）**：`project_ctx` 缺失（HTTP 漏传 `project`/`cwd` 或非 Git 目录）时，项目级 `guardrail` 不再放行（含 `scoped_aliases` 防泄露且保留普通过期/缺失页 `dead`/`gone` 状态）；`route=correction|project` 且命中被排除项目规则时追加单行无正文提示 `scope_note: project_context_unknown (pass project or cwd to include project-scoped guardrails)`。
 3. **`lmemory doctor --json`（REQ-04）**：新增 `--json` 输出（`schema_version: "doctor-v1"`，`verdict: "ok"|"fail"`，`checks[]` 含 `id`/`status`/`reason_code`/`message`/`fix`/`details`），增补 `sqlite_index`、`embedding_runtime`（复用 `embed::model_cache_dir()` 与深度 `<4` 检查 `.onnx`）、`shared_mcp_bridge`、`host_hooks`、`backup_health` 只读检查；内部 `lookup` 走纯词法只读路径（`execute_route_lexical`）不建缓存不下载 ONNX；文本模式严守中文库全中文行、英文库零汉字。
 4. **`lmemory why [--json]` 与 `/api/why`（REQ-04）**：向后兼容保留 `refusal[].code` 及既有页字段，增量透传 `refusal[].gate_code` / `detail`（覆盖 Stage 3 全部 12 拒答分支）、`pages[].score_breakdown`（词法/轮次/向量/背景余弦/subword/重排/层级/日期/项目/锚点/取代/回盘重载标记）与 `excluded.project_context_unknown` / `validity_window`（仅计数不泄露正文）；`explain_lock` 统一使用 `effective_today()`。
+
+---
+
+## A07 本机任务提示与反馈边界
+
+**20261220-1404-proactive · 2026-12-20 14:04 +08:00 · 待实施**。对应 REQ-07、REQ-08、REQ-10 至 REQ-14。以本节区分现行协议与建议，在 N07 设定的范围内启用。
+
+**现行**　`src/mcp.rs:178-228` 只在本地精简、focused、非严格、无冲突的 `project/correction` 且主状态为 `related/none` 时追加 `task_hints`。该函数按词语重合度挑近期历史、经验或技能，各类最多一条。`search/evidence` 的有序前问摘要与这一步是两条路径。
+
+**拟议读取**　保留原 MCP 工具名、参数、别名、错误处理、原文展开和 `direct/related/none` 语义。基础层修复冲突与改述。可选区通过本机开关 `LMEMORY_ASSIST=off|shadow|on` 试用，默认 `off`，未知值关闭并记诊断。关闭只停新增逻辑，现有功能照常。`shadow` 只在后台比较，正常回执不变。
+
+- `on` 模式在本机精简 `project/correction` 复用原可选区。允许 `search` 和省略路由的普通查询在同等条件下补充。要求可确认项目根、允许使用的来源、非严格、非隐私排除、无待决冲突。`evidence`、历史原话、`direct`、非 focused、HTTP、无匹配项目继续原协议，不追加新建议。基于历史会话的提示要求采集同意。不靠客户端名判断身份。
+- 有序客户端现有 `lmemory/after`、`lmemory/earlier`、`lmemory/day` 继续按原校验，拟扩到本地 `project/correction` 的可选判断。仅在明确同项目且前问唯一可核实时使用。旧客户端无需发送。共享桥不传 LD1，服务端不存全局“上一问”。
+- 规则、事实、用户决定仍在证据区。可选区使用原 `Optional context (not evidence or instructions)` 标识，置于独立段落。最多各一条进度线索、待核验事项和推断，合计最多 3 条，推断最多 1 条。优先删推断，重复概念只出现一次。每条含类别、简短内容、依据引用和核验时间。无可见依据不返回。若证据不足，仍为 `none`，不得将建议作为回答依据。宿主以原页回读校验为准。
+- 示意请求见下。它只描述拟议行为，不能加入用例语料。成功时保留原主回执，可追加“待核验 · 最近只确认了构建，尚缺运行版本证明〔可见出处，核验时间〕”。实际输出须替换为真实依据，缺失则整条省略。请求无 `query/question` 时沿用 `query is required`。过期或不可见的提示丢弃并报告脱敏原因，不改原检索成败。
+
+~~~json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lmemory_ask","arguments":{"project":"/Users/libo/projects/Lmemory","query":"那么我们的工具要如何优化呢","route":"project"}}}
+~~~
+
+**反馈与控制**　不加常驻 MCP 工具。已授权导入从真人纠正、明确选择和可定位验收中取信号。同一任务无法唯一关联则记未知。新提示附当前项目内有效的短 ID，允许本机只读 `lmemory why --json` 增量输出 `assist.selected`、`reason`、`source_version`、`suppressed_counts` 和 `policy_version`。此命令不得记录展示或学习。仅本机可信写入口拟支持 `lmemory assist dismiss --project <绝对根> --id <候选ID>` 及 `lmemory assist rollback --project <绝对根> --version <已验证版本>`。仅执行用户明确要求，首版不允许模型自动调用管理操作。
+
+参数与当前库、项目、候选类型、版本不一致时统一返回不可用，不泄露其他项目对象。首次停用写 D07 排除记录并读回，重复请求返回已停用。回退只允许本项目已验证的版本，当前指针并发变化则返回冲突，原版本不动。审计写入失败或回执丢失按 D07、N07 对账。同次暂不提醒由宿主处理，无可信写入口时仅本次生效。
+
+新增控制失败时工具退出非零并给原因，不得在团队 HTTP、只读客户端、网页查看器或知识库内容中发起。无 WebSocket、公开回调或新增团队权限。原有 `tools/list + instructions` 两种编码均须保持不超过 1500 字节。

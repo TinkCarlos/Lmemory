@@ -1,4 +1,3 @@
-use crate::associate;
 use crate::canonical;
 use crate::config::{vault_path, vault_settings, vault_state_dir};
 use crate::index;
@@ -215,22 +214,22 @@ fn explain_project(vault: &Path, question: &str, lang_opt: Option<&str>, ctx: Op
     let vlang = zones::lang(vault);
     let lang = match lang_opt { Some("en") => "en", Some("zh") => "zh", _ => vlang.as_str() };
     let lock = explain_lock(vault, &q, ctx);
-    let Ok(mut con) = index::connect(&index::cache_path(vault)) else {
+    let Ok(mut con) = index::preview_snapshot(vault) else {
         return json!({
             "question": q, "lang": lang, "vault_lang": vlang, "vault": vault.to_string_lossy(),
             "lock": lock, "confidence": "none", "margin": 0.0, "partial": false, "clipped": false,
             "words": { "raw": [], "used": [], "absent": [] }, "pages": [], "assoc": [], "conflict": Value::Null,
             "kb": [], "kb_only": false, "slots": { "n": DEFAULT_LIMIT, "k": DIRECT_FIRST },
-            "refusal": [{ "code": "r_no_words" }], "cards": { "on": false, "total": 0, "digest_max": 30, "overlap": [], "from_pages": [], "hot_days": 30 },
+            "refusal": [{ "code": "r_index_unavailable" }], "cards": { "on": false, "total": 0, "digest_max": 30, "overlap": [], "from_pages": [], "hot_days": 30 },
             "mention": { "hook_on": false, "index_on": false, "hook": [], "pages": [], "history": [] }, "verdict": "none"
         });
     };
     let mut res = if q.is_empty() {
-        let _ = index::refresh(vault, &mut con, false);
         recall::RecallResult { confidence: "none".into(), ..Default::default() }
     } else {
-        recall::recall_with_project(vault, &mut con, &q, "", (DEFAULT_LIMIT, DIRECT_FIRST), 0, true, true, ctx)
+        recall::recall_with_models(vault, &mut con, &q, "", (DEFAULT_LIMIT, DIRECT_FIRST), 1, false, true, ctx, false)
     };
+    let supplemental = res.present_rule_supplement();
     res.assoc.retain(|a| !crate::route::hit_belongs_to_other_project(vault, &a.rel, &q, ctx, true));
     let qa = analyze_query(&q);
     let raw_words = if q.is_empty() { Vec::new() } else { qa.raw_tokens.clone() };
@@ -241,9 +240,10 @@ fn explain_project(vault: &Path, question: &str, lang_opt: Option<&str>, ctx: Op
     let top_score = res.hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
     let pages: Vec<Value> = res.hits.iter().enumerate().map(|(idx, h)| {
         let mut info = page_facts(&con, vault, &h.rel, &res.query_tokens, &qname, h.score, top_score);
-        let (replaces, replaced_by) = associate::supersede_sides(&con, vault, &h.rel);
+        let (replaces, replaced_by) = res.relations.verified_sides(&con, vault, &h.rel);
         let reordered = res.conflict.as_ref().is_some_and(|c| c.reorder && h.rel == c.newer && idx == 0);
         if let Some(obj) = info.as_object_mut() {
+            obj.insert("how".into(), json!(h.how));
             obj.insert("n".into(), json!(idx + 1));
             obj.insert("conflict".into(), json!(h.conflict.clone().unwrap_or_default()));
             obj.insert("replaces".into(), json!(replaces));
@@ -282,14 +282,15 @@ fn explain_project(vault: &Path, question: &str, lang_opt: Option<&str>, ctx: Op
     let shown_rels: Vec<String> = res.hits.iter().map(|h| h.rel.clone()).collect();
     let verdict = if lock.get("state").and_then(Value::as_str) == Some("locked") { "locked" }
         else if res.confidence == "none" { "none" }
-        else if res.partial { "partial" } else { "answer" };
+        else if res.partial || res.conflict.as_ref().is_some_and(|c| !c.sure) { "partial" } else { "answer" };
     json!({
         "question": q, "lang": lang, "vault_lang": vlang, "vault": vault.to_string_lossy(),
         "lock": lock, "confidence": res.confidence, "margin": res.margin, "partial": res.partial, "clipped": res.clipped,
         "words": { "raw": raw_words, "used": used_words, "absent": absent_words },
         "pages": pages, "assoc": assoc_json, "conflict": res.conflict, "kb": res.kb, "kb_only": kb_only,
-        "slots": { "n": DEFAULT_LIMIT, "k": DIRECT_FIRST }, "refusal": refusal,
+        "slots": { "n": DEFAULT_LIMIT, "k": DIRECT_FIRST, "supplemental_rule": supplemental }, "refusal": refusal,
         "excluded": exclusions(vault, &con, &raw_words, ctx),
+        "project_rules": res.rule_trace.explain(&res.hits, verdict == "locked", crate::config::strict_mode(vault)),
         "cards": explain_cards(vault, &q, &res),
         "mention": explain_mention(vault, &q, &shown_rels.iter().take(1).cloned().collect::<Vec<_>>(), ctx.is_none()),
         "verdict": verdict
@@ -373,7 +374,11 @@ pub fn why_blocks(exp: &Value) -> Vec<Value> {
 
     h(&mut out, if en { "6. Conflicts & supersession" } else { "六、新旧冲突与取代" });
     if let Some(cf) = exp.get("conflict").filter(|v| !v.is_null()) {
-        p(&mut out, format!("{} ({}) > {} ({})", cf["newer"].as_str().unwrap_or(""), cf["newer_day"].as_str().unwrap_or(""), cf["older"].as_str().unwrap_or(""), cf["older_day"].as_str().unwrap_or("")));
+        let relation = match (cf["sure"].as_bool() == Some(true), en) {
+            (true,true) => "explicitly replaces", (true,false) => "明确取代",
+            (false,true) => "needs verification against", (false,false) => "与下列记录互斥，待核实",
+        };
+        p(&mut out, format!("{} ({}) {relation} {} ({})", cf["newer"].as_str().unwrap_or(""), cf["newer_day"].as_str().unwrap_or(""), cf["older"].as_str().unwrap_or(""), cf["older_day"].as_str().unwrap_or("")));
     } else { p(&mut out, if en { "No top conflict.".into() } else { "无新旧冲突。".into() }); }
 
     h(&mut out, if en { "7. Knowledge base" } else { "七、参考资料库" });
@@ -422,7 +427,17 @@ pub fn cli_why(vault_opt: Option<&Path>, question: &str, lang_opt: Option<&str>,
     };
     if !v.is_dir() { eprintln!("memory folder does not exist: {}", v.display()); return 1; }
     let ctx = recall::RecallProjectCtx::local(project);
-    let exp = explain_project(&v, question, lang_opt, ctx.as_ref());
+    let mut exp = explain_project(&v, question, lang_opt, ctx.as_ref());
+    if as_json && exp.is_object() && (crate::assist::enabled_for(&v,ctx.as_ref().map_or("",|c|&c.project_root)) || crate::assist::observing()) {
+        let blocked = exp["verdict"] == "locked" || exp["conflict"]["sure"] == false;
+        if blocked {
+            exp["assist"]=json!({"reason":"restricted","selected":[]});
+        } else {
+            let receipt=exp["pages"].to_string();
+            exp["assist"]=crate::assist::preview(&v,ctx.as_ref(),question,&receipt).info;
+            exp["assist"]["basis"]=json!("lexical_preview");
+        }
+    }
     println!("{}", if as_json { serde_json::to_string_pretty(&exp).unwrap_or_default() } else { render_why_text(&exp) });
     0
 }

@@ -1,8 +1,8 @@
 use crate::config::{env_flag_on, expand_tilde, sha256_hex, VERSION};
 use crate::index;
 use crate::ops::{
-    adopt_skill, experience_digest_on, learn_experience, load_users_file, match_user_token, note_now,
-    show_skill, skills_listing, team_changes_text, team_record, record_user_rule,
+    adopt_skill_revision, experience_digest_on, learn_experience, load_users_file, match_user_token, note_now,
+    skill_receipt, skills_listing, team_changes_text, team_record, record_user_rule,
     user_opens_bank, GuardrailInput, UserEntry,
 };
 use crate::recall::RecallProjectCtx;
@@ -137,7 +137,21 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
     tools
 }
 
+#[cfg(test)]
 fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, user_opt: Option<&UserEntry>, auth_kind: &str, tool_name: &str, args: &serde_json::Map<String, Value>, meta: Option<&serde_json::Map<String, Value>>) -> (String, bool, bool) {
+    call_with_trace(cfg, vault_opt, RequestIdentity { bank_label, user_opt, auth_kind }, tool_name, args, meta, &mut Value::Null)
+}
+
+struct RequestIdentity<'a> {
+    bank_label: &'a str,
+    user_opt: Option<&'a UserEntry>,
+    auth_kind: &'a str,
+}
+
+fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: RequestIdentity<'_>,
+    tool_name: &str, args: &serde_json::Map<String, Value>, meta: Option<&serde_json::Map<String, Value>>,
+    trace: &mut Value) -> (String, bool, bool) {
+    let RequestIdentity { bank_label, user_opt, auth_kind } = identity;
     let may_write = cfg.allow_write && user_opt.is_none_or(|u| u.role != "read");
     let eff_lbl = if !bank_label.is_empty() { bank_label } else { cfg.label.as_str() };
     let pfx = if eff_lbl.is_empty() { String::new() } else { format!("vault_label: {eff_lbl}\n") };
@@ -177,11 +191,17 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
             }
             let project = args.get("project").or_else(|| args.get("cwd")).and_then(Value::as_str).unwrap_or("");
             let mut pctx = if cfg.is_http { RecallProjectCtx::from_arg(project) } else { RecallProjectCtx::local(project) };
-            if !cfg.is_http && matches!(sarg("route"), "search" | "evidence") {
+            let route = args.get("route").and_then(Value::as_str).unwrap_or("search");
+            let assist = !cfg.is_http && cfg.compact_receipts
+                && matches!(route,"project"|"correction"|"search") && !project.is_empty()
+                && pctx.as_ref().is_some_and(|ctx| crate::assist::enabled_for(v,&ctx.project_root))
+                && !crate::recall::private_query(q,pctx.as_ref()) && !crate::config::strict_mode(v)
+                && crate::capture::focused_start(&env::var("LMEMORY_INJECT").unwrap_or_default());
+            if !cfg.is_http && (matches!(sarg("route"), "search" | "evidence") || assist) {
                 if let (Some(ctx), Some(meta)) = (&mut pctx, meta) {
                     if let Some(key) = meta.get("lmemory/after") {
                         let mut history = vec![key];
-                        if crate::embed::dialogue_enabled() {
+                        if env_flag_on("LMEMORY_DIALOGUE", false) || assist {
                             if let Some(value) = meta.get("lmemory/earlier") {
                                 let Some(list) = value.as_array().filter(|v| v.len() <= 2) else {
                                     return ("invalid earlier questions".into(), true, false);
@@ -220,12 +240,40 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
             match response {
                 Ok((mut b, stale_hit)) => {
                     if stale_hit { entry.needs_refresh = true; }
-                    if !cfg.is_http && cfg.compact_receipts && matches!(sarg("route"), "correction" | "project")
+                    let task = assist && crate::assist::task_query(q)
+                        && !b.contains("recall_conflict:") && (b.starts_with("memory: related") || b.starts_with("memory: none"));
+                    if !task && !cfg.is_http && cfg.compact_receipts && matches!(sarg("route"), "correction" | "project")
                         && crate::capture::focused_start(&env::var("LMEMORY_INJECT").unwrap_or_default())
                         && !crate::config::strict_mode(v) && !b.contains("recall_conflict:") && (b.starts_with("memory: related") || b.starts_with("memory: none"))
                     {
                         let root = pctx.as_ref().map_or("", |c| c.project_root.as_str());
                         b.push_str(&crate::ops::task_hints(&entry.con, v, root, q));
+                    }
+                    drop(guard);
+                    if task {
+                        let extra=crate::assist::preview(v,pctx.as_ref(),q,&b);
+                        if meta.is_some_and(|m| m.get("lmemory/assistTrace")==Some(&Value::Bool(true))) && !crate::config::no_query_log() {
+                            // Opt-in metadata describes delivery to the host, never user approval.
+                            *trace=json!({"task_id":extra.info["task_id"],"version":extra.info["policy_version"],
+                                "reason":extra.info["reason"],"delivered":!extra.text.is_empty(),
+                                "output_sha256":crate::config::sha256_hex(extra.text.as_bytes())});
+                        }
+                        if !extra.text.is_empty() {
+                            // Put the handoff before historical hits without
+                            // promoting it to evidence or changing their ranks.
+                            let at = if extra.info["selected"][0]["reason"] == "runtime_verification" {
+                                b.find("\nrecall:\n").unwrap_or(b.len())
+                            } else { b.len() };
+                            b.insert_str(at, &extra.text);
+                        } else if matches!(route,"correction"|"project") &&
+                            matches!(extra.info["reason"].as_str(),Some("unavailable_state"|"unavailable_project"|"restricted")) {
+                            // A missing optional projection must not break legacy suggestions.
+                            let Ok(conns)=cfg.conns.lock() else {return ("Failed to lock recall connection".into(),true,false)};
+                            if let Some(e)=conns.get(&vb){
+                                let root=pctx.as_ref().map_or("",|c|c.project_root.as_str());
+                                b.push_str(&crate::ops::task_hints(&e.con,v,root,q));
+                            }
+                        }
                     }
                     let hint = if !may_write || !crate::extract::rule_signal(q) { "" }
                         else if experience_digest_on() {
@@ -289,10 +337,16 @@ fn call_tool(cfg: &ServerConfig, vault_opt: Option<&Path>, bank_label: &str, use
                     let root = if Path::new(cwd).is_absolute() {
                         RecallProjectCtx::from_arg(cwd).map(|ctx| ctx.project_root).unwrap_or_default()
                     } else { String::new() };
-                    match show_skill(v, id, may_write && !crate::config::no_query_log(), Some(&root)) {
-                        Ok(mut t) => {
+                    let versioned = !cfg.is_http && crate::assist::enabled_for(v,&root) && !crate::config::strict_mode(v)
+                        && crate::capture::consented() && !root.is_empty() && !crate::import::excluded_project(&root);
+                    match skill_receipt(v, id, may_write && !crate::config::no_query_log(), Some(&root), versioned) {
+                        Ok((mut t, revision)) => {
+                            if let Some(rev) = &revision {
+                                t.push_str(&format!("\nskill_ref: {}@v{}",rev.id,rev.version));
+                            }
                             if do_adopt {
-                                match adopt_skill(v, id, "MCP", "lmemory_skill_adopt", Some(&root)) {
+                                let target = revision.as_ref().map_or(id, |r|r.id.as_str());
+                                match adopt_skill_revision(v, target, "MCP", "lmemory_skill_adopt", Some(&root), revision.as_ref()) {
                                     Ok(js) => {
                                         if js.get("promoted").and_then(|x| x.as_bool()) == Some(true) {
                                             cfg.invalidate_vault(v);
@@ -411,7 +465,7 @@ fn parse_query_params(raw_q: &str) -> Result<HashMap<String, String>, &'static s
     Ok(map)
 }
 
-fn resolve_safe_vault_md(vault: &Path, rel: &str) -> Result<(PathBuf, String, String), (i64, &'static str)> {
+pub(crate) fn resolve_safe_vault_md(vault: &Path, rel: &str) -> Result<(PathBuf, String, String), (i64, &'static str)> {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
         return Err((-32003, "ACCESS_DENIED"));
     }
@@ -455,7 +509,7 @@ fn resolve_safe_vault_md(vault: &Path, rel: &str) -> Result<(PathBuf, String, St
     Ok((cur, norm_rel, canon_rel))
 }
 
-fn read_regular_md_bounded(path: &Path) -> Result<Vec<u8>, (i64, &'static str)> {
+pub(crate) fn read_regular_md_bounded(path: &Path) -> Result<Vec<u8>, (i64, &'static str)> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(target_os = "macos")]
@@ -780,7 +834,9 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
             let tn = p.and_then(|x| x.get("name")).and_then(|n| n.as_str()).unwrap_or("");
             let am = p.and_then(|x| x.get("arguments")).and_then(|a| a.as_object()).unwrap_or(&empty);
             let meta = p.and_then(|params| params.get("_meta")).and_then(Value::as_object);
-            let call = || call_tool(cfg, vault_opt, bank, user_opt, auth_k, tn, am, meta);
+            let mut trace=Value::Null;
+            let mut call = || call_with_trace(cfg, vault_opt, RequestIdentity { bank_label: bank, user_opt, auth_kind: auth_k },
+                tn, am, meta, &mut trace);
             let (mut text, is_err, refused) = if meta.is_some_and(|m| m.get("lmemory/noLog") == Some(&Value::Bool(true))) {
                 crate::config::without_query_log(call)
             } else { call() };
@@ -797,7 +853,9 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
                 }
             }
             cfg.metrics.record_call(if !bank.is_empty() { bank } else if !cfg.label.is_empty() { &cfg.label } else { "default" }, tn, is_err, refused, t0.elapsed().as_millis() as u64);
-            Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {"content": [{"type": "text", "text": text}], "isError": is_err}}))
+            let mut result=json!({"content":[{"type":"text","text":text}],"isError":is_err});
+            if !trace.is_null(){result["_meta"]=json!({"lmemory/assist":trace});}
+            Some(json!({"jsonrpc":"2.0","id":id_val,"result":result}))
         }
         o => Some(json!({"jsonrpc": "2.0", "id": id_val, "error": {"code": -32601, "message": format!("method not found: {o}")}})),
     }

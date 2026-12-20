@@ -31,7 +31,7 @@ static HISTORY_CTX_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)我问|之前问|当时|那时|那次|历史对话|上次问|问过|问的|怎么答|说过什么|\b(?:asked|said|conversation|chat|previously\s+asked|at\s+the\s+time)\b").unwrap()
 });
 static PRIOR_ANSWER_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)当时|那时|原话|最初|原先|怎么答|(?:上次|之前|曾经|以前|昨天|昨晚)[^。！？\n]*(?:怎么|如何)回答|说过什么|\b(?:originally|at the time|previously asked|(?:previous|last|earlier) (?:chat|conversation)|what did .{1,24} say)\b").unwrap()
+    Regex::new(r"(?i)当时|那时|原话|最初|原先|怎么答|(?:旧|原来的|以前的|之前的)(?:规则|决定|约定|要求)|(?:上次|之前|曾经|以前|昨天|昨晚)[^。！？\n]*(?:怎么|如何)回答|说过什么|\b(?:originally|at the time|previously asked|(?:previous|last|earlier|old) (?:chat|conversation|rule|policy|decision)|what did .{1,24} say)\b").unwrap()
 });
 static CURRENT_DECISION_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)现在|目前|最新|现行|仍然|还要|如今|\b(?:current(?:ly)?|now|latest|still|today)\b").unwrap()
@@ -184,7 +184,32 @@ pub struct ScoreBreakdown {
     pub anchor_adj: f64,
     pub supersede_mult: f64,
     pub guardrail_fast_lane: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_match: Option<&'static str>,
     pub stale_revalidated: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuleTrace {
+    checked: usize,
+    valid: usize,
+    filtered: HashMap<&'static str, usize>,
+    matches: Vec<(String, &'static str)>,
+}
+
+impl RuleTrace {
+    pub(crate) fn explain(&self, hits: &[RecallHit], locked: bool, strict: bool) -> serde_json::Value {
+        let candidates = self.matches.iter().enumerate().map(|(n, (rel, channel))| {
+            let rank = hits.iter().position(|h| h.rel == *rel).map(|i| i + 1);
+            let output = if locked { "alias_lock" } else if strict { "strict" } else if rank.is_some() { "selected" }
+                else if *channel == "rephrased" {
+                    ["exact_evidence", "ambiguous", "missing_evidence", "preserve_evidence"].into_iter()
+                        .find(|s| self.filtered.contains_key(s)).unwrap_or("output_limit")
+                } else { "output_limit" };
+            serde_json::json!({ "rel": rel, "channel": channel, "candidate_rank": n+1, "rank": rank, "output": output })
+        }).collect::<Vec<_>>();
+        serde_json::json!({ "checked": self.checked, "valid": self.valid, "filtered": self.filtered, "matches": candidates })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,6 +252,8 @@ pub struct KbHit {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RecallResult {
     pub hits: Vec<RecallHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) supplemental_rule: Option<RecallHit>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assoc: Vec<AssocHit>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -263,6 +290,23 @@ pub struct RecallResult {
     pub(crate) stale_index_detected: bool,
     #[serde(skip)]
     pub(crate) project_context_unknown_excluded: usize,
+    #[serde(skip)]
+    pub(crate) rule_trace: RuleTrace,
+    #[serde(skip)]
+    pub(crate) relations: associate::Relations,
+}
+
+impl RecallResult {
+    // Keep the caller's original direct and associated slots intact. Receipt
+    // views lead with the extra rule, while raw recall preserves its limit.
+    pub(crate) fn present_rule_supplement(&mut self) -> bool {
+        if let Some(rule) = self.supplemental_rule.take() {
+            self.hits.insert(0,rule);
+            self.confidence = "low".into();
+            self.whole_question = false;
+            true
+        } else { false }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -296,7 +340,7 @@ impl RecallProjectCtx {
     pub(crate) fn local(raw: &str) -> Option<Self> {
         if !raw.trim().is_empty() { return Self::from_arg(raw); }
         let ctx = Self::from_arg(std::env::current_dir().ok()?.to_str()?)?;
-        (ctx.project_root.is_empty() || Path::new(&ctx.project_root).join(".git").exists()).then_some(ctx)
+        (!ctx.project_root.is_empty() && Path::new(&ctx.project_root).join(".git").exists()).then_some(ctx)
     }
 
     pub(crate) fn matches_rule(&self, name: &str, root: &str) -> bool {
@@ -315,6 +359,7 @@ impl RecallProjectCtx {
 #[derive(Debug, Clone)]
 struct TurnMatch {
     turn_idx: usize,
+    minute: Option<u32>,
     ask_raw: String,
     ans_raw: String,
     ask_line: usize,
@@ -445,12 +490,23 @@ fn adjacent_followup(con: &Connection, ctx: &RecallProjectCtx, scores: &[(f32,(i
 }
 
 // Exact duplicates bypass question vectors. Use the same continuity test.
-fn continued_exact(con: &Connection, ctx: &RecallProjectCtx, norm: &str) -> Option<TurnLink> {
-    let mut stmt = con.prepare_cached("SELECT t.rid,t.turn_idx FROM turns t JOIN docs_meta d USING(rid)
+fn continued_exact(con: &Connection, ctx: &RecallProjectCtx, norm: &str, question:&str) -> Option<TurnLink> {
+    // Scope *before* the tie budget. Repeated short phrases in other projects
+    // must not consume all slots and obscure a uniquely matched prior turn.
+    if ctx.project_root.is_empty() && ctx.project_name.is_empty() { return None; }
+    let mut stmt = con.prepare_cached("SELECT t.rid,t.turn_idx,t.ask_raw FROM turns t JOIN docs_meta d USING(rid)
         WHERE t.ask_norm=?1 AND t.is_digest=0 AND t.is_refusal=0 AND d.doc_type='session-excerpt'
-        AND d.tier<>'dead' AND d.status<>'superseded' AND d.kb_kind='' LIMIT 33").ok()?;
-    let matches = stmt.query_map([norm], |row| Ok((1.0, (row.get(0)?,row.get(1)?)))).ok()?
+        AND d.tier<>'dead' AND d.status<>'superseded' AND d.kb_kind='' AND t.turn_idx>0
+        AND ((?2<>'' AND (d.project_root=?2 OR (?4 AND d.project_root=?2 COLLATE NOCASE)))
+             OR (?2='' AND d.project=?3 COLLATE NOCASE))
+        AND (?5 IS NULL OR d.date=?5) LIMIT 33").ok()?;
+    let rows = stmt.query_map(params![norm,ctx.project_root,ctx.project_name,cfg!(windows),ctx.context_day],
+        |row| Ok((row.get::<_,i64>(0)?,row.get::<_,usize>(1)?,row.get::<_,String>(2)?))).ok()?
         .collect::<rusqlite::Result<Vec<_>>>().ok()?;
+    if rows.len() > 32 { return None; }
+    let key=evidence_key(question);
+    let matches:Vec<_>=rows.into_iter().filter(|(_,_,q)| evidence_key(q)==key)
+        .map(|(rid,turn,_)|(1.0,(rid,turn))).collect();
     adjacent_followup(con,ctx,&matches)
 }
 
@@ -638,11 +694,9 @@ fn single_line_clean(s: &str, max_chars: usize) -> String {
 }
 
 fn parse_hm_minutes(hm: &str) -> Option<u32> {
-    let b = hm.as_bytes();
-    (b.len() == 5 && b[2] == b':')
-        .then(|| hm[0..2].parse::<u32>().ok().zip(hm[3..5].parse::<u32>().ok()).map(|(h, m)| h * 60 + m))
-        .flatten()
-        .filter(|&m| m < 1440)
+    let [h1 @ b'0'..=b'2', h2 @ b'0'..=b'9', b':', m1 @ b'0'..=b'5', m2 @ b'0'..=b'9'] = *hm.as_bytes() else { return None };
+    let hour = (h1 - b'0') * 10 + h2 - b'0';
+    (hour < 24).then(|| u32::from(hour) * 60 + u32::from((m1 - b'0') * 10 + m2 - b'0'))
 }
 
 fn next_prefix_bound(s: &str) -> String {
@@ -730,17 +784,18 @@ fn score_turn_candidate(
     if sem_cos > 0.785 && !is_ref && !is_dig {
         sc += ((sem_cos - 0.785) as f64) * 300.0;
     }
+    let minute = parse_hm_minutes(hm);
     if exact_eq { sc += 410.0; } else if prefix_exact { sc += 220.0; }
     let has_signal = ask_cov >= 0.35 || union_cov >= 0.35 || align >= 0.50 || ans_anchors >= 1 || sem_cos >= 0.785;
     if !is_dig && !is_ref && !ans_raw.is_empty() && has_signal {
         sc += 4.0;
         if is_exact_ask {
             sc += 14.0 * (ans_raw.chars().count().min(120) as f64 / 120.0);
-            if let Some(m) = parse_hm_minutes(hm) { sc += 18.0 + 6.0 * (m as f64 / 1440.0); }
+            if let Some(m) = minute { sc += 18.0 + 6.0 * (m as f64 / 1440.0); }
             sc += 0.25 * (ask_line.min(4000) as f64 / 4000.0);
         }
     }
-    TurnMatch { turn_idx, ask_raw, ans_raw, ask_line, ans_line, is_refusal: is_ref, is_digest: is_dig, is_exact_ask, aligned_question: false, turn_score: sc }
+    TurnMatch { turn_idx, minute, ask_raw, ans_raw, ask_line, ans_line, is_refusal: is_ref, is_digest: is_dig, is_exact_ask, aligned_question: false, turn_score: sc }
 }
 
 fn is_explicit_turn_override_ask(ask: &str) -> bool {
@@ -814,7 +869,7 @@ fn find_intra_session_override(con: &Connection, rid: i64, base: &TurnMatch, qa:
             && (subject.len() == 1 || subject.iter().filter(|t| cur_toks.contains(**t)).take(2).count() == 2);
         if topic_match || (adjacent && !base_toks.is_disjoint(&cur_toks)) {
             best = Some(TurnMatch {
-                turn_idx: tidx, ask_raw: ask_r, ans_raw: ans_r, ask_line: al, ans_line: ansl,
+                turn_idx: tidx, minute: None, ask_raw: ask_r, ans_raw: ans_r, ask_line: al, ans_line: ansl,
                 is_refusal: is_ref, is_digest: is_dig, is_exact_ask: false, aligned_question: false, turn_score: base.turn_score + 40.0,
             });
         }
@@ -919,12 +974,28 @@ fn revalidate_hit_on_disk(
     DiskCheck::LiveReloaded { raw, status: live_status, tier: live_tier, how: live_how, title: live_title, source_url: live_source_url }
 }
 
+// An inline correction occupies its own passage. Exclude both it and the
+// preceding old claim from current answers, including consecutive corrections.
+pub(crate) fn corrected_lines(raw: &str, query: &str) -> HashSet<usize> {
+    if !raw.contains('⚠') || wants_prior_answer(query) { return HashSet::new(); }
+    raw.lines().enumerate().filter(|(_,s)| associate::inline_change(s))
+        .flat_map(|(i,_)| [i,i+1]).collect()
+}
+
+fn quotes_corrected(raw: &str, skipped: &HashSet<usize>, text: &str) -> bool {
+    if skipped.is_empty() || text.is_empty() { return false; }
+    let summary = compact_norm(text);
+    raw.lines().enumerate().filter(|(i,_)| skipped.contains(&(i+1))).any(|(_,s)| {
+        let claim = compact_norm(s.split("<!--").next().unwrap_or(s));
+        !claim.is_empty() && (claim.starts_with(&summary) || summary.contains(&claim))
+    })
+}
+
 fn build_snippets_for_hit(
     con: &Connection, vault: &Path, rid: i64, rel: &str, canon_rel: &str, doc_type: &str,
     qa: &QueryAnalysis, best_turn: Option<&TurnMatch>, best_passage: Option<&PassageHit>,
-    is_rank1: bool, lines_budget: usize, live_override: Option<&str>,
+    is_rank1: bool, lines_budget: usize, live_override: Option<&str>, how: Option<&mut String>,
 ) -> Vec<SnippetLine> {
-    if lines_budget == 0 { return Vec::new(); }
     let owned_raw;
     let raw_text: &str = match live_override {
         Some(s) => s,
@@ -936,12 +1007,17 @@ fn build_snippets_for_hit(
     };
     let (meta, _) = split_frontmatter(raw_text);
     if is_secret_page(canon_rel, &meta) { return Vec::new(); }
+    let skipped = corrected_lines(raw_text,&qa.cleaned);
+    if let Some(how) = how.filter(|s| quotes_corrected(raw_text,&skipped,s)) { how.clear(); }
+    if lines_budget == 0 { return Vec::new(); }
+    let unchanged = |start: usize, end: usize| !skipped.iter().any(|n| (start..=end).contains(n));
     let vlang = zones::lang(vault);
     let (label, ask_label) = if vlang == "en" { ("**A**: ", "- **Q**: ") } else { ("**答**：", "- **问**：") };
     let ans_cap = if is_rank1 { RANK1_ANS_MAX_CHARS } else { COMPACT_SNIPPET_MAX_CHARS };
 
     if live_override.is_none() && doc_type == "session-excerpt" {
-        if let Some(t) = best_turn.filter(|t| !t.ans_raw.trim().is_empty()) {
+        if let Some(t) = best_turn.filter(|t| !t.ans_raw.trim().is_empty() && (skipped.is_empty()
+            || unchanged(t.ask_line, t.ans_line + t.ans_raw.lines().count().saturating_sub(1)))) {
             let override_turn = (!t.is_digest && !t.is_refusal && !wants_prior_answer(&qa.cleaned))
                 .then(|| find_intra_session_override(con, rid, t, qa)).flatten();
             let primary = override_turn.as_ref().unwrap_or(t);
@@ -975,9 +1051,10 @@ fn build_snippets_for_hit(
                 let (offset, snippet) = answer_passage(&primary.ans_raw, qa, cap);
                 (primary.ans_line.max(primary.ask_line + 1) + offset, snippet)
             };
-            if is_rank1 && (lead_answer || primary.aligned_question) && line != primary.ans_line {
+            if is_rank1 && (lead_answer || primary.aligned_question || primary.is_exact_ask)
+                && line != primary.ans_line {
                 // Spend only the matching window's unused space on the lead; retain both original citations.
-                let mut lead_cap = COMPACT_SNIPPET_MAX_CHARS;
+                let mut lead_cap = if primary.is_exact_ask { 96 } else { COMPACT_SNIPPET_MAX_CHARS };
                 if primary.aligned_question && embed::budget_rerank() {
                     lead_cap += cap.saturating_sub(ans_snip.chars().count());
                 }
@@ -1000,8 +1077,8 @@ fn build_snippets_for_hit(
     }
 
     if doc_type == "guardrail" {
-        let mut rules = raw_text.lines().enumerate().filter(|(_, line)| {
-            ["- 正确规则：", "- 现在：", "- Rule:", "- Now:"].iter().any(|prefix| line.starts_with(prefix))
+        let mut rules = raw_text.lines().enumerate().filter(|(i, line)| {
+            !skipped.contains(&(i+1)) && ["- 正确规则：", "- 现在：", "- Rule:", "- Now:"].iter().any(|prefix| line.starts_with(prefix))
         });
         if let (Some((idx, rule)), None) = (rules.next(), rules.next()) {
             return vec![SnippetLine { line: idx + 1, end_line: None, text: single_line_clean(rule, ans_cap) }];
@@ -1009,7 +1086,7 @@ fn build_snippets_for_hit(
     }
 
     if live_override.is_none() {
-        if let Some(ph) = best_passage.filter(|p| !p.window || !crate::redact::redact_enabled()) {
+        if let Some(ph) = best_passage.filter(|p| unchanged(p.line_start,p.line_end) && (!p.window || !crate::redact::redact_enabled())) {
             let cap = if is_rank1 { RANK1_PASSAGE_MAX_CHARS } else { COMPACT_SNIPPET_MAX_CHARS };
             return vec![SnippetLine {
                 line: ph.line_start.max(1), end_line: (ph.line_end > ph.line_start).then_some(ph.line_end),
@@ -1024,7 +1101,7 @@ fn build_snippets_for_hit(
     for (idx0, raw_l) in raw_text.lines().enumerate() {
         if in_fm { if idx0 > 0 && raw_l.trim() == "---" { in_fm = false; } continue; }
         let s = raw_l.trim();
-        if s.is_empty() || s == "---" { continue; }
+        if s.is_empty() || s == "---" || skipped.contains(&(idx0+1)) { continue; }
         let ltoks: HashSet<String> = tokens(s).into_iter().collect();
         let n = qset.iter().filter(|&&qt| ltoks.contains(qt)).count();
         if n > 0 { scored.push((n, !s.starts_with('#'), idx0 + 1, s.to_string())); }
@@ -1149,6 +1226,8 @@ fn try_historical_quoted_recall(
         let field = |key: &str| meta.get(key).map_or("", String::as_str);
         field("type") == "session-excerpt" && field("date") == r.5 && field("project") == r.8
             && field("project_root") == r.12 && field("status") == r.3
+            && !project_ctx.is_some_and(|ctx| !ctx.project_root.is_empty() && !r.12.is_empty()
+                && ctx.project_name.eq_ignore_ascii_case(&r.8) && !ctx.matches_doc(&r.8,&r.12))
             && in_force(&meta, &crate::ops::effective_today().to_string())
             && !is_secret_page(&zones::canon(vault, &r.0), &meta) && !crate::kb::is_kb_rel(vault,&r.0)
             && crate::markdown::parse_page_turns(&meta,&raw).iter().any(|t| !t.is_digest_bullet && !t.is_refusal
@@ -1204,12 +1283,14 @@ fn try_historical_quoted_recall(
     })
 }
 
-fn identifier_line(vault: &Path, rel: &str, id: &str, preferred: usize) -> Option<SnippetLine> {
+fn identifier_line(vault: &Path, rel: &str, id: &str, preferred: usize, query: &str) -> Option<SnippetLine> {
     let raw = fs::read_to_string(vault.join(rel)).ok()?;
     let (meta, body) = split_frontmatter(&raw);
     if is_secret_page(&zones::canon(vault, rel), &meta) { return None; }
     let offset = raw.lines().count() - body.lines().count();
+    let skipped = corrected_lines(&raw,query);
     let (line, content, pos) = body.lines().enumerate()
+        .filter(|(i,_)| !skipped.contains(&(offset+i+1)))
         .filter_map(|(i, s)| {
             let safe = redact(s);
             identifier_position(&safe, id).map(|pos| (offset + i + 1, safe, pos))
@@ -1358,43 +1439,155 @@ pub(crate) fn recall_lexical(vault: &Path, con: &mut Connection, query: &str, li
     recall_with_models(vault, con, query, "", (limit, DIRECT_FIRST), 1, false, false, None, false)
 }
 
-// Explicit, active project triggers have their own lane: FTS candidate limits and
-// long historical turns must not crowd them out. Confirm the full trigger on disk.
-fn project_rules(vault: &Path, con: &Connection, ctx: &RecallProjectCtx, query: &str) -> Vec<RecallHit> {
+// Remove question framing, never substantive words, from a trigger and a request.
+// The subject of a possessive follow-up must also occur in the actual rule.
+static REQUEST_FRAME: Lazy<Regex> = Lazy::new(|| Regex::new(
+    r"(?ix)(?P<plan>下一(?:步|阶段)|接下来|后续|今后|优先|将来|\b(?:next|future|priority|prioriti[sz]e)\b)
+    |(?P<owner>我们的|咱们的|本项目的|\bour\b)
+    |(?P<ask>(?:应该|应当|可以|需要|要|该)?(?:怎么样|怎么|如何|怎样|哪些|什么|哪一项)|\b(?:which|how|what)\b)
+    |^(?:那么|请问|请帮我|帮我|请)|(?:呢|吗|呀)$|\b(?:we|do|can|should|would|please|the)\b"
+).unwrap());
+static RULE_CONSTRAINT: Lazy<Regex> = Lazy::new(|| Regex::new(
+    r"(?i)[+-]?\d+(?:[./:\-]\d+)*(?:%|％)?|不要|不用|不能|不得|不再|禁止|避免|别|勿|不|没|无须|无需|\b(?:not|no|never|without|avoid)\b"
+).unwrap());
+
+struct RuleIntent {
+    words: Vec<String>,
+    constraints: Vec<String>,
+    named: bool,
+    plan: bool,
+    owner: bool,
+    ask: bool,
+}
+
+impl RuleIntent {
+    fn parse(text: &str, project: &str) -> Self {
+        let mut intent = Self { words: Vec::new(), constraints: Vec::new(), named: false, plan: false, owner: false, ask: false };
+        let mut scoped = text.to_string();
+        if !project.is_empty() {
+            // A repository name embedded in an unrelated identifier is not a subject.
+            let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            for (pos, _) in text.match_indices(project) {
+                if word(project.chars().next().unwrap()) && text[..pos].ends_with(word)
+                    || word(project.chars().last().unwrap()) && text[pos+project.len()..].starts_with(word) { continue; }
+                intent.named = true;
+                scoped.replace_range(pos..pos+project.len(), " ");
+                break;
+            }
+        }
+        intent.constraints = RULE_CONSTRAINT.find_iter(&scoped).map(|m| m.as_str().to_string()).collect();
+        let core = REQUEST_FRAME.replace_all(scoped.trim(), |cap: &regex::Captures<'_>| {
+            intent.plan |= cap.name("plan").is_some();
+            intent.owner |= cap.name("owner").is_some();
+            intent.ask |= cap.name("ask").is_some();
+            " "
+        });
+        intent.words = core.split_whitespace().map(str::to_string).collect();
+        intent
+    }
+
+    fn rephrases(&self, trigger: &Self, rule: &str) -> bool {
+        if trigger.words.is_empty() || (!self.ask && !self.plan)
+            || !trigger.words.iter().all(|word| self.words.contains(word)) { return false; }
+        let mut extra = self.words.iter().filter(|word| !trigger.words.contains(word));
+        if let Some(subject) = extra.next() {
+            return self.owner && self.ask && trigger.named && trigger.ask && extra.next().is_none()
+                && subject.chars().count() >= 2 && rule.contains(subject);
+        }
+        // A short generic action needs both a project subject and a matching intent.
+        let specific = trigger.words.iter().map(|w| w.chars().count()).sum::<usize>() >= 4;
+        (specific || (self.named && trigger.named && self.plan && trigger.plan))
+            && self.plan == trigger.plan
+    }
+}
+
+struct Triggers {
+    project: String,
+    when: String,
+    variants: Vec<(String, RuleIntent)>,
+}
+
+fn match_rule(source: &Path, norm: &str, q: &RuleIntent, project: &str, when: &str, value: &str) -> Option<&'static str> {
+    // Cache only the parser's exact inputs. Each request still checks scope, the
+    // current text, line number and validity on disk before consulting this cache.
+    thread_local! {
+        static PARSED: std::cell::RefCell<HashMap<std::path::PathBuf, Triggers>> = std::cell::RefCell::default();
+    }
+    PARSED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 256 { cache.clear(); }
+        if cache.get(source).is_none_or(|s| s.when != when || s.project != project) {
+            let variants = when.split(['|','｜']).map(|s| evidence_key(s).to_lowercase())
+                .filter(|s| !s.is_empty() && s != project)
+                .map(|s| { let intent = RuleIntent::parse(&s,project); (s,intent) }).collect();
+            cache.insert(source.to_owned(),Triggers { project: project.to_owned(), when: when.to_owned(), variants });
+        }
+        let mut best = None;
+        for (text,trigger) in &cache.get(source)?.variants {
+            if text == norm { return Some("exact"); }
+            if q.constraints != trigger.constraints { continue; }
+            if text.chars().count() >= 4 && norm.contains(text) { best = Some("contained"); }
+            else if best.is_none() && q.rephrases(trigger,value) { best = Some("rephrased"); }
+        }
+        best
+    })
+}
+
+// Confirm all variants against the current page. The indexed slot is a truncated prefix.
+fn project_rules(vault: &Path, con: &Connection, ctx: &RecallProjectCtx, query: &str, trace: &mut RuleTrace) -> Vec<RecallHit> {
     let norm = evidence_key(query).to_lowercase();
     if norm.is_empty() { return Vec::new(); }
-    let Ok(mut stmt) = con.prepare(
+    let name = ctx.project_name.to_lowercase();
+    let q = RuleIntent::parse(&norm, &name);
+    if q.words.is_empty() { trace.filtered.insert("no_subject",1); return Vec::new(); }
+    let root_filter = if cfg!(windows) { "?1 IS NOT NULL" } else { "f.project_root IN (?1,'')" };
+    let Ok(mut stmt) = con.prepare_cached(&format!(
         "SELECT f.rel,f.entity,f.project_root,f.value,f.line_no,d.date,d.title_raw
          FROM memory_facts f JOIN docs_meta d ON d.rel=f.rel
-         WHERE f.fact_kind='guardrail' AND f.scope='project' AND f.status='active'
+         WHERE f.fact_kind='guardrail' AND f.scope='project' AND {root_filter} AND f.status='active'
            AND d.status='active' AND d.doc_type='guardrail' AND d.scope='project'
          ORDER BY length(f.slot) DESC, f.day DESC, f.fact_id DESC"
-    ) else { return Vec::new(); };
-    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+    )) else { trace.filtered.insert("query_failed", 1); return Vec::new(); };
+    let Ok(rows) = stmt.query_map([&ctx.project_root], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
         r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,usize>(4)?,
-        r.get::<_,String>(5)?,r.get::<_,String>(6)?))) else { return Vec::new(); };
+        r.get::<_,String>(5)?,r.get::<_,String>(6)?))) else { trace.filtered.insert("query_failed", 1); return Vec::new(); };
     let today = crate::ops::effective_today().to_string();
-    rows.flatten().filter_map(|(rel,project,root,value,line,date,title)| {
-        if !ctx.matches_rule(&project, &root) { return None; }
-        let raw = fs::read_to_string(vault.join(&rel)).ok()?;
-        let meta = split_frontmatter(&raw).0;
-        let triggered = meta.get("when")?.split(['|', '｜']).map(|s| evidence_key(s).to_lowercase()).any(|t|
-            t == norm || (t.chars().count() >= 4 && norm.contains(&t)));
-        if !triggered || meta.get("status")?.as_str() != "active" || !crate::markdown::in_force(&meta, &today)
+    let mut rules = Vec::new();
+    for row in rows {
+        let Ok((rel,project,root,value,line,date,title)) = row else {
+            *trace.filtered.entry("query_failed").or_default() += 1; continue;
+        };
+        if !ctx.matches_rule(&project, &root) { continue; }
+        trace.checked += 1;
+        let Ok(raw) = zones::normalize_inside_vault(vault, &rel).and_then(|path| fs::read_to_string(path).map_err(|e| e.to_string())) else {
+            *trace.filtered.entry("unreadable").or_default() += 1; continue;
+        };
+        let (meta, body) = split_frontmatter(&raw);
+        if meta.get("status").is_none_or(|s| s != "active") || !in_force(&meta, &today)
             || is_secret_page(&zones::canon(vault, &rel), &meta)
-            || !ctx.matches_rule(meta.get("project")?, meta.get("project_root").map_or("", String::as_str))
-            || meta.get("type")?.as_str() != "guardrail"
+            || meta.get("project") != Some(&project) || meta.get("project_root").map_or("", String::as_str) != root
+            || meta.get("type").is_none_or(|s| s != "guardrail")
             || crate::markdown::page_scope(&zones::canon(vault, &rel), &meta) != "project"
-            || !raw.lines().nth(line.checked_sub(1)?).is_some_and(|s|
+            || !line.checked_sub(1).and_then(|n| raw.lines().nth(n)).is_some_and(|s|
                 ["- 正确规则：", "- Rule:", "- 现在：", "- Now:"].iter().any(|prefix|
                     s.trim().strip_prefix(prefix).is_some_and(|text| text.trim() == value)))
-        { return None; }
+        { *trace.filtered.entry("invalid_source").or_default() += 1; continue; }
+        trace.valid += 1;
+        let when = meta.get("when").map(String::as_str).filter(|s| !s.is_empty()).or_else(|| body.lines().find_map(|line|
+            line.trim().strip_prefix("- 触发场景：").or_else(|| line.trim().strip_prefix("- Trigger:"))));
+        let Some(channel) = when.and_then(|w| match_rule(&vault.join(&rel), &norm, &q, &name, w, &value.to_lowercase())) else {
+            *trace.filtered.entry("no_trigger").or_default() += 1; continue;
+        };
         let rule = redact(&value);
-        Some(RecallHit { rel, tier: "rule".into(), status: "active".into(), doc_type: "guardrail".into(),
+        rules.push(RecallHit { rel, tier: "rule".into(), status: "active".into(), doc_type: "guardrail".into(),
             date, title, how: rule.clone(), snippets: vec![SnippetLine {line, end_line: None, text: rule}],
             score: 0.0, conflict: None, identifier: None, generated_answer: None,
-            score_breakdown: Some(ScoreBreakdown { guardrail_fast_lane: true, ..Default::default() }) })
-    }).collect()
+            score_breakdown: Some(ScoreBreakdown { guardrail_fast_lane: channel != "rephrased", rule_match: Some(channel), ..Default::default() }) });
+    }
+    rules.sort_by_key(|h| match h.score_breakdown.as_ref().and_then(|bd| bd.rule_match) {
+        Some("exact") => 0, Some("contained") => 1, _ => 2,
+    });
+    rules
 }
 
 pub(crate) fn private_query(query: &str, ctx: Option<&RecallProjectCtx>) -> bool {
@@ -1416,10 +1609,6 @@ pub(crate) fn recall_with_models(
             }
         }
     } else { RefreshStats::default() };
-    let mut rules = if slots.0 > 0 && (scope_rel.is_empty() || scope_rel == zones::guardrails_rel(vault)
-        || scope_rel == zones::real(vault, "01 项目")) && !HISTORY_QUOTE_RE.is_match(query) && !wants_prior_answer(query) {
-        project_ctx.map(|ctx| project_rules(vault, con, ctx, query)).unwrap_or_default()
-    } else { Vec::new() };
     // Apply the original privacy decision to every derived clause, before unwrapping.
     let rank = || rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, true, stats);
     let mut result = if embed::remote_embedding_configured() && private_query(query, project_ctx) {
@@ -1432,20 +1621,167 @@ pub(crate) fn recall_with_models(
                 && !crate::route::hit_belongs_to_other_project(vault, &h.rel, query, project_ctx, true)
         });
     }
-    if rules.is_empty() || result.history_matches.is_some() { return result; }
-    for rule in &mut rules {
-        if let Some(hit) = result.hits.iter().find(|h| h.rel == rule.rel) { rule.score = hit.score; }
+    if result.history_matches.is_some() {
+        if let Some(first) = result.hits.first() {
+            if let Some(head) = result.relations.replacement_head(con, vault, &first.rel).filter(|r|
+                !crate::route::hit_belongs_to_other_project(vault,r,query,project_ctx,false)) {
+                result.unseen_note = Some(format!("Historical answer only. A later correction is recorded in {head}."));
+            }
+        }
+        return result;
     }
-    result.hits.retain(|h| !rules.iter().any(|r| r.rel == h.rel));
-    result.assoc.retain(|h| !rules.iter().any(|r| r.rel == h.rel));
-    rules.append(&mut result.hits);
-    rules.truncate(slots.0);
-    result.assoc.truncate(slots.0 - rules.len());
-    result.hits = rules;
-    result.confidence = "high".into();
-    result.partial = false;
-    if result.conflict.as_ref().is_some_and(|c| c.newer != result.hits[0].rel) { result.conflict = None; }
+    if let Some(ctx) = project_ctx.filter(|_| slots.0 > 0 && (scope_rel.is_empty() || scope_rel == zones::guardrails_rel(vault)
+        || scope_rel == zones::real(vault, "01 项目")) && !HISTORY_QUOTE_RE.is_match(query) && !wants_prior_answer(query)) {
+        let mut rules = project_rules(vault, con, ctx, query, &mut result.rule_trace);
+        let direct = rules.iter().take_while(|r| r.score_breakdown.as_ref().is_some_and(|b| b.guardrail_fast_lane)).count();
+        for rule in &mut rules {
+            let Some(channel) = rule.score_breakdown.as_ref().and_then(|bd| bd.rule_match) else { continue; };
+            result.rule_trace.matches.push((rule.rel.clone(), channel));
+            if let Some(hit) = result.hits.iter().find(|h| h.rel == rule.rel) {
+                rule.score = hit.score;
+                rule.generated_answer = hit.generated_answer.clone();
+                if let Some(existing) = &hit.score_breakdown {
+                    rule.score_breakdown = Some(ScoreBreakdown {
+                        guardrail_fast_lane: channel != "rephrased", rule_match: Some(channel), ..existing.clone()
+                    });
+                }
+            }
+        }
+        let rephrased = rules.len() - direct;
+        if rephrased > 0 {
+            let reason = if direct > 0 || result.whole_question || result.hits.iter().any(|h| h.generated_answer.is_some()) {
+                Some("exact_evidence")
+            } else if rephrased > 1 { Some("ambiguous") }
+            else if !result.missing_identifiers.is_empty() || result.asked_lead
+                || result.refusal_reasons.iter().any(|r| matches!(r.gate_code, "hard_unseen_proper" | "unseen_entities" | "stale_hits_dropped"))
+            { Some("missing_evidence") }
+            else { None };
+            if let Some(reason) = reason {
+                result.rule_trace.filtered.insert(reason, rephrased);
+                rules.truncate(direct);
+            } else if result.hits.len() + result.assoc.len() >= slots.0
+                && !result.hits.iter().any(|h| h.rel == rules[0].rel)
+                && !result.assoc.iter().any(|h| h.rel == rules[0].rel) {
+                result.supplemental_rule = rules.pop();
+            }
+        }
+        if !rules.is_empty() {
+            let same_head = result.hits.first().is_some_and(|h| h.rel == rules[0].rel);
+            result.hits.retain(|h| !rules.iter().any(|r| r.rel == h.rel));
+            result.assoc.retain(|h| !rules.iter().any(|r| r.rel == h.rel));
+            rules.append(&mut result.hits);
+            if direct > 0 {
+                rules.truncate(slots.0);
+                result.assoc.truncate(slots.0 - rules.len());
+            }
+            result.hits = rules;
+            if direct > 0 || !same_head {
+                result.confidence = if direct > 0 { "high" } else { "low" }.into();
+                result.partial = false;
+                result.whole_question = false;
+            }
+        }
+    }
+    if slots.0 >= 2 && wants_prior_answer(query) {
+        static RULE_SUBJECT: Lazy<Regex> = Lazy::new(|| Regex::new(
+            r"(?i)规则|约定|要求|规定|决策|决定|政策|怎么定|如何定|\b(?:rules?|polic(?:y|ies)|decisions?|requirements?)\b"
+        ).unwrap());
+        let seek_rule = RULE_SUBJECT.is_match(query) || scope_rel == zones::guardrails_rel(vault);
+        let mut chains = result.hits.iter().enumerate().filter(|(i,h)| (*i == 0 || seek_rule)
+            && h.doc_type == "guardrail" && h.status == "active").filter_map(|(i,h)|
+                historical_rule(vault,con,query,h,&result.relations).map(|past| (i,past)));
+        if let (Some((idx,past)),None) = (chains.next(),chains.next()) {
+            result.hits[..=idx].rotate_right(1);
+            let current = &result.hits[0];
+            result.conflict = Some(ConflictInfo {
+                newer: current.rel.clone(), newer_day: current.date.clone(),
+                older: past.rel.clone(), older_day: past.date.clone(),
+                reason: "historical_replacement", sure: true, reorder: false,
+            });
+            result.hits.retain(|h| h.rel != past.rel);
+            result.hits.insert(0,past);
+            result.hits.truncate(slots.0);
+            result.assoc.truncate(slots.0 - result.hits.len());
+            result.confidence = "low".into();
+            return result;
+        }
+    }
+    resolve_evidence(vault, con, query, project_ctx, &mut result);
     result
+}
+
+// A dated request can inspect a verified predecessor, never a generic dead-page hit.
+fn historical_rule(vault: &Path, con: &Connection, query: &str, current: &RecallHit, relations: &associate::Relations) -> Option<RecallHit> {
+    let (days,_) = extract_query_date_cues(query);
+    let [(Some(year), month, day)] = days.as_slice() else { return None; };
+    let day = chrono::NaiveDate::from_ymd_opt(*year as i32,*month as u32,*day as u32)?;
+    static TIME: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?-u:\b)(\d{1,2}:\d{2})(?-u:\b)").unwrap());
+    let minute = TIME.find(query).map(|m| parse_hm_minutes(m.as_str())).unwrap_or(Some(1439))?;
+    let active_by = |meta: &std::collections::BTreeMap<String,String>| -> Option<bool> {
+        if let Some(stamp) = meta.get("written_at") {
+            let t = chrono::DateTime::parse_from_rfc3339(stamp).ok()?;
+            return Some((t.date_naive(),parse_hm_minutes(&t.format("%H:%M").to_string())?) <= (day,minute));
+        }
+        let written = chrono::NaiveDate::parse_from_str(meta.get("date")?,"%Y-%m-%d").ok()?;
+        if written == day && minute != 1439 { return None; }
+        Some(written <= day)
+    };
+    if active_by(&relations.source(vault,&current.rel)?.meta)? { return None; }
+    let mut child = current.rel.clone();
+    for _ in 0..32 {
+        let (parents,_) = relations.verified_sides(con,vault,&child);
+        let [parent] = parents.as_slice() else { return None; };
+        let source = relations.source(vault,parent)?;
+        let (meta,raw) = (&source.meta,&source.raw);
+        let canon = zones::canon(vault,parent);
+        if meta.get("type")? != "guardrail" || meta.get("status")? != "superseded"
+            || !crate::markdown::model_source_allowed(&canon,meta,false) { return None; }
+        if !active_by(meta)? { child = parent.clone(); continue; }
+        if relations.replacement_head(con,vault,parent)? != current.rel
+            || !crate::markdown::in_valid_window(meta.get("valid_from").map_or("",String::as_str),
+                meta.get("invalid_at").map_or("",String::as_str),&day.to_string()) { return None; }
+        let (line,rule) = raw.lines().enumerate().find_map(|(i,s)| ["- 正确规则：", "- Rule:", "- 现在：", "- Now:"]
+            .iter().find_map(|prefix| s.trim().strip_prefix(prefix)).map(|r| (i+1,redact(r.trim()))))?;
+        return Some(RecallHit {
+            rel: parent.clone(), tier: "dead".into(), status: "superseded".into(), doc_type: "guardrail".into(),
+            date: meta.get("date")?.clone(), title: redact(meta.get("title")?), how: rule.clone(), score: current.score,
+            conflict: Some("historical".into()), identifier: None, generated_answer: None, score_breakdown: None,
+            snippets: vec![SnippetLine { line, end_line: None, text: rule }],
+        });
+    }
+    None
+}
+
+fn resolve_evidence(vault: &Path, con: &Connection, query: &str, ctx: Option<&RecallProjectCtx>, result: &mut RecallResult) {
+    let mut pages: Vec<_> = result.hits.iter().chain(&result.supplemental_rule).map(|h| (h.rel.clone(), h.tier.clone(), h.status.clone(), h.date.clone(), h.score))
+        .chain(result.assoc.iter().map(|h| (h.rel.clone(), h.tier.clone(), h.status.clone(), String::new(), h.score))).collect();
+    let prior = wants_prior_answer(query);
+    let rule_terms = result.hits.get(1).filter(|h| h.doc_type == "guardrail" && ctx.is_some())
+        .map_or(0, |h| result.query_tokens.iter().filter(|word| h.how.to_lowercase().contains(*word)).count());
+    let visible = |i: usize, f: &crate::markdown::ExtractedFact| {
+        if let Some(h) = result.hits.iter().chain(&result.supplemental_rule).nth(i) {
+            h.how.contains(&f.value) || h.snippets.iter().any(|s| s.line <= f.line_no
+                && f.line_no <= s.end_line.unwrap_or(s.line) && s.text.contains(&f.value))
+        } else { result.assoc.iter().any(|a| a.rel == f.rel && a.how.contains(&f.value)) }
+    };
+    let Some(mut info) = associate::resolve_evidence_conflict(vault,con,&mut pages,
+        (result.strong,rule_terms),&result.relations,visible) else { return; };
+    let old = result.hits.iter().position(|h| h.rel == info.older);
+    let new = result.hits.iter().position(|h| h.rel == info.newer);
+    info.reorder &= !prior && !result.whole_question && old.is_some() && new.is_some();
+    if let (Some(a),Some(b)) = (old,new) {
+        if info.reorder { result.hits.swap(a,b); }
+    }
+    if info.reason == "applicable_rule" { return; }
+    for h in result.hits.iter_mut().chain(&mut result.supplemental_rule) {
+        if h.rel == info.older || h.rel == info.newer {
+            h.conflict = Some(if !info.sure { "possible" } else if h.rel == info.newer { "newer" } else { "older" }.into());
+            if !info.sure || h.rel == info.older { h.generated_answer = None; }
+            h.snippets.retain(|s| !s.text.starts_with("prior replies: "));
+        }
+    }
+    if !info.sure { result.confidence = "low".into(); }
+    result.conflict = Some(info);
 }
 
 fn rank_memory(
@@ -1467,13 +1803,13 @@ fn rank_memory(
             let part = recall_with_models(vault, con, &part_q, &scope_clean, slots, lines_budget, false, true, project_ctx, use_models);
             let mut matched = false;
             for mut k in part.kb {
-                if let Some(ln) = identifier_line(vault, &k.rel, &id, 0) {
+                if let Some(ln) = identifier_line(vault, &k.rel, &id, 0, query) {
                     k.identifier = Some(id.clone()); k.snippets = vec![ln];
                     combined.kb.push(k); combined.kb_confidence = Some("low".into()); matched = true; break;
                 }
             }
             if let Some(hit) = part.hits.into_iter().filter(|h| h.tier != "dead").find_map(|mut h| {
-                let ln = identifier_line(vault, &h.rel, &id, h.snippets.last().map_or(0, |s| s.line))?;
+                let ln = identifier_line(vault, &h.rel, &id, h.snippets.last().map_or(0, |s| s.line), query)?;
                 if lines_budget > 0 { h.snippets.retain(|s| s.line != ln.line); h.snippets.insert(0, ln); }
                 h.identifier = Some(id.clone()); Some(h)
             }) {
@@ -1498,8 +1834,9 @@ fn rank_memory(
     let dialogue = project_ctx.filter(|ctx| !ctx.history.is_empty() && embed::dialogue_enabled());
     let dated = dialogue.filter(|ctx| ctx.context_day.is_some() && exact_query_days.is_empty()
         && query_month_periods.is_empty() && requested_project(query).is_none_or(|p| p == ctx.project_name.to_lowercase()));
-    let history_project = if exact_query_days.len() == 1 && HISTORY_CTX_RE.is_match(query) {
-        requested_project(query).or_else(|| project_ctx.filter(|_| embed::dialogue_enabled())
+    let dated_rule = wants_prior_answer(query) && !HISTORY_QUOTE_RE.is_match(query);
+    let history_project = if exact_query_days.len() == 1 && (HISTORY_CTX_RE.is_match(query) || dated_rule) {
+        requested_project(query).or_else(|| project_ctx.filter(|_| dated_rule || embed::dialogue_enabled())
             .map(|ctx| ctx.project_name.to_lowercase()))
     } else { None };
     let history_subject = history_project.as_deref().and_then(|p| history_query_subject(query, p));
@@ -1587,7 +1924,9 @@ fn rank_memory(
             && qa.cleaned.contains(char::is_whitespace)))
         && (6..=alignment_limit).contains(&qa.cleaned.chars().count());
     // A short literal follow-up need not qualify for the multilingual encoder.
-    let check_exact = dialogue.is_some() && gate && allow_alignment && use_models && scope_clean.is_empty()
+    let exact_dialogue = project_ctx.filter(|ctx| !ctx.history.is_empty()
+        && crate::config::env_flag_on("LMEMORY_DIALOGUE", false));
+    let check_exact = exact_dialogue.is_some() && gate && allow_alignment && use_models && scope_clean.is_empty()
         && !symbol && exact_query_days.is_empty() && query_month_periods.is_empty() && !qa.norm.is_empty();
     let verbatim_ask = (alignable || check_exact) && con.query_row(
         "SELECT EXISTS(SELECT 1 FROM turns t JOIN docs_meta dm USING(rid) WHERE t.ask_norm=?1
@@ -1596,13 +1935,13 @@ fn rank_memory(
         [&qa.norm], |r| r.get::<_,bool>(0)).unwrap_or(false);
     let questions = if alignable && !verbatim_ask {
         similar_questions(con, &qa.cleaned, project_ctx, &blocked)
-    } else if check_exact && !verbatim_ask && qa.upper_identifiers.is_empty()
+    } else if dialogue.is_some() && check_exact && !verbatim_ask && qa.upper_identifiers.is_empty()
         && (4..=192).contains(&qa.cleaned.chars().count()) {
         // A one-word ellipsis is too weak on its own. Keep only a verified continuation.
         let short = question_view(con, &qa.cleaned, project_ctx, false, &blocked);
         if short.link.is_some() { short } else { QuestionMatches::default() }
     } else { QuestionMatches::default() };
-    let continuity = dialogue.filter(|_| verbatim_ask).and_then(|ctx| continued_exact(con, ctx, &qa.norm));
+    let continuity = exact_dialogue.filter(|_| verbatim_ask).and_then(|ctx| continued_exact(con, ctx, &qa.norm, &qa.cleaned));
     let link = continuity.as_ref().or(questions.link.as_ref());
     let aligned = questions.aligned;
     let has_question_scores = !questions.ranks.is_empty();
@@ -1836,10 +2175,19 @@ fn rank_memory(
     let mut unverified_history = HashSet::new();
     if let Some(project) = &history_project {
         let mut scoped = HashMap::new();
-        if let Ok(mut stmt) = con.prepare("SELECT rid, date, project FROM docs_meta WHERE (project = ?1 COLLATE NOCASE OR project IN ('', 'general')) AND doc_type='session-excerpt' AND tier <> 'dead' AND kb_kind=''") {
-            if let Ok(rows) = stmt.query_map([project], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
-                for (rid, day, sp) in rows.flatten() {
-                    if doc_matches_exact_query_day(&day, &exact_query_days) {
+        if let Ok(mut stmt) = con.prepare("SELECT rid,date,project,project_root,doc_type FROM docs_meta
+            WHERE (project=?1 COLLATE NOCASE OR project IN ('', 'general')) AND tier<>'dead' AND kb_kind=''
+              AND (doc_type='session-excerpt' OR (?2 AND doc_type='guardrail' AND status='active'))") {
+            if let Ok(rows) = stmt.query_map(params![project,dated_rule], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,
+                r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))) {
+                for (rid, day, sp, root, kind) in rows.flatten() {
+                    if project_ctx.is_some_and(|ctx| !ctx.project_root.is_empty() && !root.is_empty()
+                        && !ctx.matches_doc(&sp,&root)) { continue; }
+                    // The active source is the entry point for a historical rule.
+                    // It can be newer than the day whose wording is requested.
+                    if kind == "guardrail" {
+                        if let Some(&score) = doc_base_scores.get(&rid) { scoped.insert(rid,score); }
+                    } else if doc_matches_exact_query_day(&day, &exact_query_days) {
                         if *project != sp.to_lowercase() { unverified_history.insert(rid); }
                         scoped.insert(rid, doc_base_scores.get(&rid).copied().unwrap_or_default());
                     }
@@ -1932,10 +2280,11 @@ fn rank_memory(
 
     #[derive(Debug, Clone)]
     struct ScoredDoc {
+        project_root: String, session_id: String,
         rid: i64, rel: String, canon_rel: String, tier: String, status: String, doc_type: String,
         date: String, title: String, how: String, kb_kind: String, kb_signals: String, source_url: String,
         score: f64, idf_cov: f64, strong_count: usize, anchor_hits: usize, sem_cos: f32,
-        exact_memory_hit: bool, verbatim: bool, matched_terms: HashSet<String>, bd: ScoreBreakdown,
+        exact_memory_hit: bool, verbatim: bool, scoped_exact: bool, matched_terms: HashSet<String>, bd: ScoreBreakdown,
     }
 
     let mut lookup_terms: Vec<String> = passage_query.content_tokens.clone();
@@ -1949,7 +2298,7 @@ fn rank_memory(
         format!("SELECT term, in_title FROM doc_terms WHERE rid = ?1 AND term IN ({ph})")
     };
 
-    let mut meta_stmt = con.prepare("SELECT rel, canon_rel, tier, status, doc_type, scope, date, project, project_root, title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undistilled FROM docs_meta WHERE rid = ?1").unwrap();
+    let mut meta_stmt = con.prepare("SELECT rel, canon_rel, tier, status, doc_type, scope, date, project, project_root, title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undistilled, session_id FROM docs_meta WHERE rid = ?1").unwrap();
     let query_subwords: HashMap<_, _> = tok_weights.keys().map(|t| (t, subword_tokens(t))).collect();
     let mut dterm_stmt = con.prepare(&dterm_sql).unwrap();
     let mut doc_turns_stmt = con.prepare("SELECT t.ask_raw,t.ans_raw,t.is_refusal,f.ask_toks,f.ans_toks
@@ -1961,11 +2310,11 @@ fn rank_memory(
     let qset_all: HashSet<&str> = qa.raw_tokens.iter().map(String::as_str).collect();
 
     for (&rid, &base_sc) in &doc_base_scores {
-        let Ok((rel, canon_rel, tier, status, doc_type, doc_scope, date, project, doc_root, title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undist)) = meta_stmt.query_row(params![rid], |r| {
+        let Ok((rel, canon_rel, tier, status, doc_type, doc_scope, date, project, doc_root, title_raw, how, name_norm, kb_kind, kb_signals, source_url, is_undist, session_id)) = meta_stmt.query_row(params![rid], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?, r.get::<_, String>(9)?, r.get::<_, String>(10)?, r.get::<_, String>(11)?,
-                r.get::<_, String>(12)?, r.get::<_, String>(13)?, r.get::<_, String>(14)?, r.get::<_, i64>(15)? != 0))
+                r.get::<_, String>(12)?, r.get::<_, String>(13)?, r.get::<_, String>(14)?, r.get::<_, i64>(15)? != 0, r.get::<_,String>(16)?))
         }) else { continue; };
         if !in_scope(&rel) { continue; }
         let wrapped = wrapped_pages.contains(&rid);
@@ -2181,6 +2530,8 @@ fn rank_memory(
 
         let verbatim = exact_turn && doc_type == "session-excerpt"
             && best_turn_by_rid.get(&rid).is_some_and(|t| t.ask_raw.trim() == query.trim());
+        let scoped_exact = verbatim && project_ctx.is_some_and(|ctx|
+            !ctx.project_root.is_empty() && !doc_root.is_empty() && ctx.matches_doc(&project,&doc_root));
         if verbatim {
             if project_ctx.is_some_and(|ctx| ctx.matches_doc(&project, &doc_root)) { score += 24.0; project_bonus += 24.0; }
             // Exact duplicates from parallel workspaces: a small, bounded evidence-depth tie-break.
@@ -2201,11 +2552,13 @@ fn rank_memory(
             anchor_adj: round3(anchor_adj),
             supersede_mult: 1.0,
             guardrail_fast_lane: false,
+            rule_match: None,
             stale_revalidated: false,
         };
         let _ = &mut anchor_adj;
         let sd = ScoredDoc {
-            rid, rel, canon_rel, tier, status, doc_type, date, title: title_raw, how, verbatim,
+            project_root: doc_root, session_id,
+            rid, rel, canon_rel, tier, status, doc_type, date, title: title_raw, how, verbatim, scoped_exact,
             kb_kind: kb_kind.clone(), kb_signals, source_url, score, idf_cov, strong_count,
             anchor_hits, sem_cos, exact_memory_hit, matched_terms, bd,
         };
@@ -2247,6 +2600,7 @@ fn rank_memory(
 
     let (mut live_cands, mut dead_cands): (Vec<_>, Vec<_>) = mem_cands.into_iter().partition(|d| d.tier != "dead");
 
+    let relations = associate::Relations::default();
     let mut sup_involved = HashSet::new();
     if let Ok(mut st) = con.prepare(
         "SELECT DISTINCT rel FROM edges WHERE kind='supersedes' UNION SELECT DISTINCT n.rel FROM edges e JOIN names n ON n.key=e.key WHERE e.kind='supersedes'",
@@ -2258,20 +2612,20 @@ fn rank_memory(
         let mut boost_targets: HashMap<String, f64> = HashMap::new();
         for sd in &mut live_cands {
             if !sup_involved.contains(&sd.rel) { continue; }
-            let (_, replaced_by) = associate::supersede_sides(con, vault, &sd.rel);
-            if replaced_by.is_empty() { continue; }
-            let should_demote = sd.doc_type != "session-excerpt" || replaced_by.iter().any(|rb| {
-                live_sc.get(rb).is_some_and(|&(rb_sc, rb_cov)| if sd.exact_memory_hit { rb_cov >= 0.45 && rb_sc >= 18.0 } else { rb_cov >= 0.35 || rb_sc >= sd.score * 0.25 })
-            });
+            let Some(head) = relations.replacement_head(con,vault,&sd.rel) else { continue; };
+            let Some(&(rb_sc,rb_cov)) = live_sc.get(&head) else { continue; };
+            let should_demote = sd.doc_type != "session-excerpt" || if sd.exact_memory_hit {
+                rb_cov >= 0.45 && rb_sc >= 18.0
+            } else { rb_cov >= 0.35 || rb_sc >= sd.score * 0.25 };
             if should_demote {
-                for rb in &replaced_by {
-                    if live_sc.contains_key(rb) {
-                        let e = boost_targets.entry(rb.clone()).or_insert(0.0);
-                        *e = e.max(sd.score + 50.0);
-                    }
+                if wants_prior_answer(query) && (exact_query_days.is_empty() || doc_matches_exact_query_day(&sd.date, &exact_query_days)) {
+                    sd.status = "superseded".into();
+                    sd.score = sd.score.max(rb_sc + 1.0);
+                    continue;
                 }
-                let keep_hist = sd.doc_type == "session-excerpt" && doc_matches_exact_query_day(&sd.date, &exact_query_days)
-                    && replaced_by.iter().any(|rb| !rb.contains(&sd.date));
+                let e = boost_targets.entry(head).or_insert(0.0);
+                *e = e.max(sd.score + 50.0);
+                let keep_hist = sd.doc_type == "session-excerpt" && doc_matches_exact_query_day(&sd.date, &exact_query_days);
                 if keep_hist { sd.status = "superseded".into(); sd.score *= 0.72; sd.bd.supersede_mult = 0.72; }
                 else { sd.tier = "dead".into(); sd.status = "superseded".into(); sd.score *= 0.08; sd.bd.supersede_mult = 0.08; }
             }
@@ -2296,6 +2650,13 @@ fn rank_memory(
             best_turn_by_rid.get(&d.rid).is_none_or(|t| t.is_exact_ask || compact_norm(&t.ask_raw) != qa.norm));
     }
     let prefer_source = !CURRENT_DECISION_RE.is_match(query) && exact_query_days.is_empty() && query.chars().count() >= 12;
+    // A verified neighbour or a single exact source in the requested root
+    // resolves a tie between session excerpts, never a user correction.
+    let scope_winner = continuity.as_ref().map(|c|c.key.0).or_else(||{
+        let mut exact=live_cands.iter().filter(|d| d.scoped_exact && d.status!="superseded");
+        let first=exact.next()?;
+        exact.next().is_none().then_some(first.rid)
+    });
     live_cands.sort_by(|a,b| (prefer_source && b.verbatim && b.status != "superseded")
         .cmp(&(prefer_source && a.verbatim && a.status != "superseded"))
         .then_with(|| b.score.total_cmp(&a.score)).then_with(|| b.date.cmp(&a.date)).then_with(|| b.rel.cmp(&a.rel)));
@@ -2443,6 +2804,47 @@ fn rank_memory(
             live_cands.sort_by(|a,b| b.score.total_cmp(&a.score));
         }
     }
+    if let Some(rid)=scope_winner.filter(|_|history_project.is_none() && !CURRENT_DECISION_RE.is_match(query) && exact_query_days.is_empty()) {
+        if let Some(pos)=live_cands.iter().position(|d|d.rid==rid && d.scoped_exact && d.status!="superseded"){
+            if pos>0 && live_cands[..pos].iter().all(|d|d.doc_type=="session-excerpt" && d.status!="superseded"){
+                live_cands[..=pos].rotate_right(1);
+            }
+        }
+    }
+    // Resolve provenance only inside the already selected session results. A
+    // mirror of the same exchange is not independent confirmation. A request
+    // for the current state can prefer a later literal match over an older
+    // fuzzy one, never over a user correction or a verified continuation.
+    if prefer_source || CURRENT_DECISION_RE.is_match(query) {
+        let origin = live_cands.first().and_then(|first| {
+            if link.is_some() || aligned.is_some() || history_project.is_some() || wants_prior_answer(query)
+                || !exact_query_days.is_empty() || !query_month_periods.is_empty()
+                || first.doc_type != "session-excerpt" || first.status != "imported"
+                || first.project_root.is_empty() || first.session_id.is_empty() { return None; }
+            let head = best_turn_by_rid.get(&first.rid)?;
+            let current = CURRENT_DECISION_RE.is_match(query);
+            if head.is_digest || head.is_refusal || current == first.verbatim { return None; }
+            let day = parse_doc_ymd(&first.date)?;
+            let stamp = (day, head.minute?);
+            let mut choices = live_cands.iter().enumerate().take(direct_limit.min(limit)).skip(1)
+                .take_while(|(_,d)| d.doc_type == "session-excerpt" && d.status == "imported")
+                .filter_map(|(idx,d)| {
+                    if !d.verbatim || d.project_root != first.project_root || d.session_id.is_empty() { return None; }
+                    let other = best_turn_by_rid.get(&d.rid)?;
+                    let when = (parse_doc_ymd(&d.date)?, other.minute?);
+                    if current {
+                        if when <= stamp || other.is_refusal || other.is_digest { return None; }
+                    } else if first.session_id != d.session_id || head.ask_raw != other.ask_raw
+                        || head.ans_raw != other.ans_raw || when >= stamp { return None; }
+                    Some((idx,when))
+                });
+            if current {
+                let (idx,_) = choices.next()?;
+                choices.next().is_none().then_some(idx)
+            } else { choices.min_by_key(|(_,when)| *when).map(|(idx,_)|idx) }
+        });
+        if let Some(index) = origin { live_cands[..=index].rotate_right(1); }
+    }
     dead_cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     asked_pages.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let top_live_sc = live_cands.first().map_or(0.0, |d| d.score);
@@ -2465,7 +2867,7 @@ fn rank_memory(
             }
         };
         kb_hits.push(KbHit {
-            snippets: build_snippets_for_hit(con, vault, d.rid, &d.rel, &d.canon_rel, &d.doc_type, &qa, None, best_passage_by_rid.get(&d.rid), false, 1, live_raw.as_deref()),
+            snippets: build_snippets_for_hit(con, vault, d.rid, &d.rel, &d.canon_rel, &d.doc_type, &qa, None, best_passage_by_rid.get(&d.rid), false, 1, live_raw.as_deref(), None),
             rel: d.rel, identifier: None, kb: d.kb_kind, tier: d.tier, status: d.status,
             score: (d.score * 1000.0).round() / 1000.0, title: redact(&d.title), source: redact(&d.source_url), signals: d.kb_signals,
         });
@@ -2631,19 +3033,6 @@ fn rank_memory(
         });
     }
 
-    let mut top_tuples: Vec<_> = live_cands.iter().take(2).map(|d| (d.rel.clone(), d.tier.clone(), d.status.clone(), d.date.clone(), d.score)).collect();
-    let strong_pair = (live_cands[0].strong_count, live_cands.get(1).map_or(0, |d| d.strong_count));
-    let mut conflict_info = associate::resolve_top_conflict(vault, con, &mut top_tuples, strong_pair);
-    if let Some(conflict) = conflict_info.as_mut().filter(|c| c.reorder) {
-        if aligned.is_some() {
-            return rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, false, stats);
-        }
-        // Keep verbatim provenance first, but still identify the newer decision in the receipt.
-        if prefer_source && live_cands[0].verbatim && limit > 1 {
-            conflict.reorder = false;
-        } else { live_cands.swap(0, 1); }
-    }
-
     let top_after = &live_cands[0];
     let partial = passage_query.content_tokens.len() > 1 && top_after.strong_count < 2 && !top_after.exact_memory_hit && !sem_strong;
     let confidence = if partial { "low" }
@@ -2665,18 +3054,28 @@ fn rank_memory(
     let assoc_slots = if history_project.is_none() && !partial && limit > keep_direct { limit - keep_direct } else { 0 };
     let mut assoc_hits = associate::spread_filtered(con, &seeds, &exclude_rels, &scope_clean, assoc_slots, |rel|
         !under(rel,&exp_dir) && !under(rel,&sk_dir)
+        && (!sup_involved.contains(rel) || relations.replacement_head(con,vault,rel).is_none())
         && !crate::route::hit_belongs_to_other_project(vault,rel,query,project_ctx,true));
     assoc_hits.retain_mut(|a| {
+        a.via.retain(|v| v.kind != "supersedes" || relations.replacement_head(con,vault,&v.from).as_ref() == Some(&a.rel));
+        if a.via.is_empty() { return false; }
         let canon = zones::canon(vault, &a.rel);
-        match revalidate_hit_on_disk(vault, con, &a.rel, &canon, "", &today, project_ctx, false) {
-            DiskCheck::Dropped => { stale_index_detected = true; false }
-            DiskCheck::LiveReloaded { status, tier, how, .. } => {
+        let raw=match revalidate_hit_on_disk(vault, con, &a.rel, &canon, "", &today, project_ctx, false) {
+            DiskCheck::Dropped => { stale_index_detected = true; return false; }
+            DiskCheck::LiveReloaded { status, tier, how, raw, .. } => {
                 stale_index_detected = true;
                 a.status = status; a.tier = tier; a.how = how;
-                true
+                raw
             }
-            DiskCheck::Unchanged => true,
+            DiskCheck::Unchanged if a.how.is_empty() => return true,
+            DiskCheck::Unchanged => match fs::read_to_string(vault.join(&a.rel)) {
+                Ok(raw)=>raw, Err(_)=>{stale_index_detected=true;return false;}
+            }
+        };
+        if quotes_corrected(&raw,&corrected_lines(&raw,query),&a.how){
+            a.how.clear();
         }
+        true
     });
     exclude_rels.extend(assoc_hits.iter().map(|a| a.rel.clone()));
 
@@ -2729,19 +3128,20 @@ fn rank_memory(
     let mut recheck_cards = Vec::new();
     let exact_question = evidence_key(&qa.cleaned);
     let mut final_hits = Vec::new();
-    for (idx, (d, live_raw)) in chosen_docs.into_iter().enumerate() {
+    for (idx, (mut d, live_raw)) in chosen_docs.into_iter().enumerate() {
         let is_rank1 = idx == 0 && d.tier != "dead";
         let turn = best_turn_by_rid.get(&d.rid);
         let mut snips = build_snippets_for_hit(
             con, vault, d.rid, &d.rel, &d.canon_rel, &d.doc_type, passage_query,
             turn, turn
                 .and_then(|t| windows.get(&(d.rid,t.turn_idx))).or_else(|| best_passage_by_rid.get(&d.rid)),
-            is_rank1, lines_budget, live_raw.as_deref(),
+            is_rank1, lines_budget, live_raw.as_deref(), Some(&mut d.how),
         );
         // Attach provenance only after ranking. Older replies are not current claims or retrieval hints.
         if live_raw.is_none() {
             if let (Some(chain), Some(t)) = (link, turn) {
-                if is_rank1 && !partial && conflict_info.is_none() && chain.key == (d.rid, t.turn_idx)
+                if is_rank1 && !partial && chain.key == (d.rid, t.turn_idx)
+                    && (continuity.is_none() || t.is_exact_ask)
                     && snips.iter().any(|s| s.line == t.ans_line && (s.text.starts_with("**答**") || s.text.starts_with("**A**")))
                     && !snips.iter().any(|s| s.text.starts_with("(superseded")) {
                     let lines = chain.previous.iter().rev().map(|n| format!("L{n}")).collect::<Vec<_>>().join(" → ");
@@ -2764,7 +3164,7 @@ fn rank_memory(
                                 let rank = if evidence_key(&c.q) == exact_question { 2 }
                                     else if c.alts.iter().any(|alt| evidence_key(alt) == exact_question) { 1 }
                                     else { continue; };
-                                if !crate::nightly::card_answer_grounded(&c.a,body) {
+                                if quotes_corrected(raw,&corrected_lines(raw,query),&c.a) || !crate::nightly::card_answer_grounded(&c.a,body) {
                                     if !recheck_cards.contains(&d.rel) { recheck_cards.push(d.rel.clone()); }
                                     continue;
                                 }
@@ -2777,24 +3177,23 @@ fn rank_memory(
                 }
             }
         }
-        let conf_tag = conflict_info.as_ref().and_then(|ci| if d.rel == ci.newer { Some("newer".into()) } else if d.rel == ci.older { Some("older".into()) } else { None });
         final_hits.push(RecallHit {
             rel: d.rel, identifier: None, tier: d.tier, status: d.status, doc_type: d.doc_type,
             date: d.date, title: d.title, how: d.how, score: (d.score * 1000.0).round() / 1000.0,
-            conflict: conf_tag, generated_answer: gen_ans, snippets: snips,
+            conflict: None, generated_answer: gen_ans, snippets: snips,
             score_breakdown: Some(d.bd),
         });
     }
 
     RecallResult {
-        hits: final_hits, assoc: assoc_hits, kb: kb_hits, kb_confidence, conflict: conflict_info,
+        hits: final_hits, relations, supplemental_rule: None, assoc: assoc_hits, kb: kb_hits, kb_confidence, conflict: None,
         confidence: confidence.into(), margin, strong: top_after.strong_count, partial, clipped: false,
         query_tokens: qa.raw_tokens, stats, asked: asked_list, asked_lead, missing_identifiers,
         history_matches: None, unseen_note,
         whole_question: top_after.verbatim || (aligned_top && !questions.repeated && best_turn_by_rid.get(&top_after.rid)
             .is_some_and(|t| qa.cleaned.contains(crate::tokenize::is_cjk) != t.ask_raw.contains(crate::tokenize::is_cjk))),
         deferred_link: false, recheck_cards,
-        refusal_reasons: Vec::new(), stale_index_detected, project_context_unknown_excluded,
+        refusal_reasons: Vec::new(), stale_index_detected, project_context_unknown_excluded, rule_trace: RuleTrace::default(),
     }
 }
 

@@ -2,6 +2,19 @@
 
 ## 版本记录
 
+- `20261220-install-recovery` · REG-46 至 REG-48 追加本机安装验收。对 Codex 自动续办保留同一用户请求下的最终答复，忽略自动指令。缺少结束事件时从同项目已登记的文件中恢复已确认完成的轮次。回放时逐条核对最终答复、原件版本、重复进入、子会话排除、严格模式、关闭后静默和服务切换。夜间恢复分别记录原页、卡片、技能草稿、延期及未核实的请求。
+
+- `20261220-skill-revision` · REG-50 只读部分已在隔离副本核对。7 份当前项目技能和 3 份同 ID 旧版原件通过 `bench/real_questions/check_skill_revisions.py` 回放。当前标识均可读回原文，旧标识均未被当作当前版本。关闭、影子、严格三种模式不带版本标识。没有采纳或修改真实技能，执行与验收结果的联合归因仍待实证。
+
+- `20261220-ranking-recheck` · 本地复建文件 fba2184815fe 与下述候选在链接编辑区域之前逐字节相同。交付文件重新回放 942 题，正确轮次首位 849/892（95.18%）。本次为已知集回归，不计入独立跨语言或试用成绩。
+
+- `20261220-source-ranking` · REG-44、REG-45 追加复测。候选 38cccdf2820e 优先同一会话重复问答的原始出处，并在当前状态查询中辨别同项目较新的完整原问。保留显式条件、旧证据及先前验收记录。固定 942 题首位轮次 847 → 849/892，前五 861、完整 855、英文完整 331/346、证据标记 2231 均保持。模型总输入 900748 → 900756 Token，同条件串行 SDK P95 70.01 → 70.38 ms。既有三组真实回归的严格首位保持 84/85、37/37、111/116。详见本地 `.closed-loop/tasks/20261220-proactive/evidence-ranking.json`。独立盲测和线上试用未验收。
+
+- `20261220-assist-local` · REG-44 至 REG-51 已有本地候选，保留原计划作为验收依据。实测分项、失败场景和无法执行的分支以本轮验收报告为准。未取得真实试用数据，不能将定向回放和后台比较作为业务效果通过。
+  - 2026-12-20，a7d1765 对 e1b2d01b10b2，Python SDK 72e13207c6b8。固定 942 题的 892 个可答项，正确轮次首位 847、前五 861、完整 855、英文完整 331/346、有效标记 2231 均未改变，逐题无标记损失。85 个中文连续会话开启继承时严格首答 84/85。实际模型输入 900876 → 900748 Token。串行 SDK P95 70.15 → 69.68 ms，P99 539.66 → 554.22 ms，不宣称稳定提速。
+  - 另按真实会话提问末轮与回答起始行定位。两批首次留出分别为 35/37 和 104/116，曝光后只作回归，修订后的自动继承为 37/37、111/116。试用、独立跨语与并发故障样本不足，21 个组合项仅 6 PASS、15 BLOCKED。本地证据为 `.closed-loop/tasks/20261220-proactive/{report.md,evidence.json}`，未发布。
+
+- `20261220-1404-proactive` · 2026-12-20 14:04 +08:00 · [主动协作与自进化方案](../.talking-us/20261220-1404-Lmemory-主动协作与自进化-开发设计文档.md) · REG-44 至 REG-51 主动协作与自进化验收清单，仅设计，未实施。
 - `20261217-global-rules-and-engine` → `2026-12-17` → 本地完成安装/卸载层托管全局规则块（`LMEMORY_PROACTIVE_START/END`、Claude `@` 去重、`--dry-run`/`--no-global-rules`、`extras/cursor/lmemory.mdc`、`plugin/skills/lmemory/SKILL.md`、`scripts/uninstall.sh` 删块恢复）与 Rust 引擎层（`src/mcp.rs`、`src/extract.rs`、`src/ops.rs`）两层改动与定向回归（未提交、未部署）
 - `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已在本地工作区完成 P0 轻量改造与 2 处现网钩子修复（REQ-01~REQ-06）并通过 `REG-38`~`REG-43` 定向验证与 3 轮独立 `/code-review`（未提交 Git、未替换 `~/.local/bin/lmemory`）→ 影响 `F01/F02/F05/F06/F07/F08` → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
 - `20261215-immediate-rules` · REG-37：`python3 tests/test_immediate_rules.py` 使用独立 HOME、状态和索引执行 Rust CLI 与 MCP，覆盖项目短指令、热读进程、跨会话、作用域、候选排除和非强制建议。
@@ -150,3 +163,24 @@ Token 按 o200k_base，计请求、响应、问题、固定核实、实际展开
 | `REG-41` | `REQ-04`（`F08`）`doctor` 缺 `--json` 与派生状态体检、`why` 拒答码过粗且漏报向量/重排得分 | `cargo test --bin lmemory -- doctor::tests:: why::tests::` 通过、`tests/test_doctor_lang.py` 2/2 与直调新二进制中英 12/12 行零串语通过、`LMEMORY_EMBED=1 LMEMORY_NEAREST=1` 0.07s 返回且对 mock `HF_ENDPOINT` 零请求、真实 `~/.cache/lmemory/models` 深度 3 检出 `OK`、Git 目录内 `why --json` 保 `dead`/`gone` 并透传 12 种 `gate_code` + `score_breakdown`、`tests/test_view.py::test_try_a_sentence_shows_what_why_shows` 通过（`tests/test_why.py` 属 `2146b73` 精简 `sdk/lmemory/why.py` 既有基线漂移） | 已实现并本地定向验证（未部署） |
 | `REG-42` | `REQ-05`（`F06`）`extras/antigravity/lmemory-agy.py:178` 漏传 `"stop"` 绕过节流与单飞锁 | `python3 -m unittest tests.test_antigravity_hook.TestAntigravityHook.test_cmd_stop_uses_recollect_state_dir tests.test_antigravity_hook.TestAntigravityHook.test_agy_hook_stop_throttles_and_singleflights_on_real_binary` 2/2 通过，真实二进制确认第 4 参数 `"stop"`、普通单轮零模型调用与单飞持锁跳过（外部 `~/.gemini/config/hooks.json` 零修改） | 已实现并本地定向验证（未部署） |
 | `REG-43` | `REQ-06`（`F06`）`extras/host-daily-evolution/intraday_capture.py:9` 漏传 `--intraday` 绕过同意与 2 天窗口门禁 | `python3 tests/test_intraday_wrapper.py -v` 2/2 通过：未同意返回 `{"import":"off","reason":"no consent recorded"}` 且零写盘；已同意 `--dry-run` 不重复叠加 `--intraday` 并过滤 5 天前旧会话仅保留 2 天窗口内会话 | 已实现并本地定向验证（未部署） |
+
+---
+
+## REG-44 至 REG-51 主动协作与自进化验收清单
+
+**20261220-1404-proactive · 2026-12-20 14:04 +08:00 · 全部待实施、待验收**。F10 为按任务主动补充证据与进度，F11 为按真实结果评估建议和策略。新增能力对应 A07、D07、N07，原 REG-01 至 REG-43 不改变。
+
+| 回归与需求 | 使用什么入口 | 正向、反向及失败断言 | 证据与定向验证位置 |
+|---|---|---|---|
+| REG-44 / REQ-07 | 本地 MCP、CLI ask、why、确认有效的历史页和同主题规则 | 共存不报冲突。明确取代只选有效结论。按历史时点还原。未解决冲突标未知。第三条包含新决定时也要核实。只读无写入 | 原回执与来源版本，`src/associate.rs`、`src/recall.rs`、`tests/test_why.py` |
+| REG-45 / REQ-08 | 同一项目真实改述，单问、真实连续输入、切换项目及同名目录 | 核对首条原文与完整证据。旧无根记录按旧约束处理。纯泛词和异项目不能激活。只改正常增量路径也要生效 | `tests/test_immediate_rules.py`、`tests/test_mcp_server.py`、`bench/real_questions/replay_dialogue.py` |
+| REG-46 / REQ-09 | 读已授权的历史作业日志，隔离后验 nightly / daily-evolution / checkup | 区分待处理页和写入卡数。成功不重复，改源重判，失败不假成功，无配额不换通道。重跑只取未完成，重启可恢复，dry-run 无副作用 | 原页版本、批次、游标、前后哈希、各阶段真实状态，`src/nightly.rs`、`src/ops.rs` |
+| REG-47 / REQ-10 | 会话开始、逐轮提示、本机共享 MCP 与独占 stdio、HTTP 只读与写入角色 | 单次请求给出必要提示，证据不减。严格模式、无关、排除、错库无新增提示。旧客户端可解析，禁止跨身份和敏感路径展开 | `tests/test_prompt_recall.py`、`test_mcp_server.py`、`test_mcp_banks.py`、`test_mcp_http.py`、实际模型输入 |
+| REG-48 / REQ-11 | 同任务跨客户端切换，压缩、关闭、重进、完成、取消、两个任务交错 | 上次完成点可核对，缺证不猜，两个任务只问关键歧义。更换环境就重查。新客户端没拿到进度时不得称已同步 | 宿主事件顺序、项目与任务键、证据时间、`sdk/lmemory/delta.py`、`extras/shared-mcp/shared.py` |
+| REG-49 / REQ-12 | 可授权的真人纠正、一次性要求、相同会话多次导入、停用后重启 | 规则回读生效，临时偏好不晋升。相同任务只计一次，反例和撤销更新视图。排除项目和不记标志不进入派生存储 | `tests/test_capture_exclusion.py`、`test_correction_capture.py`、`src/import.rs`，比较源页与 D07 状态 |
+| REG-50 / REQ-13 | Skill 读取、采纳、实际执行、失败后更正、合并、手工技能及旧版宿主 | 采纳与失败均保留。提及不计成功，错误版本不归因。手工文件未改，禁用自动同步后不外写 | `tests/test_skills.py`、`src/ops.rs`，核对技能版本、执行凭据与用户反馈 |
+| REG-51 / REQ-14 | 隔离回放、后台观察、获准项目试用和回退 | 冻结评分，未知样本不算成功，比较组不串样。过期版本、并发回退、写后丢响应、恢复后新纠正不丢。关键失败切回旧版 | `bench/real_questions/replay_evidence.py` 与 `replay_dialogue.py` 加独立的建议效果评估，留对照分母、回退前后版本与完整性证据 |
+
+**授权与条件。** 仅用授权的本地真实样本，分离 HOME、状态、缓存和库快照，评测关闭采集与查询日志。写路径在另行允许的隔离环境验证，不关闭真实库保护。造数、Mock、故障注入、真实外发与付费调用均待单独许可。表中脚本为相关位置，实施时按用例过滤，不宣称已存在所有断言。复杂验收先按 test-case 核实入口、编用例、逐条实跑并校验。未执行、缺样本、未知、失败分别记账。
+
+**既有证据边界。** REG-35 的 942 问和 85 个中文会话只作回归。按源会话整体隔离，不能用题号、来源页、标准答案或未来追问构造检索提示。完整证据不能通过放大拒答来换取。协议、客户端展开、模型实际阅读、主路径和完整往返分别出数。

@@ -658,7 +658,7 @@ fn remote_passages(vault: &Path, rel: &str) -> HashSet<String> {
     if path.canonicalize().ok().as_ref() != Some(&path) { return HashSet::new(); }
     let Ok(raw) = fs::read_to_string(&path) else { return HashSet::new(); };
     let (meta, _) = split_frontmatter(&raw);
-    if !crate::markdown::model_source_allowed(&zones::canon(vault,rel), &meta, crate::import::load_import_state().allows_model())
+    if !crate::markdown::model_source_allowed(&zones::canon(vault,rel), &meta, crate::import::model_consent(vault))
         || !crate::markdown::in_force(&meta, &crate::ops::effective_today().to_string())
         || crate::kb::is_kb_rel(vault,rel)
     { return HashSet::new(); }

@@ -163,6 +163,7 @@ pub(crate) fn hit_belongs_to_other_project(vault: &Path, rel: &str, query: &str,
     if ctx.matches_doc(doc_proj, doc_root) {
         return false;
     }
+    if !ctx.project_root.is_empty() && !doc_root.is_empty() && ctx.project_name.eq_ignore_ascii_case(doc_proj) { return true; }
     if doc_proj.is_empty() && doc_root.is_empty() { return false; }
     !(!doc_proj.is_empty() && query.to_lowercase().contains(&doc_proj.to_lowercase()))
 }
@@ -249,7 +250,9 @@ fn bounded_literal_fallback(vault: &Path, query: &str, asked: &[String], ctx: Op
             && (meta.get("status").is_none_or(|s| s != "active")
                 || hit_belongs_to_other_project(vault, &rel, query, ctx, true))) { continue; }
         let mut fh = 0usize;
+        let skipped = recall::corrected_lines(&txt,query);
         for (idx, line) in txt.lines().enumerate() {
+            if skipped.contains(&(idx+1)) { continue; }
             let low = fold_latin(line);
             if terms.iter().any(|t| low.contains(t)) {
                 out.push(format!("{rel}:{}: {}", idx + 1, redact(line.trim())));
@@ -279,9 +282,10 @@ pub fn run_status_route(vault: &Path) -> String {
         lines.push(format!("source_sha256: {}", sha256_hex(&bytes)));
         for k in ["status", "updated", "owner"] { if let Some(v) = meta.get(k) { lines.push(format!("home_{k}: {v}")); } }
     }
-    if let Ok(txt) = fs::read_to_string(zones::path(vault, "90 系统文件/自动化/日更健康.md")) {
-        let meta = split_frontmatter(&txt).0;
-        for k in ["health", "lamp", "self_evolution_key", "lmemory_writer", "daily_seal_status", "daily_seal_target", "daily_seal_at", "daily_seal_last_ok", "nightly", "nightly_at", "nightly_last_ok_at", "host_action"] {
+    let health = fs::read_to_string(zones::path(vault, "90 系统文件/自动化/日更健康.md"));
+    let meta = split_frontmatter(health.as_deref().unwrap_or("")).0;
+    if health.is_ok() {
+        for k in ["health", "lamp", "self_evolution_key", "lmemory_writer", "daily_seal_status", "daily_seal_target", "daily_seal_at", "daily_seal_last_ok", "host_action"] {
             if let Some(v) = meta.get(k) { lines.push(format!("{k}: {v}")); }
         }
         if !meta.contains_key("host_action") {
@@ -295,6 +299,15 @@ pub fn run_status_route(vault: &Path) -> String {
         }
     } else {
         lines.extend(["lamp: unused".into(), "self_evolution_key: missing".into()]);
+    }
+    let timing = crate::nightly::maintenance_status(vault, &meta, false);
+    if meta.contains_key("nightly") || meta.contains_key("nightly_last_ok_at") || timing["last_ok_at"].is_string() {
+        for (key, field) in [("nightly","state"), ("nightly_at","at"), ("nightly_last_ok_at","last_ok_at")] {
+            if let Some(value) = timing[field].as_str() { lines.push(format!("{key}: {value}")); }
+        }
+        if timing["state"] == "unknown" {
+            lines.push("host_action: Nightly upkeep outcome unverified. Check the health record and nightly report.".into());
+        }
     }
     lines.push(format!("backup: {}", crate::ops::backup_status_summary()));
     lines.join("\n")
@@ -384,6 +397,7 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
     let mut widened = false;
     if refresh_first { index::refresh(vault,con,false).map_err(|e| format!("index refresh failed: {e}"))?; }
     let mut res = recall::recall_view_opts(vault, con, query, &scope_rel, slots, lines_budget, false, true, project_ctx, evidence, use_models);
+    let mut supplemented = res.present_rule_supplement();
     let mut stale_detected = res.stale_index_detected;
     let mut unknown_proj_cnt = res.project_context_unknown_excluded;
     if route == "correction" && (res.hits.is_empty() || res.confidence == "none") {
@@ -395,18 +409,25 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
     }
     if (res.hits.is_empty() || res.confidence == "none") && !scope_rel.is_empty() {
         let mut wide = recall::recall_with_models(vault, con, query, "", slots, 1, false, true, project_ctx, use_models);
+        let wide_supplement = wide.present_rule_supplement();
         stale_detected |= wide.stale_index_detected;
         unknown_proj_cnt = unknown_proj_cnt.max(wide.project_context_unknown_excluded);
         if route == "correction" && project_ctx.is_some() {
             wide.hits.retain(|h| !hit_belongs_to_other_project(vault, &h.rel, query, project_ctx, false));
             if wide.hits.is_empty() { wide.confidence = "none".into(); }
         }
-        if !wide.hits.is_empty() && wide.confidence != "none" { widened = true; res = wide; }
+        if !wide.hits.is_empty() && wide.confidence != "none" { widened = true; supplemented = wide_supplement; res = wide; }
         else if res.kb.is_empty() && !wide.kb.is_empty() { res.kb = wide.kb; res.kb_confidence = wide.kb_confidence; }
     }
     let show_scope_note = project_ctx.is_none() && unknown_proj_cnt > 0 && matches!(route, "correction" | "project");
     if !res.assoc.is_empty() {
         res.assoc.retain(|a| !hit_belongs_to_other_project(vault, &a.rel, query, project_ctx, route != "correction"));
+    }
+    if compact { res.assoc.truncate(1); }
+    if res.conflict.as_ref().is_some_and(|c| [&c.older,&c.newer].iter().any(|rel|
+        !res.hits.iter().any(|h| &h.rel == *rel) && !res.assoc.iter().any(|h| &h.rel == *rel))) {
+        res.conflict = None;
+        for h in &mut res.hits { h.conflict = None; }
     }
 
     for rel in &res.recheck_cards {
@@ -488,7 +509,13 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
     if !compact { out.extend([format!("recall_confidence: {}", res.confidence), format!("recall_margin: {}", res.margin), format!("recall_strong_terms: {}", res.strong)]); }
     if let Some(ref note) = res.unseen_note { out.push(format!("recall_note: {note}")); }
     else if res.partial { out.push("recall_note: partial match (only one content word matched; verify carefully)".into()); }
-    if let Some(ref ci) = res.conflict { out.push(format!("recall_conflict: {} ({}) is newer than {} ({}); answer from the newer page", ci.newer, ci.newer_day, ci.older, ci.older_day)); }
+    if let Some(ref ci) = res.conflict {
+        if ci.sure {
+            out.push(format!("recall_supersession: {} ({}) explicitly replaces {} ({}). Keep the earlier wording for historical questions.", ci.newer, ci.newer_day, ci.older, ci.older_day));
+        } else {
+            out.push(format!("recall_conflict: possible. {} and {} disagree. The current value is unknown pending verification.", ci.older, ci.newer));
+        }
+    }
 
     out.push("recall:".into());
     let query_norm = compact_norm(query);
@@ -529,7 +556,7 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
                 None => format!("  L{}: {}", sn.line, sn.text),
             });
         }
-        if rank == 0 && h.tier != "dead" {
+        if (rank == 0 || (supplemented && rank == 1)) && h.tier != "dead" {
             let line_hint = best_anchor_snippet(&h.snippets).map(|s| s.line);
             if let Some(uri) = long_page_resource_uri(vault, &h.rel, line_hint) {
                 out.push(format!("  read: {uri}"));
@@ -538,13 +565,13 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
     }
     if !res.assoc.is_empty() {
         out.push(if compact { "associated:" } else { "associated: pages connected to the hits above that the question did not name; read one only if the hits leave part of the question open" }.into());
-        for a in res.assoc.iter().take(if compact { 1 } else { res.assoc.len() }) {
+        for a in &res.assoc {
             let mut head = format!("- {} tier={}", a.rel, a.tier);
             if !a.status.is_empty() { head.push_str(&format!(" status={}", a.status)); }
             out.push(format!("{head} assoc={}", a.score));
             let via: Vec<String> = a.via.iter().map(|v| match v.kind.as_str() {
                 "link" => format!("linked with {}", v.from),
-                "supersedes" => format!("replaces or replaced by {}", v.from),
+                "supersedes" => format!("replaces {}", v.from),
                 "session" => format!("same session as {}", v.from),
                 "day" => format!("same day as {}", v.from),
                 "cocite" => format!("co-cited with {}", v.from),

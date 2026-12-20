@@ -169,9 +169,11 @@ class DeltaSession:
         self._thread = None
         self._project = None
         self._history = deque(maxlen=3)
+        self._recent_questions = deque(maxlen=3)
         self._subject = set()
         self._day = None
         self._last_meta = {}
+        self._last_route = None
 
     def _catalog(self):
         start = perf_counter()
@@ -270,16 +272,22 @@ class DeltaSession:
                 self._project = project
             project = self._project
         key = _key(query.strip())
-        again = bool(self._history and key == self._history[0])
+        # Expanding the last receipt isn't a new turn. Two consecutive user
+        # requests with identical text, however, can refer to different steps.
+        repeated = bool(self._history and key == self._history[0])
+        again = repeated and self._last_route == "evidence" and route == "search"
         names = set()
         day = None
         continuation = False
+        reset = False
         if conversation_id and project and not again:
             names = _entities(query)
             reset = _RESET.search(query) or (self._subject and names and self._subject.isdisjoint(names))
             day = _dated(query, None if reset else self._day)
             if self._history and not reset and len(query) <= 192:
-                continuation = bool(_FOLLOW_UP.search(query) or _ELLIPSIS.search(query.strip())
+                # Returning to an earlier user request after an intervening turn
+                # can be a continuation. Only send the contiguous history.
+                continuation = bool(key in self._recent_questions or _FOLLOW_UP.search(query) or _ELLIPSIS.search(query.strip())
                                     or self._subject & names or (_RELATIVE.search(query) and day))
         meta = {}
         if previous_query is not None:
@@ -305,10 +313,15 @@ class DeltaSession:
         if conversation_id and project:
             if text.startswith("memory: none"):
                 self._history.clear()
+                self._recent_questions.clear()
                 self._subject.clear()
                 self._day = None
                 self._last_meta = {}
+                self._last_route = None
             elif not again:
+                if reset or previous_query is not None:
+                    self._recent_questions.clear()
+                self._recent_questions.appendleft(key)
                 if not meta or previous_query is not None:
                     self._history.clear()
                 # The topic can outlive the three request digests, but cannot supply a fourth one.
@@ -317,6 +330,7 @@ class DeltaSession:
                 self._history.appendleft(key)
                 self._day = day or meta.get("lmemory/day")
                 self._last_meta = meta
+                self._last_route = route
         return text
 
     def _request(self, send, params):

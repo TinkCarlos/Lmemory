@@ -117,21 +117,24 @@ openclaw mcp probe lmemory
 
 ## 把以前的会话导进来
 
-建议装完做一次：让 agent 把这台机器上已有的会话（Claude Code、Codex、Cursor）导进来，这样它第一天就认识你以前定过的事。分三步，前两步都不调模型。
+历史导入、模型提炼和定时维护分开授权。npx 默认在本地导入所选渠道的历史。Python 安装脚本默认从授权时刻开始记录，`--import` 和 `--all` 读取最近 7 天，`--all-history` 读取全部可用历史。默认重装保留原授权。选择仅记录新对话时，旧会话重开只采集有时间证据的新轮次。
 
-```bash
-python3 ~/.agents/skills/lmemory/scripts/import_sessions.py --days 3650 --dry-run --distill       # 1. 看数量，不写入
-python3 ~/.agents/skills/lmemory/scripts/import_sessions.py --days 3650 --local                   # 2. 全部导入，不调模型
-python3 ~/.agents/skills/lmemory/scripts/import_sessions.py --days 3650 --distill --distill-max 40 # 3. 提炼最新的 40 个
+可选的历史来源有 `pi`、`codex`、`antigravity`、`claude-code`、`cursor`、`opencode` 和 `gemini-cli`。OpenCode 从本地 SQLite 读取主会话，Gemini CLI 从项目的 chats 目录读取 JSON 或 JSONL。可用 `LMEMORY_OPENCODE_DB` 和 `LMEMORY_GEMINI_TMP` 指向其他位置。npx 对这两个新增渠道只读取历史。旧版未记录渠道的授权不会自动扩展到它们。
+
+**预演和查看进度**。以下命令要求引擎帮助中列有 `--queue` 和 `--worker`。预演不保存同意、不写入记忆库、不调用模型。
+
+```sh
+lmemory import --dry-run --all --agents pi,codex,antigravity,claude-code,cursor,opencode,gemini-cli --consent --distill --queue
+lmemory import --queue-status
 ```
 
-1. **预演。** 什么都不写、什么都不发。最后一行写着有多少个会话（`sessions`）、会写几页（`pages`）、第 3 步会把几个会话交给模型（`distilled`）、多少字（`chars`）。做第 3 步之前先把这几个数告诉用户。
-2. **导入。** 每个会话一页，放在 `05 时间日志/会话摘录/`（英文库是 `05 Journal/Sessions/`）：你的提问和每一轮最后的回答，已脱敏。不调模型，内容不离开本机。导进来马上就能查；以前问过、当时没记下答案的问题，不会被当成答案。
-3. **提炼。** 每个会话交给模型通道，在那一页写上「定了什么、改了什么」：你配了 key 就用 key，否则借一个已登录的 AI 编程命令行的订阅额度（`claude --print` 等；Codex 要设 `LMEMORY_ALLOW_CODEX=1`）。每个会话至少一次调用，长的会更多。`--distill-max`（默认 40）取最新的这么多个会话；已经提炼过的不会再发。走已登录的命令行时另有每天 30 次的上限（`LMEMORY_HOST_CLI_MAX`），每次都记在库里的订阅调用记录页。**2.0 不会自己把全部历史分批做完**：想往前多做，换一天把第 3 步再跑一次，把数字调大（80、120……）。没有 key、也没登录任何命令行时，它只说一次 `distill skipped`，摘录照写，正常退出。
+**明确选择模型整理后**，npx 的 `--import distill` 或 Python 安装脚本的 `--import-distill` 先完成本地导入，再启动后台任务。安装器默认每批 10 个会话日，`--distill-max 0` 表示不限制批大小。按本地日期拆分会话，优先处理明确的纠正和长期要求，在各渠道之间轮转。普通单轮闲聊、自动任务、私密摘录和排除项目不会自动发给模型。长对话可能分多次请求。
 
-怎么撤回：每一轮提炼在变更记录（`90 系统文件/自动化/记忆变更记录.md`）里有编号；记忆文件夹是 git 仓库时（在里面 `git init` 一次），`import_sessions.py --undo <编号>` 撤回那一轮。第 2 步写的是新文件，每个会话一页，在 `05 时间日志/会话摘录/`：删掉就撤回了。Windows 上用 `python` 和 `%USERPROFILE%\.agents\skills\lmemory\scripts\import_sessions.py`。
-
-2026-11-10 在临时 HOME 里用 5 个合成会话、不配模型实测：预演报 5 个会话、5 个待提炼、7,800 字，什么都没写；导入写了 5 页，什么都没发；第 3 步说 `distill skipped: no model lane …`，退出码 0。
+- `--cli auto` 允许自动回退，优先尝试可用且获准的来源端。指定 `--cli pi` 等单一 CLI 或 `--cli api:OPENAI_API_KEY` 等单一提供商时，失败后不会改用其他服务。只传变量名，别把密钥放进命令行。
+- `channels` 按渠道列出文件、解析、排除、写入和处理情况。`sessions` 是会话日数，`pages` 是摘录页数，`pending` 为待处理数，`empty` 表示已核对但没有可沉淀内容。`chars` 只是问答字符估算，不能代替模型实际输入 Token。
+- `queued` 表示已排队。后台按批推进。中断或额度不足时，后续已开启的夜间、日内任务和受支持的会话结束钩子可续跑。已授权的队列也可用 `lmemory import --resume` 处理一批或 `--worker` 连续处理。两者都会调用模型。直接执行 `import --distill` 不会自动创建队列，超过单次额度会显示 `limited`。
+- `partial` 表示存在失败、源内容变化或未决请求。先查看 `--queue-status`。进程中断或请求结果未知时，后台不会重发该项。只有通过服务端记录确认该次请求没有执行，才可用 `lmemory import --confirm-unexecuted JOB REVISION` 登记核对结果，两项参数均取自当前未决回执。该命令本身不会发送内容。无法核对时保留未决。
+- `lmemory import --revoke` 停止后续采集与队列处理。已经发出的请求和已有摘录会保留。单个会话可用 `#不记` 排除。证据来源、项目范围和技能处理规则见[对话提炼说明](SKILL_REFLECTION.md)。
 
 ## 从你自己的代码里用
 

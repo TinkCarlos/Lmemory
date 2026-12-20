@@ -97,13 +97,7 @@ chmod +x "$RUN_SH" "$ROOT/extras/host-daily-evolution/check.sh" \
 WRITER="${LMEMORY_WRITER:-}"
 KEYS_ENV="${LMEMORY_KEYS_ENV:-$HOME/.dsh-lmemory-keys.env}"
 if [ "${LMEMORY_LOOKUP_ONLY:-}" != "1" ]; then
-  if [ -z "$WRITER" ]; then
-    WRITER=$(python3 "$ROOT/extras/host-daily-evolution/wire_keys.py" --detect) || WRITER=""
-    if [ -n "$WRITER" ]; then
-      export LMEMORY_WRITER=$WRITER
-      printf '%s\n' "detected writer: $WRITER"
-    fi
-  fi
+  # Let the engine choose a writer per source. Doctor output is not an executable path.
   printf '%s\n' "self-evolution writer: $RUN_SH"
   printf '%s\n' "keys file: $KEYS_ENV (chmod 600). never written into the memory folder."
   wire=$(python3 "$ROOT/extras/host-daily-evolution/wire_keys.py") || wire="missing path=$KEYS_ENV"

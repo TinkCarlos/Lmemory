@@ -284,11 +284,16 @@ fn probe_cli_binary(bin_path: &Path, keys: &BTreeMap<String, String>) -> String 
 }
 
 fn gate_cli_probe(probe_res: &str, named: bool, keys: &BTreeMap<String, String>) -> String {
-    if !probe_res.ends_with(":ok") { return probe_res.into(); }
-    let kind = probe_res.split(':').next().unwrap_or(probe_res);
-    if !matches!(kind, "grok" | "codex" | "claude" | "pi" | "antigravity") && !flag_enabled("LMEMORY_ALLOW_UNCONFINED", keys) { return format!("{kind}:unconfined"); }
-    if kind == "codex" && !(named || flag_enabled("LMEMORY_ALLOW_CODEX", keys)) { return "codex:reads-account".into(); }
+    let Some(kind) = probe_res.strip_suffix(":ok") else { return probe_res.into(); };
+    if let Some(reason) = cli_denied(kind, named, keys) { return format!("{kind}:{reason}"); }
     probe_res.into()
+}
+
+fn cli_denied(kind: &str, named: bool, keys: &BTreeMap<String, String>) -> Option<&'static str> {
+    if kind == "codex" && !(named || flag_enabled("LMEMORY_ALLOW_CODEX", keys)) { return Some("reads-account"); }
+    if kind == "path-agent" || (!matches!(kind, "grok" | "codex" | "claude" | "pi" | "antigravity")
+        && !flag_enabled("LMEMORY_ALLOW_UNCONFINED", keys)) { return Some("unconfined"); }
+    None
 }
 
 pub(crate) fn detect_writer_status(pinned: Option<&str>, keys: &BTreeMap<String, String>) -> (String, String) {
@@ -298,9 +303,12 @@ pub(crate) fn detect_writer_status(pinned: Option<&str>, keys: &BTreeMap<String,
     }
     let (mut first_e, mut first_r) = (String::new(), "unset".to_string());
     for cand in detect_candidates().into_iter().filter(|c| is_executable_file(c)) {
-        let rr = probe_cli_binary(&cand, keys);
-        if rr == "path-agent" { continue; }
-        let g = gate_cli_probe(&rr, false, keys);
+        let kind = cli_kind_and_probe(&cand.to_string_lossy()).0;
+        if kind == "path-agent" { continue; }
+        let g = match cli_denied(&kind, false, keys) {
+            Some(reason) => format!("{kind}:{reason}"),
+            None => gate_cli_probe(&probe_cli_binary(&cand, keys), false, keys),
+        };
         if g.ends_with(":ok") { return (cand.to_string_lossy().into(), g); }
         let is_g = g.ends_with(":unconfined") || g.ends_with(":reads-account");
         let prev_g = first_r.ends_with(":unconfined") || first_r.ends_with(":reads-account");
@@ -310,11 +318,12 @@ pub(crate) fn detect_writer_status(pinned: Option<&str>, keys: &BTreeMap<String,
 }
 
 fn cached_logged_in_cli(keys: &BTreeMap<String, String>) -> String {
-    let pw = env::var("LMEMORY_WRITER").ok().filter(|s| !s.trim().is_empty());
-    if pw.is_some() { let (p, st) = detect_writer_status(pw.as_deref(), keys); return if st.ends_with(":ok") { p } else { String::new() }; }
     if let Ok(mut g) = CACHED_AUTO_CLI.lock() {
         let (p, st) = g.get_or_insert_with(|| detect_writer_status(None, keys));
-        return if st.ends_with(":ok") { p.clone() } else { String::new() };
+        // A successful login probe is reusable, an authorization grant is not.
+        if gate_cli_probe(st, false, keys).ends_with(":ok") && is_executable_file(Path::new(p)) {
+            return p.clone();
+        }
     }
     String::new()
 }
@@ -374,9 +383,28 @@ fn record_usage_log(kind: &str, prov: &str, model: &str, ci: usize, co: usize, t
     if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(lp.trim()) { let _ = writeln!(fh, "{}", Value::Object(o)); }
 }
 
-fn api_specs_from_keys(keys: &BTreeMap<String, String>) -> Vec<ApiSpec> {
+pub(crate) fn valid_selector(name: &str) -> bool {
+    if name.chars().any(char::is_control) { return false; }
+    let name = name.trim();
+    if name.is_empty() || crate::redact::contains_raw_secret(name) { return false; }
+    if let Some(key) = name.strip_prefix("api:") {
+        return CHAT_SPECS.iter().any(|s| s.0 == key);
+    }
+    name == "auto" || PATH_NAMES.contains(&name) || matches!(name, "claude-max" | "cursor")
+        || expand_tilde(name).is_absolute()
+}
+
+fn channel_pin<'a>(cli: Option<&'a str>, keys: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    cli.or_else(|| keys.get("LMEMORY_LEARN_CLI").map(String::as_str))
+        .or_else(|| keys.get("LMEMORY_WRITER").map(String::as_str))
+        .map(str::trim).filter(|&s| s != "auto")
+}
+
+fn api_specs_from_keys(keys: &BTreeMap<String, String>, pin: Option<&str>) -> Vec<ApiSpec> {
     let (mut specs, mut seen_urls) = (Vec::new(), std::collections::HashSet::new());
     for &(env_k, url, def_m, style) in CHAT_SPECS {
+        // Filter first: two credentials may refer to the same API URL.
+        if pin.is_some_and(|s| s.strip_prefix("api:") != Some(env_k)) { continue; }
         if !keys.contains_key(env_k) { continue; }
         let base_u = env::var("OPENAI_BASE_URL").ok().filter(|_| env_k == "OPENAI_API_KEY").or_else(|| keys.get("OPENAI_BASE_URL").cloned()).unwrap_or_default();
         let eff_u = if env_k == "OPENAI_API_KEY" && !base_u.trim().is_empty() { format!("{}/chat/completions", base_u.trim_end_matches('/')) } else { url.into() };
@@ -399,51 +427,59 @@ pub(crate) fn plan_channels(vault: Option<&Path>, cli_ov: Option<&str>, model_ov
 pub(crate) fn plan_channels_for_agent(vault: Option<&Path>, agent_opt: Option<&str>, cli_ov: Option<&str>, model_ov: Option<&str>) -> (Vec<(String, String)>, BTreeMap<String, String>, Vec<ApiSpec>) {
     if let Some(v) = vault { move_page_keys(v); }
     let keys = collect_keys();
-    let specs = api_specs_from_keys(&keys);
+    let pin = channel_pin(cli_ov, &keys);
+    let specs = api_specs_from_keys(&keys, pin);
     let mut steps = Vec::new();
-    let exp_raw = cli_ov.map(str::trim).filter(|s| !s.is_empty()).map(String::from)
-        .or_else(|| host_cli_on().then(|| env::var("LMEMORY_LEARN_CLI").ok().filter(|s| !s.trim().is_empty()).or_else(|| keys.get("LMEMORY_LEARN_CLI").cloned())).flatten());
-    let mut used_exp = false;
-    if host_cli_on() {
-        if let Some(ref es) = exp_raw {
-            if let Some(bp) = resolve_cli_binary(es) {
-                let bs = bp.to_string_lossy().into_owned();
-                if matches!(cli_kind_and_probe(&bs).0.as_str(), "grok" | "codex" | "claude" | "pi" | "antigravity") || flag_enabled("LMEMORY_ALLOW_UNCONFINED", &keys) {
-                    steps.push(("cli".into(), bs)); used_exp = true;
-                }
+    let cli_enabled = host_cli_on();
+    if let Some(name) = pin.filter(|s| !s.starts_with("api:")) {
+        if let Some(path) = pinned_cli(name, cli_enabled, &keys) { steps.push(("cli".into(), path)); }
+        return (steps, keys, specs);
+    }
+    let auto_cli = pin.is_none() && cli_enabled;
+    let mut pushed = Vec::new();
+    if auto_cli {
+        let native = match agent_opt {
+            Some("pi") => "pi", Some("codex") => "codex", Some("antigravity") => "agy",
+            Some("claude-code" | "claude") => "claude", Some("cursor") => "cursor-agent",
+            Some("opencode") => "opencode", _ => "",
+        };
+        let source = resolve_cli_binary(native).or_else(|| {
+            if native == "agy" { resolve_cli_binary("antigravity") } else { None }
+        });
+        if let Some(bp) = source {
+            let bs = bp.to_string_lossy().into_owned();
+            if circuit_open_until(&bs) <= 0.0 && authorized_cli(&bs, false, &keys)
+                && gate_cli_probe(&probe_cli_binary(&bp, &keys), false, &keys).ends_with(":ok") {
+                steps.push(("cli".into(), bs.clone()));
+                pushed.push(bs);
             }
         }
     }
     let mov = resolve_model_override(model_ov, &keys);
     for s in &specs { steps.push((format!("api:{}", s.name), if mov.is_empty() { format!("flagship (default {})", s.default_model) } else { mov.clone() })); }
-    if !used_exp && exp_raw.is_none() && host_cli_on() {
-        let pinned = env::var("LMEMORY_WRITER").ok().is_some_and(|s| !s.trim().is_empty());
-        let mut pushed = Vec::new();
-        if !pinned {
-            let acands: &[&str] = match agent_opt { Some("pi") => &["pi"], Some("codex") => &["codex"], Some("antigravity") => &["agy", "antigravity"], _ => &[] };
-            for nm in acands {
-                if let Some(bp) = resolve_cli_binary(nm) {
-                    let bs = bp.to_string_lossy().into_owned();
-                    if circuit_open_until(&bs) <= 0.0 && gate_cli_probe(&probe_cli_binary(&bp, &keys), true, &keys).ends_with(":ok") {
-                        steps.push(("cli".into(), bs.clone())); pushed.push(bs); break;
-                    }
-                }
-            }
-        }
+    if auto_cli {
         let cli = cached_logged_in_cli(&keys);
         if !cli.is_empty() && circuit_open_until(&cli) <= 0.0 && !pushed.contains(&cli) { steps.push(("cli".into(), cli.clone())); pushed.push(cli); }
-        if !pinned {
-            let mut sk: Vec<String> = pushed.iter().map(|p| cli_kind_and_probe(p).0).collect();
-            for cand in detect_candidates() {
-                if pushed.len() >= 3 { break; }
-                let cs = cand.to_string_lossy().into_owned(); let ck = cli_kind_and_probe(&cs).0;
-                if pushed.contains(&cs) || sk.contains(&ck) || circuit_open_until(&cs) > 0.0 { continue; }
-                let pr = probe_cli_binary(&cand, &keys);
-                if pr != "path-agent" && gate_cli_probe(&pr, false, &keys).ends_with(":ok") { steps.push(("cli".into(), cs.clone())); pushed.push(cs); sk.push(ck); }
-            }
+        let mut sk: Vec<String> = pushed.iter().map(|p| cli_kind_and_probe(p).0).collect();
+        for cand in detect_candidates() {
+            if pushed.len() >= 3 { break; }
+            let cs = cand.to_string_lossy().into_owned(); let ck = cli_kind_and_probe(&cs).0;
+            if pushed.contains(&cs) || sk.contains(&ck) || circuit_open_until(&cs) > 0.0 || !authorized_cli(&cs, false, &keys) { continue; }
+            let pr = probe_cli_binary(&cand, &keys);
+            if pr != "path-agent" && gate_cli_probe(&pr, false, &keys).ends_with(":ok") { steps.push(("cli".into(), cs.clone())); pushed.push(cs); sk.push(ck); }
         }
     }
     (steps, keys, specs)
+}
+
+fn authorized_cli(path: &str, named: bool, keys: &BTreeMap<String, String>) -> bool {
+    cli_denied(&cli_kind_and_probe(path).0, named, keys).is_none()
+}
+
+fn pinned_cli(name: &str, enabled: bool, keys: &BTreeMap<String, String>) -> Option<String> {
+    if !enabled || !valid_selector(name) { return None; }
+    let path = resolve_cli_binary(name)?.to_string_lossy().into_owned();
+    authorized_cli(&path, true, keys).then_some(path)
 }
 
 pub fn has_model_lane(vault: Option<&Path>) -> (bool, String) {
@@ -467,18 +503,17 @@ pub(crate) fn preview_model_lane(vault: &Path, cli_override: Option<&str>) -> (b
             }
         }
     }
-    if let Some(spec) = api_specs_from_keys(&keys).first() {
+    let pin = channel_pin(cli_override, &keys);
+    if let Some(spec) = api_specs_from_keys(&keys, pin).first() {
         return (true, format!("api:{} (not probed)", spec.name));
     }
     if host_cli_on() {
-        let pinned = cli_override.map(String::from)
-            .or_else(|| env::var("LMEMORY_LEARN_CLI").ok())
-            .or_else(|| keys.get("LMEMORY_LEARN_CLI").cloned())
-            .or_else(|| env::var("LMEMORY_WRITER").ok())
-            .or_else(|| keys.get("LMEMORY_WRITER").cloned())
-            .filter(|s| !s.trim().is_empty());
-        let candidate = if let Some(cli) = pinned { resolve_cli_binary(&cli) }
-            else { detect_candidates().into_iter().find(|p| is_executable_file(p)) };
+        let candidate = if let Some(name) = pin {
+            if name.starts_with("api:") { return (false, "none".into()); }
+            pinned_cli(name, true, &keys).map(PathBuf::from)
+        } else {
+            detect_candidates().into_iter().find(|p| is_executable_file(p) && authorized_cli(&p.to_string_lossy(), false, &keys))
+        };
         if let Some(cli) = candidate {
             return (true, format!("cli {} (not probed)", cli_kind_and_probe(&cli.to_string_lossy()).0));
         }
@@ -498,7 +533,7 @@ fn lock_flagship(ids: &[String], fallback: &str) -> String {
 }
 
 fn fetch_catalog_ids(spec: &ApiSpec, key: &str) -> Vec<String> {
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(12)).build();
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(12)).build();
     let req = match spec.style.as_str() {
         "anthropic" => agent.get("https://api.anthropic.com/v1/models").set("x-api-key", key).set("anthropic-version", "2023-06-01"),
         "gemini" => agent.get(GEMINI_BASE).set("x-goog-api-key", key),
@@ -508,7 +543,7 @@ fn fetch_catalog_ids(spec: &ApiSpec, key: &str) -> Vec<String> {
             r
         }
     }.set("Accept", "application/json");
-    let Some(val) = req.call().ok().and_then(|r| r.into_string().ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return Vec::new(); };
+    let Some(val) = req.call().ok().filter(|r| r.status() == 200).and_then(|r| r.into_string().ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return Vec::new(); };
     if spec.style == "gemini" {
         val["models"].as_array().into_iter().flatten().filter_map(|r| r["name"].as_str()).map(|n| n.rsplit('/').next().unwrap_or(n).into()).filter(|s: &String| !s.is_empty()).collect()
     } else {
@@ -516,8 +551,19 @@ fn fetch_catalog_ids(spec: &ApiSpec, key: &str) -> Vec<String> {
     }
 }
 
+const UNKNOWN: &str = "outcome_unknown:";
+pub(crate) fn outcome_unknown(error: &str) -> bool { error.starts_with(UNKNOWN) }
+
+fn http_failure(code: u16) -> String {
+    // Never include a provider response body: errors can echo the submitted transcript.
+    match code {
+        400 | 401 | 402 | 403 | 404 | 413 | 422 | 429 => format!("HTTP {code}: request rejected"),
+        _ => format!("{UNKNOWN} HTTP {code}"),
+    }
+}
+
 fn call_http_provider(spec: &ApiSpec, key: &str, model: &str, prompt: &str) -> Result<(String, Option<u64>, Option<u64>), String> {
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout(Duration::from_secs(900)).build();
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(20)).timeout(Duration::from_secs(900)).build();
     let (req, payload) = match spec.style.as_str() {
         "anthropic" => (agent.post(&spec.url).set("x-api-key", key).set("anthropic-version", "2023-06-01"), json!({"model": model, "max_tokens": 8000, "messages": [{"role": "user", "content": prompt}]})),
         "gemini" => (agent.post(&format!("{GEMINI_BASE}/{model}:generateContent")).set("x-goog-api-key", key), json!({"contents": [{"parts": [{"text": prompt}]}]})),
@@ -528,17 +574,18 @@ fn call_http_provider(spec: &ApiSpec, key: &str, model: &str, prompt: &str) -> R
         }
     };
     let resp_str = match req.set("Content-Type", "application/json").set("Accept", "application/json").send_string(&payload.to_string()) {
-        Ok(r) => r.into_string().map_err(|e| e.to_string())?,
-        Err(ureq::Error::Status(code, r)) => return Err(format!("HTTP {code}: {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>())),
-        Err(e) => return Err(e.to_string()),
+        Ok(r) if r.status() == 200 => r.into_string().map_err(|_| format!("{UNKNOWN} incomplete API response"))?,
+        Ok(r) => return Err(http_failure(r.status())),
+        Err(ureq::Error::Status(code, _)) => return Err(http_failure(code)),
+        Err(_) => return Err(format!("{UNKNOWN} API transport failed")),
     };
-    let d: Value = serde_json::from_str(&resp_str).map_err(|e| format!("invalid JSON: {e}"))?;
+    let d: Value = serde_json::from_str(&resp_str).map_err(|_| format!("{UNKNOWN} invalid API response"))?;
     let (txt, ti, to) = match spec.style.as_str() {
         "anthropic" => (d["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("")).unwrap_or_default(), d["usage"]["input_tokens"].as_u64(), d["usage"]["output_tokens"].as_u64()),
         "gemini" => (d["candidates"][0]["content"]["parts"].as_array().map(|a| a.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("")).unwrap_or_default(), d["usageMetadata"]["promptTokenCount"].as_u64(), d["usageMetadata"]["candidatesTokenCount"].as_u64()),
         _ => (d["choices"][0]["message"]["content"].as_str().unwrap_or("").into(), d["usage"]["prompt_tokens"].as_u64(), d["usage"]["completion_tokens"].as_u64()),
     };
-    if txt.is_empty() { Err(format!("empty content from {}", spec.style)) } else { Ok((txt, ti, to)) }
+    if txt.trim().is_empty() { Err(format!("{UNKNOWN} empty content from {}", spec.style)) } else { Ok((txt, ti, to)) }
 }
 
 fn build_cli_text_argv(cli_path: &str, prompt_file: &Path, prompt: &str, model_override: &str) -> (Vec<String>, bool) {
@@ -603,30 +650,52 @@ pub(crate) fn pi_output_looks_like_error(text: &str) -> bool {
         "api error (", "api error:", "unable to connect to api", "connectionrefused",
         "hit your usage limit", "run out of credits", "insufficient_quota", "billing",
         "authentication failed", "unauthorized", "rate limit",
-        "failed verification", "non_monotonic",
+        "failed verification", "non_monotonic", "timed out", "request timeout",
     ].iter().any(|n| low.contains(n)))
 }
 
 enum CliCallOutcome { Ok(String), Deferred(String), Failed(String) }
 
-fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str, model_ov: &str, keys: &BTreeMap<String, String>) -> CliCallOutcome {
+fn cli_failure(text: &str) -> String {
+    let msg = text.trim().to_ascii_lowercase();
+    if !msg.contains('\n') && !msg.contains("timeout") && !msg.contains("timed out") {
+        if msg.ends_with("native response failed verification: [non_monotonic_native_response]") {
+            return "NON_MONOTONIC_NATIVE_RESPONSE".into();
+        }
+        if msg.contains("connectionrefused") || msg.starts_with("connection refused") {
+            return "CLI connection refused".into();
+        }
+        if ["authentication failed", "unauthorized", "rate limit", "insufficient_quota",
+            "you have run out of credits", "you've hit your usage limit"].iter().any(|p| msg.starts_with(p))
+            || [400, 401, 402, 403, 404, 413, 422, 429].iter().any(|n| msg.contains(&format!("api error ({n})"))) {
+            return "CLI request rejected".into();
+        }
+    }
+    format!("{UNKNOWN} CLI did not return a verifiable result")
+}
+
+fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str, model_ov: &str, keys: &BTreeMap<String, String>, pinned: bool) -> CliCallOutcome {
     if !host_cli_on() { return CliCallOutcome::Deferred("deferred: agent CLI is disabled by LMEMORY_HOST_CLI=0".into()); }
-    let _guard = acquire_named_lock("cli").ok();
+    let Ok(_guard) = acquire_named_lock("cli") else {
+        return CliCallOutcome::Deferred("deferred: could not lock CLI usage counter".into());
+    };
     let (kind, _) = cli_kind_and_probe(cli_path);
     let open = circuit_open_until(cli_path);
     if open > 0.0 { return CliCallOutcome::Deferred(format!("deferred: {kind} CLI circuit open after repeated failures ({}s remaining)", ((open - now_epoch_secs()) as i64).max(1))); }
     let limit = host_cli_max();
     if host_calls_today() >= limit { return CliCallOutcome::Deferred(format!("deferred: today's {limit} calls through the agent's CLI are used up (LMEMORY_HOST_CLI_MAX)")); }
+    let allow_pi_fallback = !pinned && !matches!(step, "answer_cards" | "skills")
+        && !crate::config::env_flag_on("LMEMORY_NO_MODEL_FALLBACK", false);
     let init_m = if kind == "pi" {
         (!model_ov.trim().is_empty()).then(|| model_ov.trim().into())
             .or_else(|| env::var("LMEMORY_PI_MODEL").ok().filter(|v| is_usable_value(v)).map(|v| v.trim().into()))
             .or_else(|| keys.get("LMEMORY_PI_MODEL").filter(|v| is_usable_value(v)).map(|v| v.trim().into()))
-            .or_else(|| PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default()
+            .or_else(|| if allow_pi_fallback { PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None }).unwrap_or_default()
     } else { model_ov.into() };
     let mut attempts = vec![init_m.clone()];
     let mut fallbacks_loaded = false;
     let load_pi_fallbacks = |attempts: &mut Vec<String>, loaded: &mut bool, primary: &str| {
-        if *loaded || kind != "pi" || crate::config::env_flag_on("LMEMORY_NO_MODEL_FALLBACK", false) {
+        if *loaded || kind != "pi" || !allow_pi_fallback {
             return;
         }
         *loaded = true;
@@ -656,30 +725,32 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
         for (k, v) in &env_p { cmd.env(k, v); }
         let res = match cmd.spawn() {
             Ok(mut ch) => {
-                if on_stdin { if let Some(mut sin) = ch.stdin.take() { let _ = sin.write_all(prompt.as_bytes()); } }
+                let incomplete = on_stdin && !ch.stdin.take().is_some_and(|mut sin| sin.write_all(prompt.as_bytes()).is_ok());
                 let dl = std::time::Instant::now() + Duration::from_secs(tout);
                 let mut timed_out = false;
-                while ch.try_wait().ok().flatten().is_none() {
+                while matches!(ch.try_wait(), Ok(None)) {
                     if std::time::Instant::now() >= dl { timed_out = true; let _ = ch.kill(); break; }
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 match ch.wait_with_output() {
-                    Ok(_) if timed_out => Err(format!("CLI timed out after {tout}s")),
+                    Ok(_) if timed_out => Err(format!("{UNKNOWN} CLI timed out after {tout}s")),
+                    Ok(_) if incomplete => Err(format!("{UNKNOWN} incomplete CLI input")),
                     Ok(o) => Ok((o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())),
-                    Err(e) => Err(e.to_string()),
+                    Err(_) => Err(format!("{UNKNOWN} CLI result unavailable")),
                 }
             }
-            Err(e) => Err(e.to_string()),
+            Err(_) => {
+                let _ = fs::remove_dir_all(&tmp);
+                return CliCallOutcome::Deferred("deferred: CLI could not start".into());
+            }
         };
         let _ = fs::remove_dir_all(&tmp);
         match res {
             Ok((true, so, _)) if pi_output_looks_like_error(&so) => {
-                last_err = so.trim().chars().take(200).collect();
-                load_pi_fallbacks(&mut attempts, &mut fallbacks_loaded, &init_m);
-                if idx + 1 < attempts.len() { idx += 1; continue; }
+                last_err = cli_failure(&so);
             }
             Ok((true, so, _)) => {
-                if kind == "pi" && !em.is_empty() { *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(em.clone()); }
+                if kind == "pi" && allow_pi_fallback && !em.is_empty() { *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(em.clone()); }
                 let co = so.chars().count();
                 record_host_cli_call(vault, cli_path, step, &started, ci, co, true); record_circuit(cli_path, None);
                 record_usage_log("cli", Path::new(cli_path).file_name().map(|s| s.to_string_lossy()).unwrap_or_else(|| cli_path.into()).as_ref(), em, ci, co, None, None);
@@ -687,18 +758,28 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
             }
             Ok((false, so, se)) => {
                 let raw = if !se.trim().is_empty() { se.trim() } else { so.trim() };
-                let tail: String = raw.chars().rev().take(200).collect::<String>().chars().rev().collect();
-                last_err = if tail.is_empty() { "CLI exited non-zero".into() } else { tail };
-                load_pi_fallbacks(&mut attempts, &mut fallbacks_loaded, &init_m);
-                if kind == "pi" && idx + 1 < attempts.len() { idx += 1; continue; }
+                // Pi raises this local exception before invoking the model.
+                // Other transport failures still require receipt reconciliation.
+                if kind == "pi" && so.trim().is_empty()
+                    && se.trim().starts_with("OAuth refresh failed for ") && !se.trim().contains('\n')
+                {
+                    let reason = "OAuth refresh failed before generation";
+                    record_host_cli_call(vault, cli_path, step, &started, ci, 0, false);
+                    record_circuit(cli_path, Some(reason));
+                    return CliCallOutcome::Deferred(format!("deferred: {reason}"));
+                }
+                last_err = if !so.trim().is_empty() && !se.trim().is_empty() {
+                    format!("{UNKNOWN} mixed CLI output on failure")
+                } else { cli_failure(raw) };
             }
-            Err(e) => {
-                last_err = e;
-                load_pi_fallbacks(&mut attempts, &mut fallbacks_loaded, &init_m);
-                if kind == "pi" && idx + 1 < attempts.len() { idx += 1; continue; }
-            }
+            Err(e) => last_err = e,
         }
-        record_host_cli_call(vault, cli_path, step, &started, ci, 0, false); record_circuit(cli_path, Some(&last_err));
+        record_host_cli_call(vault, cli_path, step, &started, ci, 0, false);
+        if !outcome_unknown(&last_err) {
+            load_pi_fallbacks(&mut attempts, &mut fallbacks_loaded, &init_m);
+            if idx + 1 < attempts.len() { idx += 1; continue; }
+        }
+        record_circuit(cli_path, Some(&last_err));
         return CliCallOutcome::Failed(last_err);
     }
     CliCallOutcome::Failed(if last_err.is_empty() { "CLI call failed".into() } else { last_err })
@@ -711,10 +792,17 @@ pub fn complete(vault: Option<&Path>, prompt: &str, step: &str, cli_ov: Option<&
 pub fn complete_for_agent(vault: Option<&Path>, prompt: &str, step: &str, agent_opt: Option<&str>, cli_ov: Option<&str>, model_ov: Option<&str>) -> Result<String, String> {
     let prompt = crate::redact::redact_secrets_always(prompt);
     let (steps, keys, specs) = plan_channels_for_agent(vault, agent_opt, cli_ov, model_ov);
+    let pinned = channel_pin(cli_ov, &keys).is_some();
+    if pinned && steps.is_empty() {
+        return Err("skipped: selected model channel is unavailable or disabled".into());
+    }
     let smap: BTreeMap<String, ApiSpec> = specs.into_iter().map(|s| (format!("api:{}", s.name), s)).collect();
     let mov = resolve_model_override(model_ov, &keys);
     let (mut errors, mut deferred) = (Vec::new(), None);
-    for (kind, detail) in steps {
+    // These jobs record one request per batch. A second provider cannot reconcile the first request.
+    let limit = if pinned || matches!(step, "answer_cards" | "skills")
+        || crate::config::env_flag_on("LMEMORY_NO_MODEL_FALLBACK", false) { 1 } else { steps.len() };
+    for (kind, detail) in steps.into_iter().take(limit) {
         if let Some(spec) = smap.get(&kind) {
             let Some(ak) = keys.get(&spec.name) else { continue; };
             let model = if !mov.is_empty() { mov.clone() } else {
@@ -723,12 +811,14 @@ pub fn complete_for_agent(vault: Option<&Path>, prompt: &str, step: &str, agent_
             };
             match call_http_provider(spec, ak, &model, &prompt) {
                 Ok((txt, ti, to)) => { record_usage_log("api", &spec.name, &model, prompt.chars().count(), txt.chars().count(), ti, to); return Ok(txt); }
+                Err(e) if outcome_unknown(&e) => return Err(e),
                 Err(e) => errors.push(format!("{kind}: {}", e.chars().take(160).collect::<String>())),
             }
         } else if kind == "cli" {
-            match call_host_cli(vault, &detail, &prompt, step, &mov, &keys) {
+            match call_host_cli(vault, &detail, &prompt, step, &mov, &keys, pinned) {
                 CliCallOutcome::Ok(t) => return Ok(t),
                 CliCallOutcome::Deferred(m) => deferred = Some(m),
+                CliCallOutcome::Failed(e) if outcome_unknown(&e) => return Err(e),
                 CliCallOutcome::Failed(e) => errors.push(format!("cli: {}", e.chars().take(160).collect::<String>())),
             }
         }
@@ -746,6 +836,44 @@ pub(crate) fn force_init_regexes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_selector_is_exclusive_before_deduplication() {
+        let mut keys = BTreeMap::from([
+            ("LMEMORY_WRITER".into(), "pi".into()),
+            ("LMEMORY_LEARN_CLI".into(), "claude".into()),
+        ]);
+        for &(name, ..) in CHAT_SPECS {
+            let selector = format!("api:{name}");
+            assert!(valid_selector(&selector));
+            // This checks names alone. No credentials or service probes are needed.
+            keys.insert(name.to_string(), String::new());
+            let specs = api_specs_from_keys(&keys, channel_pin(Some(&selector), &keys));
+            assert_eq!(specs.len(), 1);
+            assert_eq!(specs[0].name, name);
+        }
+        assert_eq!(channel_pin(None, &keys), Some("claude"));
+        assert_eq!(channel_pin(Some("auto"), &keys), None);
+        assert_eq!(channel_pin(Some("agy"), &keys), Some("agy"));
+        keys.remove("LMEMORY_LEARN_CLI");
+        assert_eq!(channel_pin(None, &keys), Some("pi"));
+        for name in ["", "api:", "api:LMEMORY_WRITER", "OPENAI_API_KEY", "claude\npi"] {
+            assert!(!valid_selector(name));
+            assert!(api_specs_from_keys(&keys, channel_pin(Some(name), &keys)).is_empty());
+        }
+        assert!(api_specs_from_keys(&keys, Some("pi")).is_empty());
+        assert!(pinned_cli("pi", false, &keys).is_none());
+        assert!(valid_selector("~/bin/claude"));
+    }
+
+    #[test]
+    fn unconfirmed_outcomes_must_not_fall_back() {
+        for code in [408, 500, 502, 503, 504] { assert!(outcome_unknown(&http_failure(code))); }
+        for code in [400, 401, 402, 403, 404, 413, 422, 429] { assert!(!outcome_unknown(&http_failure(code))); }
+        assert!(outcome_unknown(&cli_failure("")));
+        assert!(outcome_unknown(&cli_failure("CLI timed out")));
+        assert!(!outcome_unknown(&cli_failure("API Error: Unable to connect to API (ConnectionRefused)")));
+    }
 
     #[test]
     fn test_pi_and_agy_probe_and_confinement() {
@@ -829,7 +957,7 @@ mod tests {
         let pi_str = mock_pi.to_string_lossy().into_owned();
         let keys = BTreeMap::new();
         // 1) Explicit primary model fails with NON_MONOTONIC_NATIVE_RESPONSE -> lazy-loads --list-models and succeeds via cursor/default
-        match call_host_cli(None, &pi_str, "reflect prompt", "distill", "gemini-app/gemini-hydrogen", &keys) {
+        match call_host_cli(None, &pi_str, "reflect prompt", "distill", "gemini-app/gemini-hydrogen", &keys, false) {
             CliCallOutcome::Ok(txt) => assert!(txt.contains("fallback ok"), "txt={txt}"),
             CliCallOutcome::Deferred(m) => panic!("unexpected deferred: {m}"),
             CliCallOutcome::Failed(e) => panic!("expected fallback success, got failed: {e}"),
@@ -837,11 +965,20 @@ mod tests {
         let logged = fs::read_to_string(&log_file).unwrap();
         assert!(logged.contains("--list-models") && logged.contains("cursor/default"), "logged={logged}");
 
+        // Explicit CLI selection prohibits switching even when global fallback is enabled.
+        for &(name, ..) in CHAT_SPECS { _env.remove(name); }
+        let result = complete_for_agent(None, "reflect prompt", "distill", Some("pi"), Some(&pi_str), Some("gemini-app/gemini-hydrogen"));
+        assert!(result.unwrap_err().contains("NON_MONOTONIC_NATIVE_RESPONSE"));
+        let pinned_log = fs::read_to_string(&log_file).unwrap();
+        let calls = pinned_log.strip_prefix(&logged).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.contains("gemini-app/gemini-hydrogen"));
+
         // 2) With LMEMORY_NO_MODEL_FALLBACK=1, primary failure must NOT load or try fallback models
         let _ = fs::remove_file(&log_file);
         *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         _env.set("LMEMORY_NO_MODEL_FALLBACK", "1");
-        match call_host_cli(None, &pi_str, "reflect prompt", "distill", "gemini-app/gemini-hydrogen", &keys) {
+        match call_host_cli(None, &pi_str, "reflect prompt", "distill", "gemini-app/gemini-hydrogen", &keys, false) {
             CliCallOutcome::Failed(e) => assert!(e.contains("NON_MONOTONIC_NATIVE_RESPONSE"), "e={e}"),
             other => panic!("expected failure when fallback disabled, got {}", match other { CliCallOutcome::Ok(s) => s, CliCallOutcome::Deferred(s) => s, CliCallOutcome::Failed(s) => s }),
         }

@@ -31,7 +31,7 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(HERE, "..", "bin", "lmemory-install.mjs");
-const RUST_BIN = path.resolve(HERE, "..", "target", "release", process.platform === "win32" ? "lmemory.exe" : "lmemory");
+const RUST_BIN = process.env.LMEMORY_RUST_BIN || path.resolve(HERE, "..", "target", "release", process.platform === "win32" ? "lmemory.exe" : "lmemory");
 
 function mkRealTemp(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -41,6 +41,9 @@ function isolatedEnv(home, extra = {}) {
   const clean = { ...process.env };
   for (const k of [
     "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "LMEMORY_OPENCODE_DB",
+    "LMEMORY_GEMINI_TMP",
     "LMEMORY_VAULT",
     "OBSIDIAN_VAULT",
     "LMEMORY_VAULT_FILE",
