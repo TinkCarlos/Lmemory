@@ -4,6 +4,13 @@
 
 Nothing yet.
 
+## 2.4.1 — 2026-12-20
+
+- **History import.** OpenCode and Gemini CLI join the five existing sources. Review each channel in a dry run, save excerpts locally, and queue model processing separately. Existing permissions retain their original channel scope.
+- **Resumable processing.** Track pending, completed, empty, and failed work by session day. Requests with an unknown outcome stay on hold until their execution status is verified.
+- **Memory quality.** Reflection checks evidence from the original turns before saving rules or revising skills. Recall distinguishes related notes from conflicting decisions and reports more detail in `why --json`.
+- **Optional local assistance.** The new `assist` command lets you inspect project context and review suggestions. Assistance and adaptive behavior are off by default. Automatic skill sync also defaults to off on new installations.
+
 ## 2.4.0 — 2026-12-17
 
 Adds managed global proactive rule blocks across hosts, MCP `resources` CAS paging and vault resource URIs, dialogue-aware recall and project guardrail isolation, structured diagnostics, and verified 5-platform native release packaging.

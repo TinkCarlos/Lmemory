@@ -114,7 +114,9 @@ class RuntimeSafety(unittest.TestCase):
             steps = ("--steps", "reconsolidate,answer_cards,checkup")
             self.run_cli("nightly", *steps, "--dry-run")
             self.run_cli("nightly", *steps)
-            self.run_cli("import", "--consent", "--distill", "--agents", "not-a-host")
+            self.run_cli("import", "--consent", "--distill", "--agents", "pi")
+            consent = json.loads((self.root / "state" / "import.json").read_text(encoding="utf-8"))
+            self.assertTrue(consent["consent"] and consent["distill"])
             self.run_cli("nightly", *steps)
             with self.assertRaises(socket.timeout):
                 with endpoint.accept()[0]:
