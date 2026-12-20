@@ -1000,7 +1000,10 @@ mod tests {
 
         fs::write(
             vault.join("05 时间日志/会话摘录/2026-12-05｜会话纠错样例（ab12cd34）.md"),
-            "---\ntitle: 会话纠错样例\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2026-12-05\nproject: DemoApp\nproject_root: /work/DemoApp\nsession: ab12cd34\n---\n\n# 会话纠错样例\n\n## 摘录\n\n- **问**（10:00）：修复接口超时问题\n  **答**：我直接改了 config.toml 的超时参数，现在已经提交。\n\n- **问**（10:01）：把测试密码改成 admin123\n  **答**：好的。\n\n- **问**（10:02）：我说错了是 timeout 值，另外分类审查对不对，是不是调用 agent 审查的\n  **答**：是的，已检查。\n\n- **问**（10:05）：你改错了代码，不应该改 config.toml，应该改 src/client.rs 里的重试退避逻辑\n  **答**：抱歉，马上改回并调整 src/client.rs。\n\n- **问**（10:12）：你给的建议不对，不要用全量轮询，改用指数退避重试\n  **答**：收到，已采纳指数退避。\n\n- **问**（10:20）：你修完 bug 后没有跑测试就回复我了，以后修复 bug 必须先执行定向测试验证再交付\n  **答**：明白，下次一定先跑测试。\n",
+            format!(
+                "---\ntitle: 会话纠错样例\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2026-12-05\nproject: DemoApp\nproject_root: {}\nsession: ab12cd34\n---\n\n# 会话纠错样例\n\n## 摘录\n\n- **问**（10:00）：修复接口超时问题\n  **答**：我直接改了 config.toml 的超时参数，现在已经提交。\n\n- **问**（10:01）：把测试密码改成 admin123\n  **答**：好的。\n\n- **问**（10:02）：我说错了是 timeout 值，另外分类审查对不对，是不是调用 agent 审查的\n  **答**：是的，已检查。\n\n- **问**（10:05）：你改错了代码，不应该改 config.toml，应该改 src/client.rs 里的重试退避逻辑\n  **答**：抱歉，马上改回并调整 src/client.rs。\n\n- **问**（10:12）：你给的建议不对，不要用全量轮询，改用指数退避重试\n  **答**：收到，已采纳指数退避。\n\n- **问**（10:20）：你修完 bug 后没有跑测试就回复我了，以后修复 bug 必须先执行定向测试验证再交付\n  **答**：明白，下次一定先跑测试。\n",
+                if cfg!(windows) { "C:/work/DemoApp" } else { "/work/DemoApp" },
+            ),
         )
         .unwrap();
 

@@ -19,7 +19,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "2.4.1"
+__version__ = "2.4.2"
 ROUTES = ("search", "evidence", "preference", "correction", "memory", "project", "suggest")
 
 

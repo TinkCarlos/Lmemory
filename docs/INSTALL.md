@@ -13,6 +13,8 @@ On Windows run the same bootstrap with `python .\scripts\bootstrap.py` in PowerS
 
 The installer verifies a runnable Rust engine before creating the vault or registering MCP. A downloaded engine is stored in `~/.local/share/lmemory/bin`, separate from Python CLI launchers. The prebuilt targets are macOS and Linux (x64/arm64), and Windows x64. On a clean account, the installer downloads the matching tagged engine and verifies its SHA-256; Claude Desktop does this on the first launch if needed. If the matching asset is unavailable or fails verification, installation stops instead of wiring a broken Python fallback. An unreleased checkout can use `cargo build --release --locked` locally.
 
+**Intel Macs** support full-text search and configured remote embeddings out of the box. For local embeddings or reranking, set `ORT_DYLIB_PATH` in the engine environment to the absolute path of a trusted x86_64 ONNX Runtime `libonnxruntime.dylib` (1.24 or newer). Apple Silicon needs no extra setup.
+
 | | Default | `--minimal` |
 |---|---|---|
 | Lookup with the source page, "not in the memory" instead of a guess | yes | yes |

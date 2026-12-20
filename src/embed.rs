@@ -39,7 +39,16 @@ pub fn model_cache_dir() -> PathBuf {
     home_dir().join(".cache/lmemory/models")
 }
 
+// Avoid downloading models or searching the working directory for a dylib on Intel Macs.
+fn local_runtime_available() -> bool {
+    !cfg!(all(target_os = "macos", target_arch = "x86_64"))
+        || env::var("ORT_DYLIB_PATH").is_ok_and(|p| Path::new(&p).is_absolute() && Path::new(&p).is_file())
+}
+
 pub fn embed_enabled() -> bool {
+    if !local_runtime_available() && !remote_embedding_configured() {
+        return false;
+    }
     match env::var("LMEMORY_EMBED").ok().as_deref() {
         Some("0" | "false" | "off" | "no") => false,
         Some("1" | "true" | "on" | "yes") => true,
@@ -442,7 +451,7 @@ fn local_reranker() -> Option<TextRerank> {
 
 /// Cross-encoder reranking; parallel execution preserves the original int8 batch boundaries.
 pub fn rerank_passages(query: &str, docs: &[String]) -> Option<Vec<(usize, f32)>> {
-    if (!rerank_enabled() && !adaptive_rerank()) || docs.is_empty() {
+    if (!rerank_enabled() && !adaptive_rerank()) || docs.is_empty() || !local_runtime_available() {
         return None;
     }
     let lock = RERANK_ENGINE.get_or_init(|| Mutex::new(RerankState::Uninit));

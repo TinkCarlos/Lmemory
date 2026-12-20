@@ -14,6 +14,8 @@ permissions:
 
 jobs:
   native:
+    outputs:
+      linux_x64: ${{ steps.host.outputs.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -43,9 +45,13 @@ jobs:
           name: native-${{ matrix.target }}
           path: native-assets/lmemory-v*-${{ matrix.target }}.tar.gz
           if-no-files-found: error
+      - id: host
+        if: matrix.target == 'linux-x64'
+        run: echo "runner=${{ matrix.runner }}" >> "$GITHUB_OUTPUT"
 
-  pack:
-    needs: native
+  package:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -81,13 +87,35 @@ jobs:
               sys.exit("release v" + tag + " refused: " + "; ".join(problems))
           print("release v" + tag + ": versions, changelog and status block agree")
           CHECK
+      - name: Check npm package contents and installer entry point
+        run: sh scripts/release_pack.sh dist-release --npm-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: dist-release/dsh-lmemory-*.tgz
+          if-no-files-found: error
+
+  pack:
+    needs: [package, native]
+    # Keep the matrix failure visible, but verify and attach all available engines.
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
+    runs-on: ${{ needs.native.outputs.linux_x64 || 'ubuntu-24.04-arm' }}
+    outputs:
+      runner: ${{ needs.native.outputs.linux_x64 || 'ubuntu-24.04-arm' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: actions/download-artifact@v4
         with:
-          pattern: native-*
+          pattern: '{npm-package,native-*}'
           merge-multiple: true
           path: dist-release
       - name: Pack, checksum and test the attachments in clean environments
-        run: sh scripts/release_pack.sh dist-release
+        run: sh scripts/release_pack.sh dist-release --reuse
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -100,14 +128,16 @@ jobs:
             dist-release/SHA256SUMS
       - name: Attach to the release
         env:
+          TAG: ${{ github.event.release.tag_name }}
           GH_TOKEN: ${{ github.token }}
         working-directory: dist-release
-        run: gh release upload "${{ github.event.release.tag_name }}" dsh-lmemory-*.tgz lmemory-v*.tar.gz bootstrap.sh bootstrap.ps1 Lmemory.mcpb SHA256SUMS --clobber
+        run: gh release upload "$TAG" dsh-lmemory-*.tgz lmemory-v*.tar.gz bootstrap.sh bootstrap.ps1 Lmemory.mcpb SHA256SUMS --clobber
 
   publish-npm:
-    # Publish to npmjs automatically after Release assets pass pack checks.
+    # Clean npm installs fetch SHA256SUMS and an engine. Wait for those assets, not a green matrix.
     # Uses OIDC Trusted Publishing when NPM_TOKEN is unset, or NODE_AUTH_TOKEN when NPM_TOKEN secret is provided.
     needs: pack
+    if: ${{ !cancelled() && needs.pack.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -120,6 +150,9 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
       - name: Upgrade npm for Trusted Publishing
         run: npm install -g npm@latest
       - name: Publish dsh-lmemory to npmjs
@@ -127,20 +160,23 @@ jobs:
           NPM_TOKEN_SECRET: ${{ secrets.NPM_TOKEN }}
         run: |
           VER=$(node -p 'require("./package.json").version')
-          if npm view "dsh-lmemory@${VER}" version >/dev/null 2>&1; then
+          versions=$(npm view dsh-lmemory versions --json)
+          published=$(node -p 'JSON.parse(process.argv[1]).includes(process.argv[2])' "$versions" "$VER")
+          if [ "$published" = true ]; then
             echo "dsh-lmemory@${VER} already published on npmjs; skipping."
             exit 0
           fi
           if [ -n "${NPM_TOKEN_SECRET}" ]; then
-            NODE_AUTH_TOKEN="${NPM_TOKEN_SECRET}" npm publish --access public
+            NODE_AUTH_TOKEN="${NPM_TOKEN_SECRET}" npm publish "./dsh-lmemory-${VER}.tgz" --access public
           else
-            npm publish --provenance --access public
+            npm publish "./dsh-lmemory-${VER}.tgz" --provenance --access public
           fi
 
   smoke:
     # 发出去之后，照 README 两种语言里的每条安装命令去真实地址取一遍：任何一条取不到、跑不起来就失败
     needs: pack
-    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && needs.pack.result == 'success' }}
+    runs-on: ${{ needs.pack.outputs.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -150,6 +186,8 @@ jobs:
           node-version: "22"
       - uses: astral-sh/setup-uv@v5
       - name: Every install command in the README works against the published release
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           pipx --version || python3 -m pip install --user pipx
-          python3 scripts/release_smoke.py --tag "${{ github.event.release.tag_name }}"
+          python3 scripts/release_smoke.py --tag "$TAG"

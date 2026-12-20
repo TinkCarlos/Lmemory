@@ -4,6 +4,12 @@
 
 Nothing yet.
 
+## 2.4.2 — 2026-12-20
+
+- **Intel Mac builds.** The x86_64 engine runs full-text search without ONNX Runtime and supports configured remote embeddings. For local embeddings and reranking, set `ORT_DYLIB_PATH` to the absolute path of a trusted x86_64 ONNX Runtime library (1.24 or later).
+- **Release reliability.** A failed native build stays visible while the remaining verified engines can ship. npm publishes the same checked tarball after GitHub has the installable assets and checksums.
+- **History review.** Preview imported history with `lmemory import --review-history --dry-run`. Review evidence and project scope locally, or explicitly reprocess authorized history with independent checkpoints.
+
 ## 2.4.1 — 2026-12-20
 
 - **History import.** OpenCode and Gemini CLI join the five existing sources. Review each channel in a dry run, save excerpts locally, and queue model processing separately. Existing permissions retain their original channel scope.

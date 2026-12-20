@@ -55,3 +55,22 @@ def test_kubernetes_manifest_shape():
     banks = [a.split("=", 1)[0] for a in server["args"][1::2] if "=" in a and a.startswith(("team", "ops"))]
     assert set(banks) == {"team", "ops"}
     assert kinds["Service"]["spec"]["selector"] == kinds["Deployment"]["spec"]["selector"]["matchLabels"]
+
+
+def test_release_npm_requires_verified_assets_but_tolerates_a_native_failure():
+    import yaml
+
+    jobs = yaml.safe_load((REPO / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+    publish = jobs["publish-npm"]
+    assert publish["needs"] == "pack"
+    assert publish["if"] == "${{ !cancelled() && needs.pack.result == 'success' }}"
+    package = jobs["package"]
+    assert not package.get("needs")
+    checks = [step.get("run", "") for step in package["steps"]]
+    assert any("CHANGELOG.md" in run and "TAG" in run for run in checks)
+    assert any("release_pack.sh" in run and "--npm-only" in run for run in checks)
+    assert jobs["native"]["strategy"]["fail-fast"] is False
+    assert "darwin-x64" in {entry["target"] for entry in jobs["native"]["strategy"]["matrix"]["include"]}
+    assert not jobs["native"].get("continue-on-error")
+    assert set(jobs["pack"]["needs"]) == {"package", "native"}
+    assert jobs["pack"]["if"] == "${{ !cancelled() && needs.package.result == 'success' }}"
