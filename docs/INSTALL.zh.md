@@ -128,6 +128,10 @@ lmemory import --dry-run --all --agents pi,codex,antigravity,claude-code,cursor,
 lmemory import --queue-status
 ```
 
+**复核已有历史**。先执行 `lmemory import --review-history --dry-run` 查看影响，再执行 `lmemory import --review-history` 在本地核对自动摘录、历史提炼依据和规则归属。该操作不调用模型。原件按内容摘要保存在当前库的状态目录 `review-originals/`，规则清单在 `rule-review/history/`。证据不足的旧摘要保留原文并标为 `needs_review`，退出生效事实和摘要召回。确证误归或误激活的自动规则转为 `retired`。
+
+需要模型从头复核时，在上面的完整预演命令中加 `--reprocess` 并明确选好获准的渠道。去掉 `--dry-run` 会保存这些渠道的持续授权并创建新队列。复核进度独立保存，保留原有摘要和未决请求。用 `--resume` 或 `--worker` 续跑已有任务。分渠道的 `running` 表示正在执行，`complete` 表示有新产出，`empty` 表示核对后无新增，`covered` 表示普通队列中已由其他入口处理。
+
 **明确选择模型整理后**，npx 的 `--import distill` 或 Python 安装脚本的 `--import-distill` 先完成本地导入，再启动后台任务。安装器默认每批 10 个会话日，`--distill-max 0` 表示不限制批大小。按本地日期拆分会话，优先处理明确的纠正和长期要求，在各渠道之间轮转。普通单轮闲聊、自动任务、私密摘录和排除项目不会自动发给模型。长对话可能分多次请求。
 
 - `--cli auto` 允许自动回退，优先尝试可用且获准的来源端。指定 `--cli pi` 等单一 CLI 或 `--cli api:OPENAI_API_KEY` 等单一提供商时，失败后不会改用其他服务。只传变量名，别把密钥放进命令行。

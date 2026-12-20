@@ -18,8 +18,18 @@ static PROHIBITION: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^(?:严禁|禁止|不得|不可|不要直接|never\s+|must\s+not\s+)").unwrap());
 static STANDING: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-    r"(?ix)(?:以后|今后|将来|每次|每当|每轮|始终|总是|下次|不要再|别再|一律|记住|统一规定|长期遵守|今後は|必ず|앞으로|절대|\b(?:always|never|from\s+now\s+on|whenever|every\s+time|don'?t\s+ever|immer|niemals|il\s+faut\s+toujours|ne\s+jamais|nunca|siempre|никогда|всегда)\b)"
+    r"(?ix)(?:以后|今后|将来|每次|每当|每轮|始终|总是|下次|不要再|别再|一律|统一规定|长期遵守|今後は|必ず|앞으로|절대|\b(?:always|never|from\s+now\s+on|whenever|every\s+time|don'?t\s+ever|immer|niemals|il\s+faut\s+toujours|ne\s+jamais|nunca|siempre|никогда|всегда)\b)"
 ).unwrap()
+});
+static REMINDER: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:请|务必)?记住[：:，,\s]*").unwrap());
+static RECURRENT_ACTION: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:[前后时][，,：:\s]*(?:要|先|需|须|请|应|都|不得|不要|必须)|(?:以后|今后|下次|每次|每轮|始终|总是)(?:请|都|先|要|用|按|做|检查)|不要再|别再|今後は必ず|以后统一|\bdon'?t\s+ever\b)").unwrap()
+});
+static ASSISTANT_ERROR: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?ix)(?:你(?:们)?[^，。！？\n]{0,20}(?:错|不对|改坏|删|没|漏|忘)|^(?:改错了?|改坏了?|删错了?|建议不对|方案不对)[，,！!。:：\s]|\b(?:you\s+(?:got|forgot|didn't|modified|edited|skipped)|your\s+(?:suggestion|advice)|that'?s\s+wrong)\b)").unwrap()
+});
+static REMEDY: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:不应该|应该|改为|改用|而是|先.{2,}再|\binstead\b)").unwrap()
 });
 
 pub(super) fn verbatim(text: &str) -> String {
@@ -34,7 +44,7 @@ fn unsupported_context(ask: &str) -> bool {
     is_non_guardrail_one_off_prompt(ask)
         || is_scheduled_sop_template_session(&[RawTurnRef { hm: "", ask, answer: "", actions: &[] }])
         || ask.ends_with(['?', '？', '؟', '吗', '么'])
-        || INDIRECT.is_match(ask)
+        || INDIRECT.is_match(&URL_TOKEN_RE.replace_all(ask, "<url>"))
         || SELF_CORR_RE.is_match(ask)
         || MID_INTERROGATIVE_RE.is_match(ask)
         || PURE_QUESTION_CUE_RE.is_match(ask)
@@ -44,28 +54,47 @@ fn unsupported_context(ask: &str) -> bool {
         || crate::redact::contains_raw_secret(ask)
 }
 
-// Only complete user statements are eligible. Truncating at a guessed boundary can remove a condition or negation.
-pub(super) fn rule_category(ask: &str) -> Option<String> {
+// A reminder can name the remaining scope of a single edit. A correction can
+// also be the speaker amending a requirement, with no agent mistake at all.
+pub(crate) fn automatic_rule_category(ask: &str) -> Option<String> {
     let ask = ask.trim();
     if ask.chars().count() > 500 || unsupported_context(ask) || compact_norm(ask).chars().count() < 5 {
         return None;
     }
     let direct = detect_correction_cue(ask).map(|(category, _)| category);
-    if direct.as_deref().is_some_and(is_correction) {
-        return direct;
-    }
-    if !matches_global_or_durable_rule(ask)
-        && !(STANDING.is_match(ask) && (direct.is_some() || DIRECTIVE_CUE_RE.is_match(ask)))
-        && !PROHIBITION.is_match(ask)
-    {
+    let directive = RECURRENT_ACTION.is_match(ask)
+        || DIRECTIVE_CUE_RE.find_iter(ask).any(|m| !matches!(m.as_str(), "总是" | "始终"));
+    let correction = direct.as_deref().is_some_and(is_correction)
+        && ASSISTANT_ERROR.is_match(ask) && (directive || REMEDY.is_match(ask));
+    let explicit_reminder = REMINDER.find(ask).is_some_and(|prefix| {
+        let task = ask[prefix.end()..].trim();
+        RECURRENT_ACTION.is_match(task)
+            || task.starts_with("不要") || PROHIBITION.is_match(task)
+            || (task.starts_with('在') && directive)
+    });
+    let standing = RULE_DECL_HEADER_RE.is_match(ask)
+        || PROHIBITION.is_match(ask)
+        || explicit_reminder
+        || (STANDING.is_match(ask) && direct.is_some() && !ask.contains("记住") && !direct.as_deref().is_some_and(is_correction))
+        || (directive && (STANDING.is_match(ask)
+            || RULE_NOUN_PHRASE_RE.is_match(ask) || BARE_GLOBAL_SCOPE_RE.is_match(ask)));
+    if !standing && !correction {
         return None;
     }
-    Some(direct.unwrap_or_else(|| "process_rule".into()))
+    Some(direct.filter(|cat| correction || !is_correction(cat)).unwrap_or_else(|| "process_rule".into()))
+}
+
+pub(crate) fn uncertain_rule(ask: &str) -> bool {
+    let ask = ask.trim();
+    ask.chars().count() <= 500
+        && (detect_correction_cue(ask).is_some() || matches_global_or_durable_rule(ask))
+        && !unsupported_context(ask)
+        && automatic_rule_category(ask).is_none()
 }
 
 // Routing may include long instructions even where automatic activation would be inappropriate.
 pub(crate) fn has_durable_evidence(ask: &str) -> bool {
-    rule_category(ask).is_some()
+    automatic_rule_category(ask).is_some()
         || (!unsupported_context(ask) && (durable_requirement(ask) || detect_override_cue(ask)))
 }
 
@@ -97,21 +126,25 @@ fn shares_subject(statement: &str, source: &str) -> bool {
 }
 
 pub(super) fn previous_mistake(answer: &str, ask: &str) -> String {
-    if answer.chars().count() <= 140 && shares_subject(answer, ask) {
+    if answer.chars().count() <= 140 && !answer.contains(['?', '？', '؟']) && shares_subject(answer, ask) {
         verbatim(answer)
     } else {
         String::new()
     }
 }
 
-fn quoted_statement(text: &str, value: &str) -> bool {
+fn quoted_statement(text: &str, quote: &str, anchor: &str) -> bool {
+    // Whitespace folding keeps each token intact. Redaction may synthesize
+    // a placeholder, so those tokens cannot be used to rule out a match.
+    if !text.contains(anchor) {
+        return false;
+    }
     let sentence = |s: &str| verbatim(s).trim_end_matches(['。', '.', '！', '!']).to_owned();
-    let quote = sentence(value);
     !quote.is_empty() && (sentence(text) == quote || text.split(['\n', '。', '！', '!']).any(|s| sentence(s) == quote))
 }
 
 // Bind every accepted item to exactly one in-segment turn. An explicit index never falls back to another turn.
-pub(super) fn bind_item(
+pub(crate) fn bind_item(
     it: &mut MemoryItem,
     turns: &[RawTurnRef<'_>],
     start: usize,
@@ -127,6 +160,9 @@ pub(super) fn bind_item(
     {
         return false;
     }
+    let quote = verbatim(&it.value);
+    let quote = quote.trim_end_matches(['。', '.', '！', '!']);
+    let anchor = quote.split_whitespace().filter(|s| !s.contains("<redacted>")).max_by_key(|s| s.len()).unwrap_or("");
     let mut candidates = (start..end).filter_map(|i| {
         if it.turn_idx != 0 && it.turn_idx != i + 1 {
             return None;
@@ -134,12 +170,17 @@ pub(super) fn bind_item(
         let t = &turns[i];
         let value = it.value.trim();
         if rule {
-            let category = rule_category(t.ask)?;
+            let category = automatic_rule_category(t.ask)?;
             return (value == verbatim(t.ask)).then_some((i, "user", category));
         }
-        if quoted_statement(t.ask, value) && !unsupported_context(t.ask) {
+        let user = quoted_statement(t.ask, quote, anchor) && !unsupported_context(t.ask);
+        let assistant = it.kind == "fact" && quoted_statement(t.answer, quote, anchor);
+        if user && assistant && it.source_role.is_empty() {
+            return None;
+        }
+        if user && it.source_role != "assistant" {
             Some((i, "user", String::new()))
-        } else if it.kind == "fact" && quoted_statement(t.answer, value) {
+        } else if assistant {
             Some((i, "assistant", String::new()))
         } else {
             None

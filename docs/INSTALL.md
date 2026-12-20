@@ -157,6 +157,10 @@ lmemory import --dry-run --all --agents pi,codex,antigravity,claude-code,cursor,
 lmemory import --queue-status
 ```
 
+Preview existing notes with `lmemory import --review-history --dry-run`. Run `lmemory import --review-history` to review generated excerpts, evidence and project scope locally without calling a model. The vault's state directory holds originals in `review-originals/` and audit records in `rule-review/history/`. Unverified summaries keep their text with `needs_review` and leave active facts and digest retrieval. Confirmed misclassified automatic rules become `retired`.
+
+To review previously covered turns with a model, add `--reprocess` to the full queue preview above and specify the authorized channels. Removing `--dry-run` saves ongoing permissions and creates a new queue. Review checkpoints are independent of ordinary coverage and preserve prior summaries and unresolved requests. Continue with `--resume` or `--worker`. Per-channel counts distinguish `running`, `complete` (new output), `empty` (no new output) and `covered` (processed elsewhere for an ordinary queue).
+
 Explicitly selecting `--import distill` in npx or `--import-distill` in the Python installer authorizes model use on selected history and future conversations. Local import finishes first. The background worker prioritizes explicit corrections and standing instructions and rotates among sources. Each session splits at local midnight. Installers default to ten session days per batch. Zero removes the batch limit. Long days may require multiple model calls.
 
 - `--cli auto` permits fallback and prefers the source CLI when allowed. A specific CLI or API selector such as `--cli pi` or `--cli api:OPENAI_API_KEY` restricts processing to that provider. Pass the variable name only.

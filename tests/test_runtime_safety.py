@@ -122,6 +122,17 @@ class RuntimeSafety(unittest.TestCase):
                 with endpoint.accept()[0]:
                     self.fail("nightly connected to a remote embedding endpoint")
 
+    def test_history_review_preview_does_not_enable_model_processing(self):
+        before = self.snapshot()
+        result = json.loads(self.run_cli("import", "--review-history", "--dry-run").stdout)
+        self.assertEqual(result["import"], "dry-run")
+        self.assertEqual(result["rules"]["retired"], 0)
+        for args in (("--review-history", "--distill"), ("--reprocess", "--all", "--consent")):
+            with self.subTest(args=args), self.assertRaises(subprocess.CalledProcessError) as failure:
+                self.run_cli("import", *args)
+            self.assertEqual(failure.exception.returncode, 2)
+        self.assertEqual(before, self.snapshot())
+
     @unittest.skipUnless(os.name == "posix", "run.sh is a POSIX entry point")
     def test_shell_preview_with_binary_only_on_path(self):
         for rel in ("extras/host-daily-evolution/run.sh", "extras/host-daily-evolution/run.py",

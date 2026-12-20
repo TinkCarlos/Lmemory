@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 mod queue;
+mod review;
+mod rules;
 mod sources;
 
 pub const FOLDER_DEFAULT: &str = "05 时间日志/会话摘录";
@@ -38,7 +40,9 @@ static EGO_LABEL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"label\s*:\s*['"]([
 
 const MAX_ACTIONS_PER_TURN: usize = 16;
 
-pub fn has_no_capture_marker(text: &str) -> bool { NO_CAPTURE_RE.is_match(text) }
+pub fn has_no_capture_marker(text: &str) -> bool {
+    NO_CAPTURE_RE.is_match(crate::redact::strip_host_prompt(text.trim_start()))
+}
 fn emit_progress(msg: &str) { if env::var("LMEMORY_PROGRESS").ok().as_deref() == Some("1") { eprintln!("[progress] {msg}"); } }
 
 pub fn capture_disabled_by_env() -> bool {
@@ -441,7 +445,8 @@ fn import_questions(parts: &[impl AsRef<str>], nocap: &mut bool) -> (Vec<String>
     for part in parts {
         let raw = part.as_ref();
         let text = unwrap_user_text(raw);
-        let automated = is_automated_prompt(&text);
+        let automated = is_automated_prompt(&text)
+            || (text.is_empty() && !raw.trim().is_empty() && crate::redact::strip_host_prompt(raw.trim()).is_empty());
         if !automated && (is_machine_noise(raw) || is_machine_noise(&text)) { continue; }
         *nocap |= has_no_capture_marker(&text);
         if automated { boundary = true; } else { asks.push(text); }
@@ -628,8 +633,14 @@ pub fn agy_recorded_workspace(transcript: &Path, sid: &str) -> Option<String> {
         let mut by_id = HashMap::new();
         for (id, row) in data.get("conversations")?.as_object()? {
             if let Some(uris) = row.pointer("/summary/WorkspaceURIs").and_then(|v| v.as_array()) {
-                let mut paths = uris.iter().filter_map(|v| v.as_str()).map(|s| s.strip_prefix("file://").unwrap_or(s)).filter(|s| !s.is_empty());
-                if let Some(cwd) = paths.clone().find(|s| is_eval_or_temp_cwd(s)).or_else(|| paths.next()) { by_id.insert(id.clone(), cwd.into()); }
+                let mut paths = uris.iter().filter_map(Value::as_str).filter_map(|uri| {
+                    let path = match uri.strip_prefix("file://") {
+                        Some(path) => crate::mcp::percent_decode_strict(path).ok()?,
+                        None => uri.to_owned(),
+                    };
+                    (!path.is_empty() && !path.contains(['\r', '\n'])).then_some(path)
+                });
+                if let Some(cwd) = paths.clone().find(|s| is_eval_or_temp_cwd(s)).or_else(|| paths.next()) { by_id.insert(id.clone(), cwd); }
             }
         }
         cache.insert(meta.clone(), (modified, by_id));
@@ -960,6 +971,9 @@ struct ImportProgress {
     unknown: bool,
     deferred: bool,
     queued_run: bool,
+    review_offset: Option<usize>,
+    candidates: usize,
+    new_items: usize,
     planning: bool,
     exclusions: Vec<String>,
     requested_exclusions: Vec<String>,
@@ -985,17 +999,17 @@ fn session_reflect_mode(allow_model: bool) -> DistillMode {
     }
 }
 
-fn slice_needs_distill(sess: &RawSession, day: NaiveDate, dturns: &[RawTurn], existing: &ExistingPages) -> bool {
+fn slice_needs_distill(sess: &RawSession, day: NaiveDate, dturns: &[RawTurn], existing: &ExistingPages, reprocess: bool) -> bool {
     let total_actions: usize = dturns.iter().map(|t| t.actions.len()).sum();
-    (dturns.len() >= 2 || total_actions >= 2 || dturns.iter().any(|t| crate::extract::has_durable_evidence(&t.ask))) && existing.get(&(sess.agent.clone(),sess.session_id.clone(), day.format("%Y-%m-%d").to_string())).into_iter().flatten()
+    (dturns.len() >= 2 || total_actions >= 2 || dturns.iter().any(|t| crate::extract::has_durable_evidence(&t.ask))) && (reprocess || existing.get(&(sess.agent.clone(),sess.session_id.clone(), day.format("%Y-%m-%d").to_string())).into_iter().flatten()
         .filter_map(|p| fs::read_to_string(p).ok()).filter_map(|s| split_frontmatter(&s).0.get("digest_turns")?.parse::<usize>().ok())
-        .max().unwrap_or(0) < dturns.len()
+        .max().unwrap_or(0) < dturns.len())
 }
 
 fn render_excerpt_page(en: bool, agent: &str, sid: &str, day: NaiveDate, project: &str, proj_root: &str, title: &str, turns: &[RawTurn], first_fp: &str, digest_body: &str, digest_covers: usize, sup_by: &str, p_idx: usize, tot_p: usize) -> String {
     let day_s = day.format("%Y-%m-%d").to_string();
     let full_t = if tot_p > 1 { format!("{title} (part {p_idx}/{tot_p})") } else { title.into() };
-    let how = digest_body.lines().map(str::trim).find(|l| l.starts_with("- ")).map(|l| clean_trunc(l.trim_start_matches("- ").trim(), 80))
+    let how = digest_body.lines().map(str::trim).find(|l| l.starts_with("- ") && !review::unverified(l)).map(|l| clean_trunc(l.trim_start_matches("- ").trim(), 80))
         .unwrap_or_else(|| clean_trunc(&if digest_covers > 0 {
             if en { format!("session excerpt ({} turns, reflected): {full_t}", turns.len()) } else { format!("会话摘录（{} 轮，已反思提炼）：{full_t}", turns.len()) }
         } else if en {
@@ -1160,16 +1174,24 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
         }
     }
     let original_digest = (db.clone(), dc);
+    // A review has its own cursor. Keep the old summary and live cursor through failures.
+    let start = budget.review_offset.unwrap_or(dc);
+    let mut reviewed = start;
     let mut request = None;
-    let (mut dist_now, mut dist_fail, mut ext_guards, mut ext_skills) = (false, false, Vec::new(), Vec::new());
+    let (mut dist_fail, mut ext_guards, mut ext_skills) = (false, Vec::new(), Vec::new());
+    let mut uncertain_turns = Vec::new();
     let total_actions: usize = dturns.iter().map(|t| t.actions.len()).sum();
     let min_turns = if mode == DistillMode::LlmOnly && total_actions < 2 && dturns.len()==1
         && !crate::extract::has_durable_evidence(&dturns[0].ask) { 2 } else { 1 };
-    if (mode != DistillMode::Off || budget.planning) && !private_excerpt && dturns.len() >= min_turns && dc < dturns.len() {
+    if (mode != DistillMode::Off || budget.planning) && !private_excerpt && dturns.len() >= min_turns && start < dturns.len() {
         let mut bullets: Vec<String> = db.lines().map(String::from).collect();
         let all_refs: Vec<_> = dturns.iter().map(|t| crate::extract::RawTurnRef { hm: &t.hm, ask: &t.ask, answer: &t.answer, actions: &t.actions }).collect();
         let skip_sop = crate::extract::is_scheduled_sop_template_session(&all_refs);
         if !skip_sop { budget.eligible += 1; }
+        if !skip_sop && !dry_run && mode != DistillMode::Off {
+            uncertain_turns.extend(dturns.iter().enumerate().skip(start)
+                .filter(|(_, t)| crate::extract::uncertain_rule(&t.ask)).map(|(i, _)| i));
+        }
         let collect_local = |guards: &mut Vec<DistillGuardrail>, start_dc: usize| {
             for it in crate::extract::extract_from_turns_local(&proj, &all_refs, start_dc) {
                 if it.kind == "guardrail" {
@@ -1185,39 +1207,49 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
             if !dry_run && mode==DistillMode::LlmOrLocal {collect_local(&mut ext_guards,dc);}
         } else if can_call && !budget.unknown && !budget.deferred {
             budget.sessions += 1;
-            budget.chars += dturns[dc..].iter().map(|t| t.ask.chars().count() + t.answer.chars().count()).sum::<usize>();
+            budget.chars += dturns[start..].iter().map(|t| t.ask.chars().count() + t.answer.chars().count()).sum::<usize>();
             if !dry_run {
-                let ctx_bullets: Vec<String> = if dc > 0 && bullets.is_empty() {
-                    let p = &dturns[dc - 1];
+                let ctx_bullets: Vec<String> = if start == 0 {
+                    Vec::new()
+                } else if bullets.is_empty() || budget.review_offset.is_some() {
+                    let p = &dturns[start - 1];
                     vec![format!("- [prior turn {}] User: {} | Agent: {}", p.hm,
                         clean_trunc(&crate::redact::redact_secrets_always(&p.ask), 120),
                         clean_trunc(&crate::redact::redact_secrets_always(&p.answer), 140))]
                 } else {
-                    bullets.clone()
+                    bullets.iter().filter(|b| !review::unverified(b)).cloned().collect()
                 };
                 let id=queue::key(sess,day);
                 let generation=read_import_state()?.queue_id;
+                let lease = acquire_named_lock(&format!("history-{id}")).map_err(|e| e.to_string())?;
                 queue::record(vault,&id,&generation,"running",budget)?;
-                request=Some((id,generation));
+                request=Some((id,generation,lease));
                 budget.unknown=false;
                 budget.deferred=false;
                 let existing_guardrails = crate::ops::active_guardrails_context_for_prompt(vault, &proot, 20);
-                match crate::extract::reflect_from_turns_llm(vault, &sess.agent, &proj, &all_refs[dc..], &ctx_bullets, &existing_guardrails, &proot, cli_opt, model_opt) {
+                match crate::extract::reflect_from_turns_llm(vault, &sess.agent, &proj, &all_refs[start..], &ctx_bullets, &existing_guardrails, &proot, cli_opt, model_opt) {
                     Ok(res) => {
                         budget.rejected_items += res.rejected_items;
                         budget.rejected_actions += res.rejected_actions;
+                        uncertain_turns.extend(res.review_turns.iter().map(|n| start + *n - 1));
+                        uncertain_turns.sort_unstable();
+                        uncertain_turns.dedup();
                         for mut it in res.items {
-                            if it.kind == "guardrail" { ext_guards.push(DistillGuardrail::from_item(it, dc)); }
-                            else { it.turn_idx += dc; let l = crate::extract::format_item_bullet(&it); if !bullets.contains(&l) { bullets.push(l); } }
+                            if it.kind == "guardrail" {
+                                ext_guards.push(DistillGuardrail::from_item(it, start));
+                            } else {
+                                it.turn_idx += start;
+                                if review::add_item(&mut bullets, &it) { budget.new_items += 1; }
+                            }
                         }
                         ext_skills = res.skill_actions;
                         db = bullets.join("\n");
-                        dc = (dc + res.covered_turns).min(dturns.len());
-                        if !db.is_empty() || !ext_guards.is_empty() || !ext_skills.is_empty() { dist_now = true; }
+                        reviewed = (start + res.covered_turns).min(dturns.len());
+                        dc = dc.max(reviewed);
                         if let Some(err) = res.failed_error {
                             budget.note_error(&err);
                             dist_fail = true;
-                            eprintln!("distill {} {sid_tag} (partial {dc}/{}): {}", sess.agent, dturns.len(), err.chars().take(180).collect::<String>());
+                            eprintln!("distill {} {sid_tag} (partial {reviewed}/{}): {}", sess.agent, dturns.len(), err.chars().take(180).collect::<String>());
                             if mode == DistillMode::LlmOrLocal && dc < dturns.len() {
                                 collect_local(&mut ext_guards, dc);
                             }
@@ -1235,13 +1267,13 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
         }
     }
     let first_fp = turn_fingerprint(&dturns[0]);
-    let (mut chunks, mut start, mut cur_c) = (Vec::new(), 0usize, 0usize);
+    let (mut chunks, mut chunk_start, mut cur_c) = (Vec::new(), 0usize, 0usize);
     for (i, t) in dturns.iter().enumerate() {
         let est = t.ask.chars().count() + t.answer.chars().count() + 40;
-        if i > start && cur_c + est > PAGE_MAX_CHARS { chunks.push(&dturns[start..i]); start = i; cur_c = 0; }
+        if i > chunk_start && cur_c + est > PAGE_MAX_CHARS { chunks.push(&dturns[chunk_start..i]); chunk_start = i; cur_c = 0; }
         cur_c += est;
     }
-    chunks.push(&dturns[start..]);
+    chunks.push(&dturns[chunk_start..]);
     if dry_run { return Ok((chunks.len(), false, false, 0, 0)); }
 
     let tot_p = chunks.len();
@@ -1250,18 +1282,28 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
         let main_n = format!("{day_s}｜{title_slug}（{sid_tag}）.md");
         let fname = if tot_p == 1 || (pno == 1 && folder.join(&main_n).is_file()) { main_n } else { format!("{day_s}｜{title_slug}（{sid_tag}-p{pno}）.md") };
         let mut target = folder.join(&fname);
-        if pno == 1 && sess.agent == "codex" {
-            let leg = format!("（{}）.md", sess.session_id.chars().take(8).collect::<String>());
-            if let Some(p) = prior.iter().find(|p| p.to_string_lossy().ends_with(&leg)) { target = p.clone(); }
+        // Titles change as host wrappers are removed. Keep links and review IDs stable.
+        let part = format!("-p{pno}）.md");
+        if let Some(p) = prior.iter().find(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+            n.ends_with(&part) || (pno == 1 && n.strip_suffix("）.md")
+                .and_then(|s| s.rsplit_once("-p")).and_then(|(_, x)| x.parse::<usize>().ok()).is_none())
+        })) {
+            target = p.clone();
+        } else if target.exists() && sid_tag != sess.session_id && sess.session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            target = folder.join(fname.replace(&format!("（{sid_tag}"), &format!("（{}", sess.session_id)));
         }
-        if target.exists() && !prior.contains(&target) {
-            let pm = format!("-p{pno}）.md");
-            if let Some(p) = prior.iter().find(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.ends_with(&pm) || (pno == 1 && n.strip_suffix("）.md").and_then(|s| s.rsplit_once("-p")).and_then(|(_, x)| x.parse::<usize>().ok()).is_none()))) {
-                target = p.clone();
-            } else if sid_tag != sess.session_id && sess.session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-                target = folder.join(fname.replace(&format!("（{sid_tag}"), &format!("（{}", sess.session_id)));
+        if !prior_contents.contains_key(&target) && target.is_file() && !target.is_symlink() {
+            let archived = fs::read_to_string(&target).map_err(|e| e.to_string())?;
+            let m = split_frontmatter(&archived).0;
+            if m.get("source").is_some_and(|s| matches!(s.as_str(), MARK_SOURCE | "krouter-import"))
+                && m.get("type").is_some_and(|s| s == "session-excerpt")
+                && m.get("agent") == Some(&sess.agent) && m.get("session") == Some(&sess.session_id)
+                && m.get("date") == Some(&day_s) && review::machine_archive(&m)
+            {
+                target = folder.join(format!("{day_s}｜{title_slug}（{}-p{pno}）.md", queue::key(sess, day)));
             }
         }
+        if target.is_symlink() { return Err("linked excerpt target".into()); }
         if target.try_exists().map_err(|e| e.to_string())? {
             if !prior_contents.contains_key(&target) { return Err(format!("unrecognized excerpt target: {}", target.display())); }
             let m = split_frontmatter(&fs::read_to_string(&target).map_err(|e| format!("{}: {e}", target.display()))?).0;
@@ -1302,6 +1344,19 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     let srel = wpaths.first().and_then(|p| p.strip_prefix(vault).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
     let slink = (!srel.is_empty()).then(|| format!("[[{}]]", srel.strip_suffix(".md").unwrap_or(&srel)));
     let mut gw = 0usize;
+    for i in uncertain_turns {
+        let mut local = i;
+        let part = chunks.iter().position(|chunk| {
+            if local < chunk.len() { return true; }
+            local -= chunk.len();
+            false
+        }).ok_or("candidate evidence outside session")?;
+        let rel = wpaths[part].strip_prefix(vault).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+        let turn = &dturns[i];
+        let at = if turn.hm == "--:--" { day_s.clone() } else { format!("{day_s}T{}", turn.hm) };
+        crate::extract::queue_rule_review(vault, &rel, local + 1, &turn.ask, &at, "uncertain_intent")?;
+        budget.candidates += 1;
+    }
     if !ext_guards.is_empty() {
         let src_kind = if matches!(mode, DistillMode::LlmOrLocal | DistillMode::LocalOnly) { "lmemory-session-reflect" } else { "lmemory-distill" };
         fn non_e(s: &str) -> Option<&str> { let t = s.trim(); (!t.is_empty()).then_some(t) }
@@ -1317,6 +1372,12 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
                 local_turn -= chunk.len(); false
             }).ok_or("guardrail evidence outside session")?;
             let rel = wpaths[part].strip_prefix(vault).map_err(|e|e.to_string())?.to_string_lossy().replace('\\', "/");
+            if crate::extract::has_rule_review(vault, &rel, local_turn, &origin.ask)? { continue; }
+            if proot.is_empty() && g.scope != "global" {
+                crate::extract::queue_rule_review(vault, &rel, local_turn, &origin.ask, &time, "missing_project_root")?;
+                budget.candidates += 1;
+                continue;
+            }
             let origin_link = format!("[[{}]]",rel.strip_suffix(".md").unwrap_or(&rel));
             let result = crate::ops::upsert_guardrail(vault, &crate::ops::GuardrailInput {
                 evidence_at: Some(&time), evidence_turn: Some(local_turn), evidence_topic: g.topic.as_deref(),
@@ -1324,7 +1385,7 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
                 project: non_e(&proj), project_root: non_e(&proot), category: non_e(&g.category),
                 source: Some(src_kind), source_ref: Some(&origin_link), commit_git: false, ..Default::default()
             })?;
-            if result.mode == "candidate" { budget.conflicts += 1; } else { gw += 1; }
+            if result.mode == "candidate" { budget.conflicts += 1; } else if result.changed { gw += 1; }
         }
     }
     let mut sk_mut = 0usize;
@@ -1352,8 +1413,10 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
         write_verified(&wpaths[0], render(0, chunks[0], &db, dc).as_bytes())?;
         published = published.max(1);
     }
-    if dc == dturns.len() && dc > original_digest.1 { budget.completed += 1; }
-    if let Some((id,generation)) = request.filter(|_|!budget.queued_run) {
+    if reviewed == dturns.len() && reviewed > start { budget.completed += 1; }
+    if budget.queued_run && budget.review_offset.is_some() { budget.review_offset = Some(reviewed); }
+    let dist_now = reviewed > start && (db != original_digest.0 || gw + sk_mut + promoted_n > 0);
+    if let Some((id,generation,_lease)) = request.filter(|_|!budget.queued_run) {
         let status=if budget.unknown {"unknown"} else if budget.deferred {"deferred"} else if dist_fail {"failed"}
             else if dist_now {"complete"} else {"empty"};
         queue::record(vault,&id,&generation,status,budget)?;
@@ -1370,6 +1433,10 @@ fn index_existing_imported_pages(folder: &Path) -> ExistingPages {
     for p in fs::read_dir(folder).ok().into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md")) {
         if let Ok(raw) = fs::read_to_string(&p) {
             let m = split_frontmatter(&raw.chars().take(2500).collect::<String>()).0;
+            if review::machine_archive(&m) {
+                // A real request later that day gets a new page. Keep the archived page intact.
+                continue;
+            }
             if matches!(m.get("source").map(String::as_str).unwrap_or(""), MARK_SOURCE | "krouter-import") {
                 if let (Some(sid), Some(day)) = (m.get("session"), m.get("date")) { map.entry((canonical_agent(m.get("agent").map_or("",String::as_str)).to_owned(),sid.clone(),day.clone())).or_default().push(p); }
             }
@@ -1621,6 +1688,8 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
   --local | --distill [--cli auto|CLI|api:NAME] [--distill-max N]   Select local or model processing
   --consent | --revoke    Save or revoke ongoing permission
   --queue                 With --consent --all --distill, queue selected history after local import
+  --reprocess             With --queue, review eligible turns again even if previously covered
+  --review-history        Audit and repair local imported evidence without calling a model
   --queue-status          Inspect counts and unresolved requests
   --resume | --worker     Process one batch or continue across batches
   --dry-run               Preview without writing or calling a model");
@@ -1677,6 +1746,19 @@ fn skip_session(
 }
 
 pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary: &mut Value) -> i32 {
+    if args.iter().any(|s| s == "--review-history") {
+        if args.iter().any(|s| !matches!(s.as_str(), "--review-history" | "--dry-run" | "--json")) {
+            eprintln!("--review-history is a local operation. Use --vault before import.");
+            return 2;
+        }
+        let Some(vault) = vault_opt.map(Path::to_path_buf).or_else(|| crate::config::vault_path(None)) else {
+            eprintln!("set LMEMORY_VAULT or pass --vault"); return 2;
+        };
+        return match review::run(&vault, args.iter().any(|s| s == "--dry-run")) {
+            Ok(report) => { *summary = report; 0 }
+            Err(error) => { eprintln!("history review: {error}"); 1 }
+        };
+    }
     if args.first().is_some_and(|a|a=="--confirm-unexecuted") {
         if !(args.len()==3 || args.len()==4 && args[3]=="--dry-run") {return 2;}
         let Some(v)=vault_opt.map(Path::to_path_buf).or_else(||crate::config::vault_path(None)) else{return 2;};
@@ -1688,6 +1770,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
     }
     let mut if_not_revoked = false;
     let mut enqueue = false;
+    let mut reprocess = false;
     let mut queue_op = None;
     let (mut vault, mut days, mut all_h, mut yest, mut dist, mut dry, mut cons, mut rev, mut night, mut intra, mut local_o) =
         (vault_opt.map(Path::to_path_buf), 7i64, false, false, false, false, false, false, false, false, false);
@@ -1712,6 +1795,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
             "--consent" => { cons = true; i += 1; }
             "--if-not-revoked" => { if_not_revoked = true; i += 1; }
             "--queue" => { enqueue = true; i += 1; }
+            "--reprocess" => { reprocess = true; i += 1; }
             "--worker" | "--resume" | "--queue-status" => {
                 if queue_op.replace(args[i].as_str()).is_some() { eprintln!("conflicting queue actions"); return 2; }
                 i += 1;
@@ -1739,6 +1823,9 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
         }
     }
     if cli_o.as_deref().is_some_and(|c| !crate::llm::valid_selector(c)) { eprintln!("invalid model selector"); return 2; }
+    if reprocess && !enqueue {
+        eprintln!("--reprocess requires --queue"); return 2;
+    }
     if let Some(op) = queue_op {
         if rev || cons || enqueue || dist || local_o || cli_o.is_some() || mod_o.is_some() || !exp_f.is_empty()
             || !ag_flt.is_empty() || !excl_r.is_empty() || night || intra || all_h || undo_r.is_some() {
@@ -1747,7 +1834,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
         let Some(v) = vault.or_else(|| crate::config::vault_path(None)) else { return 2; };
         return queue::command(&v, op, dry, summary);
     }
-    if enqueue && (if_not_revoked || !dist || !cons || !all_h || !exp_f.is_empty() || rev || local_o || intra || night || yest || mod_o.is_some()) {
+    if enqueue && (if_not_revoked || !dist || !cons || !all_h || !exp_f.is_empty() || rev || local_o || intra || night || yest || mod_o.is_some() || undo_r.is_some()) {
         eprintln!("--queue requires --consent --all --distill and a persistent model selector"); return 2;
     }
     let _lock = if dry { None } else {
@@ -1818,7 +1905,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
     };
     if st.allows_model() && !st.cli.is_empty() && (st.cli!="auto" || cli_o.is_none()) { cli_o = Some(st.cli.clone()); }
     if local_o { dist = false; }
-    let mut budget = ImportProgress { limit: dmax, exclusions: st.exclude_roots.clone(), requested_exclusions: excl_r, ..Default::default() };
+    let mut budget = ImportProgress { limit: dmax, review_offset: reprocess.then_some(0), exclusions: st.exclude_roots.clone(), requested_exclusions: excl_r, ..Default::default() };
     if !exp_f.is_empty() {
         let mode = if local_o { DistillMode::Off } else { session_reflect_mode(dist || st.allows_model()) };
         if !local_o && cli_o.is_none() && !st.cli.is_empty() { cli_o = Some(st.cli.clone()); }
@@ -1922,7 +2009,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
     let mut ag_cnt: BTreeMap<String, usize> = BTreeMap::new();
     let plan_distill = dist || (dry && !night && !intra && !local_o);
     budget.planning = plan_distill;
-    let needs_d: Vec<bool> = deduped.iter().map(|(s, d, dt)| plan_distill && slice_needs_distill(s, *d, dt, &existing)).collect();
+    let needs_d: Vec<bool> = deduped.iter().map(|(s, d, dt)| plan_distill && slice_needs_distill(s, *d, dt, &existing, reprocess)).collect();
     let pend = needs_d.iter().filter(|&&b| b).count().min(dmax);
     emit_progress(&format!("importing {} sessions (pending distill: {pend})", deduped.len()));
     for (idx, (sess, day, dt)) in deduped.iter().enumerate() {
@@ -1945,7 +2032,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
                         stats.pending+=1;
                         if enqueue {
                             let paths=inputs.get(&(sess.agent.clone(),sess.session_id.clone())).cloned().unwrap_or_default();
-                            jobs.push(queue::Job::new(sess,*day,dt,paths));
+                            jobs.push(queue::Job::new(sess,*day,dt,paths,reprocess));
                             budget.chars+=dt.iter().map(|t|t.ask.chars().count()+t.answer.chars().count()).sum::<usize>();
                         }
                     }
@@ -1968,6 +2055,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
         "sessions":deduped.len(),"pages":pw_tot,"preserved_incomplete":budget.preserved,"failed_sessions":fail_s,
         "turns":turns_tot,"agents":ag_cnt,"channels":channels,"kept_out":budget.kept_out,"removed_kept_out":budget.removed_kept_out,"distilled":dist_ok,"distill_failed":dist_err,
         "pending":pending,"completed":budget.completed,"guardrails":guard_c,"skills":skills,"conflicts":budget.conflicts,
+        "reprocess":reprocess,"new_items":budget.new_items,"review_candidates":budget.candidates,
         "rejected_items":budget.rejected_items,"rejected_actions":budget.rejected_actions,
         "estimated_sessions":if enqueue {pending} else {budget.sessions},"chars":budget.chars,"chars_basis":"transcript_only"});
     drop(_lock);
@@ -2704,7 +2792,7 @@ mod tests {
         assert!(sess.turns[0].actions[1].contains("browser[ego-browser]:") && sess.turns[0].actions[1].contains("gamemp.weixin.qq.com") && sess.turns[0].actions[1].contains("text=\"渠道分析\""), "actions[1]={}", sess.turns[0].actions[1]);
         assert!(sess.turns[0].actions[2].contains("password=<redacted>") && !sess.turns[0].actions[2].contains("RawSecret999"));
         assert!(summarize_tool_action("exec", r#"tools.exec_command({cmd:"rg -n foo src; git rev-parse --short HEAD"})"#).is_none());
-        assert!(slice_needs_distill(&sess, sess.turns[0].day, &sess.turns, &HashMap::new()));
+        assert!(slice_needs_distill(&sess, sess.turns[0].day, &sess.turns, &HashMap::new(), false));
 
         // Verify Pi toolCall (on stopReason=toolUse) & Antigravity tool_calls extraction
         let f_pi = sess_dir.join("pi-tools.jsonl");
@@ -2955,6 +3043,17 @@ mod tests {
         assert_eq!(run(&["--worker"],&mut reply),0);
         assert_eq!(reply["import"],"done");
         assert!(crate::ops::list_guardrails(&vault,"all","").is_empty());
+        let before_review = fs::read(&exc_path).unwrap();
+        assert_eq!(run(&["--all","--distill","--consent","--queue","--dry-run"],&mut reply),0);
+        assert_eq!(reply["pending"],0);
+        assert_eq!(run(&["--all","--distill","--consent","--queue","--reprocess","--dry-run"],&mut reply),0);
+        assert_eq!(reply["pending"],1, "explicit review includes already covered history");
+        assert_eq!(run(&["--queue-status"],&mut reply),0);
+        assert_eq!(reply["pending"],0, "preview cannot replace the current plan");
+        assert_eq!(run(&["--all","--distill","--consent","--queue","--reprocess"],&mut reply),0);
+        assert_eq!(run(&["--queue-status"],&mut reply),0);
+        assert_eq!(reply["pending"],1);
+        assert_eq!(fs::read(&exc_path).unwrap(),before_review,"requeue preserves prior evidence");
         assert_eq!(run(&["--revoke"],&mut reply),0);
         assert_eq!(run(&["--worker"],&mut reply),0);
         assert_eq!(reply["import"],"off");

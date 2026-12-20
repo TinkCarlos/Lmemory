@@ -430,7 +430,7 @@ const MAX_RESOURCE_SLICE_BYTES: usize = 32 * 1024;
 const MAX_RESOURCE_LINES_SPAN: usize = 200;
 const MAX_RESOURCE_OUTLINE_SECTIONS: usize = 500;
 
-fn percent_decode_strict(input: &str) -> Result<String, &'static str> {
+pub(crate) fn percent_decode_strict(input: &str) -> Result<String, &'static str> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

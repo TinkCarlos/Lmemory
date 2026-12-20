@@ -394,7 +394,7 @@ pub fn note_now(vault: &Path, text: &str, kind: &str, who: &str, client: &str, r
 }
 
 #[derive(Debug, Clone)]
-pub struct CorrectResult { pub written: String, pub superseded: Vec<String>, pub mode: String, pub scope: String, pub conflicts: Vec<String>, pub run: String, pub undo: String }
+pub struct CorrectResult { pub written: String, pub superseded: Vec<String>, pub mode: String, pub scope: String, pub conflicts: Vec<String>, pub run: String, pub undo: String, pub changed: bool }
 
 #[derive(Debug, Clone, Default)]
 pub struct GuardrailInput<'a> {
@@ -460,7 +460,7 @@ fn is_small_decision_page(text: &str) -> bool {
 }
 
 // The vault itself may be a host alias. Managed paths beneath it may never redirect writes.
-fn managed_vault_path(vault: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn managed_vault_path(vault: &Path, rel: &str) -> Result<PathBuf, String> {
     let path = normalize_inside_vault(vault, rel)?;
     let normalized = path.strip_prefix(vault).map_err(|_| "outside vault")?;
     let mut current = vault.to_path_buf();
@@ -755,7 +755,7 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
         let review = serde_json::json!({"status":"pending_review","source":src_ref,"turn":input.evidence_turn,
             "evidence_at":input.evidence_at,"rule":redact_secrets_always(&new_clean),"conflict":other,"scope":scope});
         crate::import::write_verified(&path, review.to_string().as_bytes())?;
-        return Ok(CorrectResult { written: String::new(), superseded: Vec::new(), mode:"candidate".into(), scope,
+        return Ok(CorrectResult { changed: false, written: String::new(), superseded: Vec::new(), mode:"candidate".into(), scope,
             conflicts:vec![other], run:id, undo:String::new() });
     }
     if !same_scope_supersede.is_empty() && dup_target.is_some() {
@@ -769,7 +769,7 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
         let next_occ = if same_src { occ } else { occ + 1 };
         let real_dup = rel_from_vault(vault, dup_path);
         if same_src && (ex_when.is_empty() == when_clean.is_empty()) && (ex_wrong.is_empty() == old_clean.is_empty()) {
-            return Ok(CorrectResult { written: real_dup, superseded: Vec::new(), mode: "merged".into(), scope, conflicts: Vec::new(), run: unique_run_id(vault, None), undo: "idempotent same-source rescan".into() });
+            return Ok(CorrectResult { changed: false, written: real_dup, superseded: Vec::new(), mode: "merged".into(), scope, conflicts: Vec::new(), run: unique_run_id(vault, None), undo: "idempotent same-source rescan".into() });
         }
         let mut fields = vec![("occurrences", next_occ.to_string()), ("updated_at", written_at), ("date", day.clone())];
         let update_when = !when_clean.is_empty() && (ex_when.is_empty() || (src_tag == "lmemory-correct" && when_clean != ex_when));
@@ -796,7 +796,7 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
             let ll = format!("- 合并防错规则（第 {next_occ} 次）：[[{}]]", real_dup.strip_suffix(".md").unwrap_or(&real_dup));
             record_ledger_and_commit(vault, "合并防错规则 1 条", &[ll], &trels, input.who, None)
         } else { (unique_run_id(vault, None), "git commit skipped".into()) };
-        return Ok(CorrectResult { written: real_dup, superseded: Vec::new(), mode: "merged".into(), scope, conflicts: Vec::new(), run: rid, undo });
+        return Ok(CorrectResult { changed: true, written: real_dup, superseded: Vec::new(), mode: "merged".into(), scope, conflicts: Vec::new(), run: rid, undo });
     }
 
     let raw_slug: String = UNSAFE_SLUG_RE.replace_all(&new_clean, "").chars().take(28).collect();
@@ -959,7 +959,7 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
         else if !superseded_list.is_empty() { ll.push_str(&format!("（{what} {} 条）", superseded_list.len())); }
         record_ledger_and_commit(vault, "防错规则 1 条", &[ll], &trels, input.who, None)
     } else { (unique_run_id(vault, None), "git commit skipped".into()) };
-    Ok(CorrectResult { written: real_new, superseded: superseded_list, mode, scope, conflicts: conflict_msgs, run: rid, undo })
+    Ok(CorrectResult { changed: true, written: real_new, superseded: superseded_list, mode, scope, conflicts: conflict_msgs, run: rid, undo })
 }
 
 pub fn apply_correction(vault: &Path, new_text: &str, old_text: Option<&str>, page_opt: Option<&str>, who: Option<&str>, commit_git: bool) -> Result<CorrectResult, String> {

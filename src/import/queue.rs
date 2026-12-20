@@ -14,6 +14,8 @@ pub(super) struct Job {
     turns: Vec<String>,
     revision: String,
     priority: bool,
+    #[serde(default)]
+    reprocess: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,7 +46,7 @@ fn revision(sess: &RawSession, turns: &[RawTurn]) -> String {
 }
 
 impl Job {
-    pub(super) fn new(sess: &RawSession, day: NaiveDate, turns: &[RawTurn], sources: Vec<String>) -> Self {
+    pub(super) fn new(sess: &RawSession, day: NaiveDate, turns: &[RawTurn], sources: Vec<String>, reprocess: bool) -> Self {
         Self {
             id: key(sess, day),
             agent: sess.agent.clone(),
@@ -54,6 +56,7 @@ impl Job {
             turns: turns.iter().map(turn_fingerprint).collect(),
             revision: revision(sess, turns),
             priority: turns.iter().any(|t| crate::extract::has_durable_evidence(&t.ask)),
+            reprocess,
         }
     }
 }
@@ -93,7 +96,7 @@ fn read_receipt(v: &Path, id: &str) -> Result<Value, String> {
             let r: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
             if !matches!(
                 r["status"].as_str(),
-                Some("running" | "unknown" | "complete" | "empty" | "excluded" | "failed" | "deferred" | "changed")
+                Some("running" | "unknown" | "complete" | "empty" | "covered" | "excluded" | "failed" | "deferred" | "changed")
             ) || !r["generation"].is_string()
             {
                 return Err("invalid history receipt".into());
@@ -109,20 +112,53 @@ pub(super) fn uncertain(v: &Path, id: &str) -> Result<bool, String> {
     Ok(matches!(read_receipt(v, id)?["status"].as_str(), Some("running" | "unknown")))
 }
 
+// A process killed during a model call leaves a running receipt. Only a live
+// request holds its OS lock. An abandoned request must never be sent again.
+fn active(id: &str) -> Result<bool, String> {
+    let path = state_dir().join("locks").join(format!("history-{id}.lock"));
+    let f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    match fs2::FileExt::try_lock_shared(&f) {
+        Ok(()) => Ok(false),
+        Err(e) if e.kind() == fs2::lock_contended_error().kind() => Ok(true),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn status(v: &Path, job: &Job, generation: &str) -> Result<String, String> {
     let row = read_receipt(v, &job.id)?;
+    if row["status"] == "running" && active(&job.id)? {
+        return Ok("running".into());
+    }
     if matches!(row["status"].as_str(), Some("running" | "unknown")) {
         return Ok("unknown".into());
     }
     if row["generation"] != generation {
         return Ok("pending".into());
     }
+    if job.reprocess {
+        return Ok(row["review_state"].as_str().unwrap_or("pending").into());
+    }
     Ok(row["status"].as_str().unwrap_or("pending").into())
 }
 
 pub(super) fn record(v: &Path, id: &str, generation: &str, state: &str, stats: &ImportProgress) -> Result<(), String> {
-    let row = json!({"generation":generation,"status":state,"at":Utc::now().to_rfc3339(),
+    let mut row = json!({"generation":generation,"status":state,"at":Utc::now().to_rfc3339(),
+        "review_offset":stats.review_offset,"new_items":stats.new_items,"review_candidates":stats.candidates,
         "conflicts":stats.conflicts,"rejected_items":stats.rejected_items,"rejected_actions":stats.rejected_actions});
+    if stats.review_offset.is_some() {
+        row["review_state"] = json!(state);
+    } else {
+        // A live capture may advance the ordinary cursor during a historical review.
+        let prev = read_receipt(v, id)?;
+        if prev["generation"] == generation && prev["review_state"].is_string() {
+            row["review_state"] = prev["review_state"].clone();
+            row["review_offset"] = prev["review_offset"].clone();
+        }
+    }
     write_verified(&receipt(v, id), row.to_string().as_bytes())
 }
 
@@ -173,8 +209,8 @@ fn process(
         return Ok("changed");
     }
     let folder = zones::path(v, FOLDER_DEFAULT);
-    if !slice_needs_distill(&s, day, &turns, existing) {
-        return Ok("complete");
+    if !slice_needs_distill(&s, day, &turns, existing, job.reprocess) {
+        return Ok("covered");
     }
     let cli = (!st.cli.trim().is_empty()).then_some(st.cli.as_str());
     let (_, produced, failed, _, _) = write_session_day_pages(
@@ -221,6 +257,9 @@ pub(super) fn confirm_unexecuted(v: &Path, id: &str, revision: &str, dry: bool) 
     if !dry {
         let mut r = read_receipt(v, id)?;
         r["status"] = json!("deferred");
+        if matches!(r["review_state"].as_str(),Some("running"|"unknown")) {
+            r["review_state"] = json!("deferred");
+        }
         r["verified_unexecuted_at"] = json!(Utc::now().to_rfc3339());
         write_verified(&receipt(v, id), r.to_string().as_bytes())?;
     }
@@ -237,7 +276,7 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
             for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
                 let path = entry.map_err(|e| e.to_string())?.path();
                 if let Some(id) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".json")) {
-                    if uncertain(v, id)? {
+                    if uncertain(v, id)? && !active(id)? {
                         unresolved_rows.push(unresolved(v, id)?);
                     }
                 }
@@ -306,6 +345,14 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
                 queued_run: true,
                 ..Default::default()
             };
+            if j.reprocess {
+                let row = read_receipt(v, &j.id)?;
+                let offset = if row["generation"] == current.queue_id && row["review_state"].is_string() {
+                    row["review_offset"].as_u64().ok_or("missing review checkpoint")?
+                } else { 0 };
+                if offset >= j.turns.len() as u64 { return Err("invalid review checkpoint".into()); }
+                stats.review_offset = Some(offset as usize);
+            }
             let result = match process(v, &current, j, &paths, &existing, &mut stats) {
                 Ok(s) => s,
                 Err(e) => {
@@ -325,9 +372,10 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
         }
     }
     let mut counts = BTreeMap::<String, BTreeMap<String, usize>>::new();
-    let (mut pending, mut failed) = (0, 0);
+    let (mut pending, mut failed, mut running) = (0, 0, 0);
     for j in &plan.jobs {
         let state = status(v, j, &plan.generation)?;
+        if state == "running" { running += 1; }
         if matches!(state.as_str(), "pending" | "deferred" | "failed") {
             pending += 1;
         }
@@ -340,12 +388,12 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
         *counts.entry(j.agent.clone()).or_default().entry(state).or_default() += 1;
     }
     let unknown = unresolved_rows.len();
-    if !dry && op != "--queue-status" && pending + failed + unknown == 0 && needs_work(v, &st) {
+    if !dry && op != "--queue-status" && pending + failed + unknown + running == 0 && needs_work(v, &st) {
         write_verified(&finished(v), st.queue_id.as_bytes())?;
     }
     Ok(
-        json!({"import":if dry {"dry-run"} else if unknown+failed>0 {"partial"} else if pending>0 {"queued"} else {"done"},
-        "total":plan.jobs.len(),"pending":pending,"unknown":unknown,"unresolved":unresolved_rows,"failed":failed,"channels":counts}),
+        json!({"import":if dry {"dry-run"} else if unknown+failed>0 {"partial"} else if running>0 {"running"} else if pending>0 {"queued"} else {"done"},
+        "total":plan.jobs.len(),"pending":pending,"running":running,"unknown":unknown,"unresolved":unresolved_rows,"failed":failed,"channels":counts}),
     )
 }
 

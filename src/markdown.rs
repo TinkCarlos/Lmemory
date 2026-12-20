@@ -10,7 +10,7 @@ pub const DEAD_STATUSES: &[&str] = &[
     "superseded", "retired", "rejected", "deprecated", "archived", "generated",
 ];
 
-static ASK_LINE_RE: Lazy<Regex> = Lazy::new(|| {
+pub(crate) static ASK_LINE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^- \*\*(?:问|Q|User|質問|질문)\*\*(?:\s*[（(]([^）)\n]*)[）)])?\s*[：:]\s?(.*)$").unwrap()
 });
 static ANSWER_LINE_RE: Lazy<Regex> =
@@ -46,8 +46,14 @@ static ARROW_FACT_RE: Lazy<Regex> = Lazy::new(|| {
 static INLINE_CHANGE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^\s*-\s*⚠\s*(?:已改|changed)(?:[（(]([^）)]*)[）)])?[：:]\s*(.+)$").unwrap()
 });
-static ITEM_META_RE: Lazy<Regex> =
+pub(crate) static ITEM_META_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"<!--\s*lmemory-item:(\{.*?\})\s*-->").unwrap());
+
+pub(crate) fn pending_evidence(line: &str) -> bool {
+    line.contains("evidence_status") && ITEM_META_RE.captures(line)
+        .and_then(|m| serde_json::from_str::<Value>(&m[1]).ok())
+        .is_some_and(|v| v["evidence_status"] == "needs_review")
+}
 
 pub fn split_frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
     let normalized = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -285,6 +291,7 @@ pub fn parse_page_turns(meta: &BTreeMap<String, String>, full_text: &str) -> Vec
             if in_digest {
                 let s = line.trim();
                 if let Some(bullet) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+                    if pending_evidence(s) { continue; }
                     let clean_b = ITEM_META_RE.replace_all(bullet.trim(), "").trim().to_string();
                     if clean_b.chars().count() >= 4 && !clean_b.contains("还没提炼") && !clean_b.contains("没有定下来的事") {
                         out.push(ParsedTurn {
@@ -516,6 +523,7 @@ pub fn extract_facts_from_page(
 
         if let Some(mc) = ITEM_META_RE.captures(s) {
             if let Ok(v) = serde_json::from_str::<Value>(&mc[1]) {
+                if v["evidence_status"] == "needs_review" { continue; }
                 let val_s = v.get("val").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 if !val_s.is_empty() {
                     let slot = v.get("slot").and_then(Value::as_str).unwrap_or("").trim().to_string();

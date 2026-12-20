@@ -169,6 +169,62 @@ static SESSION_MESSAGE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(
     r"(?ms)^<session-message [^>]*>.*?^</session-message>[ \t]*\r?$(?:\n\((?:A message from another Mira session|This status was sent automatically by Mira)[^\n]*\))?"
 ).unwrap());
 
+// A single host message may contain several envelopes followed by the human request.
+// Require the host's end marker as well as its header; never split on an arbitrary blank line.
+static ORCA_PREFIX: Lazy<Regex> = Lazy::new(|| Regex::new(concat!(
+    r"(?ms)\A(?:",
+    r"\[Orca: you are in your first run [^\n]*\]\s*## First run\s+.*?^- Don't ask how to check in [^\n]*",
+    r"|\[Orca rules update:[^\n]*\]\s+.*?^- Orca may later send [^\n]*",
+    r"|\[Your SOUL\.md was updated;[^\n]*\]\s+.*?^## Never\s+- Change anything [^\n]*",
+    r"|\[Your MEMORY\.md changed outside this chat[^\n]*\]",
+    r"|\[Orca: (?:your MEMORY\.md,|your other chats active )[^\n]*\]\s*<<<\s*.*?^>>>[ \t]*\r?$",
+    r"|\[Orca: (?:if you asked your owner |Item \d+ is In progress )[^\n]*\]",
+    r"|Orca: you were just created\. Start your first-run setup\.",
+    r"|─+ From: ORCA_SESSION_ID:[^\n]*\n.*?^\[Reply: orca orchestration reply [^\n]*\]\s*─{4,}",
+    r")(?:\r?\n|\z)"
+)).unwrap());
+
+pub(crate) fn strip_host_prompt(mut body: &str) -> &str {
+    loop {
+        let next = if body.starts_with("<openbot") {
+            let Some((tag, rest)) = body.split_once('>') else { break };
+            let close = match tag {
+                "<openbot-developer-instructions" => "</openbot-developer-instructions>",
+                "<openbot_saved_memories" => "</openbot_saved_memories>",
+                "<openbot_section_teammates" => "</openbot_section_teammates>",
+                "<openbot_steer" => "</openbot_steer>",
+                _ => break,
+            };
+            // Legacy excerpts lost the outer closing tag when the saved-memory block
+            // was matched inside the developer instructions.
+            rest.split_once(close).or_else(|| {
+                if tag == "<openbot-developer-instructions" && rest.contains("</agent_profile>") {
+                    rest.split_once("</openbot_section_teammates>")
+                } else {
+                    None
+                }
+            }).map(|(_, suffix)| suffix)
+        } else if body.starts_with(['[', '─']) || body.starts_with("Orca:") {
+            ORCA_PREFIX.find(body).map(|m| &body[m.end()..])
+        } else {
+            break;
+        };
+        let Some(tail) = next else { break };
+        body = tail.trim_start();
+    }
+    // OpenCode's review command embeds the actual request between two separators.
+    if body.starts_with("You are a code reviewer.") {
+        if let Some((_, input)) = body.split_once("\nInput:") {
+            if let Some(request) = input.rsplit_once("\n## Determining What to Review")
+                .and_then(|(before, _)| before.trim_end().strip_suffix("\n---"))
+            {
+                return request.trim();
+            }
+        }
+    }
+    body
+}
+
 /// Also applied at read time: older excerpts contain the transport envelope in the question.
 pub(crate) fn strip_transport(text: &str) -> std::borrow::Cow<'_, str> {
     let mut body = text;
@@ -180,6 +236,7 @@ pub(crate) fn strip_transport(text: &str) -> std::borrow::Cow<'_, str> {
             body = body.strip_prefix("---\n").or_else(|| body.strip_prefix("---\r\n")).unwrap_or(body);
         }
     }
+    body = strip_host_prompt(body);
     if body.contains("<session-message ") {
         return SESSION_MESSAGE_RE.replace_all(body, "");
     }
@@ -220,11 +277,17 @@ pub fn unwrap_user_text(raw: &str) -> String {
             return req;
         }
     }
-    s
+    let human = strip_host_prompt(&s);
+    if human.len() == s.len() { s } else { human.to_owned() }
 }
 
 pub(crate) fn is_automated_prompt(s: &str) -> bool {
     s.starts_with("Task: You are a delegated subagent running from a fork of the parent session.")
+        || (s.starts_with("Act as the ") && s.lines().next().is_some_and(|line| line.ends_with(" sub-agent for this task.")))
+        || s.starts_with("Orca restarted. Resume the original unfinished user task")
+        || (s.starts_with("Look around: find what is waiting on your owner") && s.contains("end with NO_REPLY"))
+        || s.starts_with("Message from OpenBot teammate ")
+        || (s.starts_with("Continue this OpenBot conversation.") && s.contains("Previous conversation"))
         || s.starts_with("【Matrix】session title\nWrite a short title for a chat session.")
         || s.starts_with("Perform post-session reflection on this coding/assistant conversation segment")
         || s.starts_with("You are an impartial blind A/B judge ")
@@ -235,7 +298,7 @@ pub(crate) fn is_automated_prompt(s: &str) -> bool {
 }
 
 pub fn is_machine_noise(raw_or_unwrapped: &str) -> bool {
-    let s = raw_or_unwrapped.trim();
+    let s = strip_host_prompt(raw_or_unwrapped.trim());
     if s.is_empty() {
         return true;
     }
@@ -288,6 +351,7 @@ pub(crate) fn force_init_regexes() {
         &*T3_WRAP_RE,
         &*INLINE_MACHINE_XML_RE,
         &*SESSION_MESSAGE_RE,
+        &*ORCA_PREFIX,
         &*CODEX_MY_REQ_RE,
         &*IMAGE_TAG_RE,
         &*MACHINE_NOISE_HEAD_RE,
@@ -305,6 +369,14 @@ mod tests {
         assert_eq!(human_words("Content of urn:pi-bridge:context-digest/8:\n[END SYSTEM PROMPT]\n---\n这是为什么？"), "这是为什么？");
         assert_eq!(human_words("确认\n<session-message from=\"桌面版需求与设计只读复核\">\n</session-message>"), "确认");
         assert_eq!(human_words("【Matrix】session title\nWrite a short title for a chat session."), "");
+    }
+
+    #[test]
+    fn host_notifications_and_delegation_are_not_human_requests() {
+        let reminder = "[Orca: Item 1 is In progress but nothing is running for it: start the work, set Waiting with what wakes you, or set Needs you.]";
+        assert!(human_words(reminder).is_empty());
+        assert!(strip_transport(reminder).is_empty());
+        assert!(human_words("Act as the research sub-agent for this task.").is_empty());
     }
 
     #[test]

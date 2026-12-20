@@ -7,11 +7,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const HOST_LOG_PAGE: &str = "90 系统文件/自动化/订阅调用记录.md";
 pub(crate) const HOST_CLI_MAX_DEFAULT: usize = 30;
@@ -78,8 +78,14 @@ static LIST_BULLET_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\s*(?:[-*+]|\d+[
 static KNOWN_KEY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:sk-(?:ant-|proj-|or-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|xai-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,}|csk-[A-Za-z0-9]{20,}|fw_[A-Za-z0-9]{16,})").unwrap());
 static LABEL_KEY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)(?:api[_ -]?key|key|密钥|秘钥|口令|令牌)\s*[:=：]\s*["'`]?([A-Za-z0-9._~+/=-]{16,})["'`]?"#).unwrap());
 static LOCKED_MODELS: Lazy<Mutex<BTreeMap<String, String>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
-static CACHED_AUTO_CLI: Lazy<Mutex<Option<(String, String)>>> = Lazy::new(|| Mutex::new(None));
+static CACHED_AUTO_CLI: Mutex<Option<WorkingCli>> = Mutex::new(None);
 static PI_WORKING_MODEL: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+
+struct WorkingCli {
+    vault: PathBuf,
+    path: PathBuf,
+    at: Instant,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ApiSpec { name: String, url: String, default_model: String, style: String }
@@ -256,6 +262,50 @@ fn build_cli_env(keys: &BTreeMap<String, String>) -> Vec<(String, String)> {
     m.into_iter().collect()
 }
 
+// A CLI can fill either pipe before it exits. Drain both immediately, and bound
+// the wait for EOF too: a descendant can inherit the handles from its parent.
+fn read_pipe(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+fn wait_for_cli(mut child: Child, seconds: u64) -> Result<Output, String> {
+    let start = Instant::now();
+    let timeout = Duration::from_secs(seconds);
+    let stdout = read_pipe(child.stdout.take().expect("CLI stdout configured as piped"));
+    let stderr = read_pipe(child.stderr.take().expect("CLI stderr configured as piped"));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(if result.is_err() {
+                    format!("{UNKNOWN} CLI result unavailable")
+                } else {
+                    format!("{UNKNOWN} CLI timed out after {seconds}s")
+                });
+            }
+        }
+    };
+    let collect = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
+        rx.recv_timeout(timeout.saturating_sub(start.elapsed())).ok().and_then(Result::ok)
+            .ok_or_else(|| format!("{UNKNOWN} incomplete CLI output"))
+    };
+    Ok(Output { status, stdout: collect(stdout)?, stderr: collect(stderr)? })
+}
+
+fn probe_output(cmd: &mut Command) -> Option<Output> {
+    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    wait_for_cli(child, 10).ok()
+}
+
 fn probe_cli_binary(bin_path: &Path, keys: &BTreeMap<String, String>) -> String {
     if !bin_path.is_absolute() { return "relative".into(); }
     if !is_executable_file(bin_path) { return "not-exec".into(); }
@@ -265,9 +315,9 @@ fn probe_cli_binary(bin_path: &Path, keys: &BTreeMap<String, String>) -> String 
     let (env_p, mut last) = (build_cli_env(keys), format!("{kind}:exit1"));
     for tail in tails {
         let mut cmd = Command::new(bin_path);
-        cmd.args(&tail).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(&tail);
         for (k, v) in &env_p { cmd.env(k, v); }
-        let Ok(out) = cmd.output() else { return "network".into(); };
+        let Some(out) = probe_output(&mut cmd) else { return "network".into(); };
         let comb = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).to_lowercase();
         if ["not authenticated", "authentication required", "not logged in", "loggedin false", "\"loggedin\": false", "logged_in: false"].iter().any(|n| comb.contains(n)) {
             return format!("{kind}:unauth");
@@ -294,38 +344,6 @@ fn cli_denied(kind: &str, named: bool, keys: &BTreeMap<String, String>) -> Optio
     if kind == "path-agent" || (!matches!(kind, "grok" | "codex" | "claude" | "pi" | "antigravity")
         && !flag_enabled("LMEMORY_ALLOW_UNCONFINED", keys)) { return Some("unconfined"); }
     None
-}
-
-pub(crate) fn detect_writer_status(pinned: Option<&str>, keys: &BTreeMap<String, String>) -> (String, String) {
-    if let Some(pin) = pinned.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(res) = resolve_cli_binary(pin) { return (res.to_string_lossy().into(), gate_cli_probe(&probe_cli_binary(&res, keys), true, keys)); }
-        return (pin.into(), gate_cli_probe(&probe_cli_binary(&expand_tilde(pin), keys), true, keys));
-    }
-    let (mut first_e, mut first_r) = (String::new(), "unset".to_string());
-    for cand in detect_candidates().into_iter().filter(|c| is_executable_file(c)) {
-        let kind = cli_kind_and_probe(&cand.to_string_lossy()).0;
-        if kind == "path-agent" { continue; }
-        let g = match cli_denied(&kind, false, keys) {
-            Some(reason) => format!("{kind}:{reason}"),
-            None => gate_cli_probe(&probe_cli_binary(&cand, keys), false, keys),
-        };
-        if g.ends_with(":ok") { return (cand.to_string_lossy().into(), g); }
-        let is_g = g.ends_with(":unconfined") || g.ends_with(":reads-account");
-        let prev_g = first_r.ends_with(":unconfined") || first_r.ends_with(":reads-account");
-        if (is_g && !prev_g) || first_e.is_empty() { first_e = cand.to_string_lossy().into(); first_r = g; }
-    }
-    if first_e.is_empty() { (String::new(), "unset".into()) } else { (first_e, first_r) }
-}
-
-fn cached_logged_in_cli(keys: &BTreeMap<String, String>) -> String {
-    if let Ok(mut g) = CACHED_AUTO_CLI.lock() {
-        let (p, st) = g.get_or_insert_with(|| detect_writer_status(None, keys));
-        // A successful login probe is reusable, an authorization grant is not.
-        if gate_cli_probe(st, false, keys).ends_with(":ok") && is_executable_file(Path::new(p)) {
-            return p.clone();
-        }
-    }
-    String::new()
 }
 
 fn circuit_file() -> PathBuf { state_dir().join("cli-circuit.json") }
@@ -420,56 +438,106 @@ fn resolve_model_override(m_ov: Option<&str>, keys: &BTreeMap<String, String>) -
         .unwrap_or_default()
 }
 
-pub(crate) fn plan_channels(vault: Option<&Path>, cli_ov: Option<&str>, model_ov: Option<&str>) -> (Vec<(String, String)>, BTreeMap<String, String>, Vec<ApiSpec>) {
-    plan_channels_for_agent(vault, None, cli_ov, model_ov)
+enum Lane<'a> {
+    Api(&'a ApiSpec),
+    Cli(PathBuf),
 }
 
-pub(crate) fn plan_channels_for_agent(vault: Option<&Path>, agent_opt: Option<&str>, cli_ov: Option<&str>, model_ov: Option<&str>) -> (Vec<(String, String)>, BTreeMap<String, String>, Vec<ApiSpec>) {
-    if let Some(v) = vault { move_page_keys(v); }
-    let keys = collect_keys();
-    let pin = channel_pin(cli_ov, &keys);
-    let specs = api_specs_from_keys(&keys, pin);
-    let mut steps = Vec::new();
-    let cli_enabled = host_cli_on();
-    if let Some(name) = pin.filter(|s| !s.starts_with("api:")) {
-        if let Some(path) = pinned_cli(name, cli_enabled, &keys) { steps.push(("cli".into(), path)); }
-        return (steps, keys, specs);
+fn source_cli(agent: Option<&str>) -> Option<PathBuf> {
+    let name = match agent {
+        Some("pi") => "pi",
+        Some("codex") => "codex",
+        Some("antigravity") => return resolve_cli_binary("agy").or_else(|| resolve_cli_binary("antigravity")),
+        Some("claude-code" | "claude") => "claude",
+        Some("cursor") => "cursor-agent",
+        Some("opencode") => "opencode",
+        _ => return None,
+    };
+    resolve_cli_binary(name)
+}
+
+fn recent_failure(circuits: &BTreeMap<String, Value>, kind: &str) -> bool {
+    let now = now_epoch_secs();
+    circuits.get(kind).and_then(|v| v["failures"].as_array()).and_then(|a| a.last())
+        .and_then(Value::as_f64).is_some_and(|t| (0.0..CIRCUIT_WINDOW_SECS).contains(&(now - t)))
+}
+
+// Keep the API boundary fixed. A working CLI replaces only a recently failed
+// source in the first slot, and the source stays available as a fallback.
+fn preferred_clis(
+    mut source: Option<PathBuf>,
+    working: Option<&PathBuf>,
+    source_failed: bool,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut fallback = working.filter(|path| source.as_ref() != Some(*path)).cloned();
+    if source_failed && fallback.is_some() {
+        std::mem::swap(&mut source, &mut fallback);
     }
-    let auto_cli = pin.is_none() && cli_enabled;
-    let mut pushed = Vec::new();
-    if auto_cli {
-        let native = match agent_opt {
-            Some("pi") => "pi", Some("codex") => "codex", Some("antigravity") => "agy",
-            Some("claude-code" | "claude") => "claude", Some("cursor") => "cursor-agent",
-            Some("opencode") => "opencode", _ => "",
-        };
-        let source = resolve_cli_binary(native).or_else(|| {
-            if native == "agy" { resolve_cli_binary("antigravity") } else { None }
-        });
-        if let Some(bp) = source {
-            let bs = bp.to_string_lossy().into_owned();
-            if circuit_open_until(&bs) <= 0.0 && authorized_cli(&bs, false, &keys)
-                && gate_cli_probe(&probe_cli_binary(&bp, &keys), false, &keys).ends_with(":ok") {
-                steps.push(("cli".into(), bs.clone()));
-                pushed.push(bs);
+    (source, fallback)
+}
+
+// Probe a channel only when reached, rechecking permissions even on cache hits.
+fn model_lanes<'a>(
+    agent: Option<&str>,
+    pin: Option<&str>,
+    keys: &'a BTreeMap<String, String>,
+    specs: &'a [ApiSpec],
+    reuse_for: Option<&Path>,
+) -> impl Iterator<Item = Lane<'a>> + 'a {
+    let enabled = host_cli_on();
+    let mut lanes = Vec::new();
+    let mut working = None;
+    if let Some(name) = pin.filter(|name| !name.starts_with("api:")) {
+        if let Some(path) = pinned_cli(name, enabled, keys) {
+            lanes.push(Lane::Cli(PathBuf::from(path)));
+        }
+    } else if pin.is_none() && enabled {
+        let source = source_cli(agent);
+        let mut candidates = detect_candidates();
+        let circuits = load_circuit_json();
+        if let Some(scope) = reuse_for {
+            let cached = CACHED_AUTO_CLI.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cli) = cached.as_ref().filter(|cli| cli.vault == scope
+                && cli.at.elapsed().as_secs_f64() < CIRCUIT_WINDOW_SECS
+                && candidates.contains(&cli.path)
+                && is_executable_file(&cli.path)
+                && authorized_cli(&cli.path.to_string_lossy(), false, keys)
+                && !recent_failure(&circuits, &cli_kind_and_probe(&cli.path.to_string_lossy()).0))
+            {
+                working = Some(cli.path.clone());
             }
         }
+        candidates.retain(|p| Some(p) != source.as_ref() && Some(p) != working.as_ref());
+        let source_failed = source.as_ref().is_some_and(|p|
+            recent_failure(&circuits, &cli_kind_and_probe(&p.to_string_lossy()).0));
+        let (first, fallback) = preferred_clis(source, working.as_ref(), source_failed);
+        lanes.extend(first.map(Lane::Cli));
+        lanes.extend(specs.iter().map(Lane::Api));
+        lanes.extend(fallback.map(Lane::Cli));
+        lanes.extend(candidates.into_iter().map(Lane::Cli));
+    } else {
+        lanes.extend(specs.iter().map(Lane::Api));
     }
-    let mov = resolve_model_override(model_ov, &keys);
-    for s in &specs { steps.push((format!("api:{}", s.name), if mov.is_empty() { format!("flagship (default {})", s.default_model) } else { mov.clone() })); }
-    if auto_cli {
-        let cli = cached_logged_in_cli(&keys);
-        if !cli.is_empty() && circuit_open_until(&cli) <= 0.0 && !pushed.contains(&cli) { steps.push(("cli".into(), cli.clone())); pushed.push(cli); }
-        let mut sk: Vec<String> = pushed.iter().map(|p| cli_kind_and_probe(p).0).collect();
-        for cand in detect_candidates() {
-            if pushed.len() >= 3 { break; }
-            let cs = cand.to_string_lossy().into_owned(); let ck = cli_kind_and_probe(&cs).0;
-            if pushed.contains(&cs) || sk.contains(&ck) || circuit_open_until(&cs) > 0.0 || !authorized_cli(&cs, false, &keys) { continue; }
-            let pr = probe_cli_binary(&cand, &keys);
-            if pr != "path-agent" && gate_cli_probe(&pr, false, &keys).ends_with(":ok") { steps.push(("cli".into(), cs.clone())); pushed.push(cs); sk.push(ck); }
+    let auto = pin.is_none();
+    let mut tried = Vec::new();
+    lanes.into_iter().filter(move |lane| {
+        let Lane::Cli(path) = lane else { return true };
+        if !auto { return true; }
+        let cli = path.to_string_lossy();
+        let kind = cli_kind_and_probe(&cli).0;
+        if tried.len() >= 3 || tried.contains(&kind) || !is_executable_file(path)
+            || !authorized_cli(&cli, false, keys) || circuit_open_until(&cli) > 0.0 {
+            return false;
         }
-    }
-    (steps, keys, specs)
+        if working.as_ref() != Some(path) {
+            let status = probe_cli_binary(path, keys);
+            if !gate_cli_probe(&status, false, keys).ends_with(":ok") {
+                return false;
+            }
+        }
+        tried.push(kind);
+        true
+    })
 }
 
 fn authorized_cli(path: &str, named: bool, keys: &BTreeMap<String, String>) -> bool {
@@ -483,10 +551,15 @@ fn pinned_cli(name: &str, enabled: bool, keys: &BTreeMap<String, String>) -> Opt
 }
 
 pub fn has_model_lane(vault: Option<&Path>) -> (bool, String) {
-    match plan_channels(vault, None, None).0.first() {
+    if let Some(v) = vault { move_page_keys(v); }
+    let keys = collect_keys();
+    let pin = channel_pin(None, &keys);
+    let specs = api_specs_from_keys(&keys, pin);
+    let first = model_lanes(None, pin, &keys, &specs, None).next();
+    match first {
         None => (false, "none".into()),
-        Some((k, d)) if k == "cli" => (true, format!("cli {}", cli_kind_and_probe(d).0)),
-        Some((k, _)) => (true, k.clone()),
+        Some(Lane::Cli(path)) => (true, format!("cli {}", cli_kind_and_probe(&path.to_string_lossy()).0)),
+        Some(Lane::Api(spec)) => (true, format!("api:{}", spec.name)),
     }
 }
 
@@ -700,9 +773,9 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
         }
         *loaded = true;
         let mut cmd = Command::new(cli_path);
-        cmd.arg("--list-models").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.arg("--list-models");
         for (k, v) in build_cli_env(keys) { cmd.env(k, v); }
-        if let Some(o) = cmd.output().ok().filter(|o| o.status.success()) {
+        if let Some(o) = probe_output(&mut cmd).filter(|o| o.status.success()) {
             let avail = parse_pi_models_output(&String::from_utf8_lossy(&o.stdout));
             for fb in select_pi_fallback_models(primary, &avail, 2) {
                 if !attempts.contains(&fb) { attempts.push(fb); }
@@ -721,24 +794,25 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
         if let Err(e) = fs::write(&pf, prompt.as_bytes()) { let _ = fs::remove_dir_all(&tmp); return CliCallOutcome::Failed(format!("write prompt failed: {e}")); }
         let ((argv, on_stdin), started) = (build_cli_text_argv(cli_path, &pf, prompt, em), Local::now().format("%Y-%m-%dT%H:%M:%S").to_string());
         let mut cmd = Command::new(&argv[0]);
-        cmd.args(&argv[1..]).current_dir(&tmp).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(if on_stdin { Stdio::piped() } else { Stdio::null() });
-        for (k, v) in &env_p { cmd.env(k, v); }
-        let res = match cmd.spawn() {
-            Ok(mut ch) => {
-                let incomplete = on_stdin && !ch.stdin.take().is_some_and(|mut sin| sin.write_all(prompt.as_bytes()).is_ok());
-                let dl = std::time::Instant::now() + Duration::from_secs(tout);
-                let mut timed_out = false;
-                while matches!(ch.try_wait(), Ok(None)) {
-                    if std::time::Instant::now() >= dl { timed_out = true; let _ = ch.kill(); break; }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                match ch.wait_with_output() {
-                    Ok(_) if timed_out => Err(format!("{UNKNOWN} CLI timed out after {tout}s")),
-                    Ok(_) if incomplete => Err(format!("{UNKNOWN} incomplete CLI input")),
-                    Ok(o) => Ok((o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())),
-                    Err(_) => Err(format!("{UNKNOWN} CLI result unavailable")),
+        let input = if on_stdin {
+            match fs::File::open(&pf) {
+                Ok(file) => Stdio::from(file),
+                Err(_) => {
+                    let _ = fs::remove_dir_all(&tmp);
+                    return CliCallOutcome::Deferred("deferred: cannot open CLI input".into());
                 }
             }
+        } else {
+            Stdio::null()
+        };
+        cmd.args(&argv[1..]).current_dir(&tmp).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(input);
+        for (k, v) in &env_p { cmd.env(k, v); }
+        let res = match cmd.spawn() {
+            Ok(ch) => wait_for_cli(ch, tout).map(|o| (
+                o.status.success(),
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            )),
             Err(_) => {
                 let _ = fs::remove_dir_all(&tmp);
                 return CliCallOutcome::Deferred("deferred: CLI could not start".into());
@@ -791,19 +865,20 @@ pub fn complete(vault: Option<&Path>, prompt: &str, step: &str, cli_ov: Option<&
 
 pub fn complete_for_agent(vault: Option<&Path>, prompt: &str, step: &str, agent_opt: Option<&str>, cli_ov: Option<&str>, model_ov: Option<&str>) -> Result<String, String> {
     let prompt = crate::redact::redact_secrets_always(prompt);
-    let (steps, keys, specs) = plan_channels_for_agent(vault, agent_opt, cli_ov, model_ov);
-    let pinned = channel_pin(cli_ov, &keys).is_some();
-    if pinned && steps.is_empty() {
-        return Err("skipped: selected model channel is unavailable or disabled".into());
-    }
-    let smap: BTreeMap<String, ApiSpec> = specs.into_iter().map(|s| (format!("api:{}", s.name), s)).collect();
+    if let Some(v) = vault { move_page_keys(v); }
+    let keys = collect_keys();
+    let pin = channel_pin(cli_ov, &keys);
+    let specs = api_specs_from_keys(&keys, pin);
     let mov = resolve_model_override(model_ov, &keys);
     let (mut errors, mut deferred) = (Vec::new(), None);
-    // These jobs record one request per batch. A second provider cannot reconcile the first request.
-    let limit = if pinned || matches!(step, "answer_cards" | "skills")
-        || crate::config::env_flag_on("LMEMORY_NO_MODEL_FALLBACK", false) { 1 } else { steps.len() };
-    for (kind, detail) in steps.into_iter().take(limit) {
-        if let Some(spec) = smap.get(&kind) {
+    // Jobs with one request per batch cannot reconcile a fallback provider.
+    let allow_fallback = pin.is_none() && !matches!(step, "answer_cards" | "skills")
+        && !crate::config::env_flag_on("LMEMORY_NO_MODEL_FALLBACK", false);
+    let reuse_for = vault.filter(|_| allow_fallback && agent_opt.is_some())
+        .map(crate::config::vault_state_dir);
+    let lanes = model_lanes(agent_opt, pin, &keys, &specs, reuse_for.as_deref());
+    for lane in lanes.take(if allow_fallback { usize::MAX } else { 1 }) {
+        if let Lane::Api(spec) = lane {
             let Some(ak) = keys.get(&spec.name) else { continue; };
             let model = if !mov.is_empty() { mov.clone() } else {
                 let mut locked = LOCKED_MODELS.lock().unwrap_or_else(|e| e.into_inner());
@@ -812,11 +887,17 @@ pub fn complete_for_agent(vault: Option<&Path>, prompt: &str, step: &str, agent_
             match call_http_provider(spec, ak, &model, &prompt) {
                 Ok((txt, ti, to)) => { record_usage_log("api", &spec.name, &model, prompt.chars().count(), txt.chars().count(), ti, to); return Ok(txt); }
                 Err(e) if outcome_unknown(&e) => return Err(e),
-                Err(e) => errors.push(format!("{kind}: {}", e.chars().take(160).collect::<String>())),
+                Err(e) => errors.push(format!("api:{}: {}", spec.name, e.chars().take(160).collect::<String>())),
             }
-        } else if kind == "cli" {
-            match call_host_cli(vault, &detail, &prompt, step, &mov, &keys, pinned) {
-                CliCallOutcome::Ok(t) => return Ok(t),
+        } else if let Lane::Cli(path) = lane {
+            match call_host_cli(vault, &path.to_string_lossy(), &prompt, step, &mov, &keys, pin.is_some()) {
+                CliCallOutcome::Ok(t) => {
+                    if let Some(scope) = reuse_for {
+                        *CACHED_AUTO_CLI.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(WorkingCli { vault: scope, path, at: Instant::now() });
+                    }
+                    return Ok(t);
+                }
                 CliCallOutcome::Deferred(m) => deferred = Some(m),
                 CliCallOutcome::Failed(e) if outcome_unknown(&e) => return Err(e),
                 CliCallOutcome::Failed(e) => errors.push(format!("cli: {}", e.chars().take(160).collect::<String>())),
@@ -825,6 +906,7 @@ pub fn complete_for_agent(vault: Option<&Path>, prompt: &str, step: &str, agent_
     }
     if !errors.is_empty() { Err(format!("all model channels failed: {}", errors.join(" | "))) }
     else if let Some(d) = deferred { Err(d) }
+    else if pin.is_some() { Err("skipped: selected model channel is unavailable or disabled".into()) }
     else { Err(format!("skipped: no API key and no logged-in CLI; set a *_API_KEY or log in one of: {}", PATH_NAMES.join(", "))) }
 }
 
@@ -836,6 +918,31 @@ pub(crate) fn force_init_regexes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn large_cli_output_drains_before_waiting_for_exit() {
+        let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("CHANGELOG.md");
+        let child = Command::new("/bin/cat").stdin(fs::File::open(&input).unwrap())
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let output = wait_for_cli(child, 5).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, fs::read(input).unwrap());
+    }
+
+    #[test]
+    fn prefer_source_until_rejected_then_reuse_working_cli_once() {
+        let source = PathBuf::from("pi");
+        let working = PathBuf::from("agy");
+        let (first, fallback) = preferred_clis(Some(source.clone()), Some(&working), false);
+        assert_eq!(first.as_ref(), Some(&source));
+        assert_eq!(fallback.as_ref(), Some(&working));
+        let (first, fallback) = preferred_clis(Some(source.clone()), Some(&working), true);
+        assert_eq!(first.as_ref(), Some(&working));
+        assert_eq!(fallback.as_ref(), Some(&source));
+        assert_eq!(preferred_clis(Some(source.clone()), Some(&source), false), (Some(source.clone()), None));
+        assert_eq!(preferred_clis(Some(source.clone()), None, true), (Some(source), None));
+    }
 
     #[test]
     fn model_selector_is_exclusive_before_deduplication() {
