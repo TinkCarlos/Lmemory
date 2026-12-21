@@ -4,7 +4,7 @@
 
 [简体中文](README.zh.md) · [npm](https://www.npmjs.com/package/dsh-lmemory) · [Releases](https://github.com/TinkCarlos/Lmemory/releases) · [Benchmarks](#retrieval-benchmarks)
 
-![Lmemory logo beside a highlighted source line in an archive](docs/img/lmemory-hero.webp)
+![Lmemory logo beside a highlighted source line in an archive](https://raw.githubusercontent.com/TinkCarlos/Lmemory/6b3ca759ffeed54de661b0b4d7a7d421cd3e098c/docs/img/lmemory-hero.webp)
 
 **Give coding agents project memory they can cite.** Lmemory is an open-source, local MCP memory server for Codex, Claude Code, and Cursor. Pick up a project in a new session and ask what the team decided, why a fix worked, or which rule replaced an older one. Lmemory searches your Markdown vault and returns excerpts, source paths, and line numbers so the agent can check the original.
 
@@ -46,7 +46,7 @@ The demo builds a temporary sample vault. It exercises a lookup, a changed decis
 Run the pinned release demo from a shell.
 
 ```sh
-uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.4.2 lmemory demo --lang en
+uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.4.3 lmemory demo --lang en
 ```
 
 Intel Macs support full-text search out of the box starting with v2.4.2. Local embeddings and reranking require an x86_64 ONNX Runtime library. See the [installation guide](docs/INSTALL.md) for `ORT_DYLIB_PATH` setup.

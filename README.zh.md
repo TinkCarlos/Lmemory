@@ -2,7 +2,7 @@
 
 [English](README.md) · [npm](https://www.npmjs.com/package/dsh-lmemory) · [发布版本](https://github.com/TinkCarlos/Lmemory/releases) · [实测数据](#检索实测)
 
-![Lmemory 封面，档案卡片上的原文证据被高亮标出](docs/img/lmemory-hero.webp)
+![Lmemory 封面，档案卡片上的原文证据被高亮标出](https://raw.githubusercontent.com/TinkCarlos/Lmemory/6b3ca759ffeed54de661b0b4d7a7d421cd3e098c/docs/img/lmemory-hero.webp)
 
 **给编程 Agent 一份能追溯原文的项目记忆。** Lmemory 是面向 Codex、Claude Code、Cursor 的开源本地 MCP 记忆服务器。换个会话，也可以追问项目当时为什么这么定、哪个修复真正解决了问题、哪条规则后来被取代。Lmemory 从 Markdown 知识库里找回相关摘录、文件路径和原文行号，Agent 可以据此核对答案。
 
@@ -44,7 +44,7 @@ lmemory demo --lang zh
 也可以直接运行固定发布版的演示。
 
 ```sh
-uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.4.2 lmemory demo --lang zh
+uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.4.3 lmemory demo --lang zh
 ```
 
 从 v2.4.2 起，Intel Mac 安装后即可使用全文检索。本地向量检索和重排需要 x86_64 版 ONNX Runtime，`ORT_DYLIB_PATH` 的配置方法见[安装指南](docs/INSTALL.zh.md)。

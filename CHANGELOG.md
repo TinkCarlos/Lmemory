@@ -4,6 +4,12 @@
 
 Nothing yet.
 
+## 2.4.3 — 2026-12-21
+
+- Refresh the English and Chinese READMEs with npm installation, local MCP memory examples, and a shared cover image.
+- Present standalone Lmemory benchmark results with their test conditions.
+- Keep local design drafts outside the published source tree.
+
 ## 2.4.2 — 2026-12-20
 
 - **Intel Mac builds.** The x86_64 engine runs full-text search without ONNX Runtime and supports configured remote embeddings. For local embeddings and reranking, set `ORT_DYLIB_PATH` to the absolute path of a trusted x86_64 ONNX Runtime library (1.24 or later).
