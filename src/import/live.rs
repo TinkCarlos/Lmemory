@@ -453,7 +453,7 @@ fn process(v: &Path, j: &Job, receipt: &Path, reviewing: bool) -> Res<bool> {
         state["generation"] = json!(j.generation);
         state["started_at"] = json!(Utc::now().to_rfc3339());
         state["turns"] = json!(turns);
-        let (_, _, fail, rules, skills) = import_parsed_session(
+        let result = import_parsed_session(
             v,
             s,
             Some(&root),
@@ -463,7 +463,19 @@ fn process(v: &Path, j: &Job, receipt: &Path, reviewing: bool) -> Res<bool> {
             false,
             false,
             &mut progress,
-        )?;
+        );
+        if let (Err(error), Some(revision)) = (&result, &progress.received_revision) {
+            state["status"] = json!("received");
+            state["model_received"] = json!(true);
+            state["input_revision"] = json!(revision);
+            state["finished_at"] = json!(Utc::now().to_rfc3339());
+            write_verified(&result_path, state.to_string().as_bytes())?;
+            eprintln!("lmemory: response received without publication: {}", redact_secrets_always(error));
+            // If publication stopped a multi-day pass, recheck consent and the input
+            // snapshot on the next pass before attempting any of the remaining days.
+            return Ok(!progress.retry_after_receipt);
+        }
+        let (_, _, fail, rules, skills) = result?;
         state["rules"] = json!(rules);
         state["skills"] = json!(skills);
         state["status"] = json!(if progress.unknown {
@@ -514,6 +526,9 @@ pub(crate) fn status(v: &Path) -> Value {
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             {
+                Some(r) if r["status"] == "received" => {
+                    *counts.entry("received".into()).or_default() += 1
+                }
                 Some(r) if r["status"] == "unknown" => {
                     *counts.entry("unknown".into()).or_default() += 1
                 }
@@ -573,6 +588,16 @@ pub(crate) fn drain_stage(v: &Path, only: Option<&str>, reviewing: bool) -> Res<
             .map_err(|e| e.to_string())?
     };
     for p in paths {
+        if reviewing && p.extension().is_some_and(|s| s == "ack") {
+            let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                if let Err(e) = queue::restore_ack(v, id) {
+                    errors += 1;
+                    eprintln!("lmemory: cannot restore receipt {}: {e}", &id[..12]);
+                }
+            }
+            continue;
+        }
         if p.extension().is_none_or(|s| s != extension) {
             continue;
         }

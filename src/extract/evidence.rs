@@ -11,9 +11,32 @@ pub(super) fn turn_number<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usi
 
 static INDIRECT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-    r"(?ix)(?:例如|比如|举例|示例|假设|假如|引用|举个例子|原话是|待确认|是否|能否|可否|为什么|暂时|本轮|本次|这次|仅限今天|现在先|不要记住|别记住|无需记住|不用记住|取消这条|不再适用|只读.{0,12}(?:审查|审计|review)|你是.{0,16}(?:审查|审计|助手|代理|agent)|\[TIME\s+BUDGET\]|(?:^|\n)\s*(?:>|user:|assistant:|agent:|system:)|\b(?:for\s+example|example|hypothetical|suppose|just\s+this|this\s+time|do\s+not\s+remember|as\s+an?\s+(?:agent|reviewer)|read.only\s+(?:review|audit))\b)"
+    r"(?ix)(?:例如|比如|举例|示例|假设|假如|引用|举个例子|原话是|待确认|不要记住|别记住|无需记住|不用记住|取消这条|不再适用|只读.{0,12}(?:审查|审计|review)|你是.{0,16}(?:审查|审计|助手|代理|agent)|\[TIME\s+BUDGET\]|(?:^|\n)\s*(?:>|user:|assistant:|agent:|system:)|\b(?:for\s+example|example|hypothetical|suppose|just\s+this|this\s+time|do\s+not\s+remember|as\s+an?\s+(?:agent|reviewer)|read.only\s+(?:review|audit))\b)"
 ).unwrap()
 });
+static LOCAL_CONTEXT: Lazy<Regex> = Lazy::new(|| Regex::new(r"是否|能否|可否|为什么|暂时|本轮|本次|这次|仅限今天|现在先").unwrap());
+// A plan often mixes background facts with work delegated to the assistant.
+static PLAN_REQUEST: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?ix)^(?:
+        请|帮我|麻烦|先|只需|只要|只读|仅需|务必|不要|需要你|你要|你来|给我|把|按(?:照|你|上|原|这)|根据|
+        将.{1,48}(?:改成|改为|发给|发送)|
+        (?:please|can\s+you|could\s+you|would\s+you|help\s+me|run|send|commit|push|create|delete|write|check|update|fix)\b
+    )").unwrap()
+});
+static PLAN_ACTION: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^(?:提交|推送|执行|检查|修改|修复|整理|生成|创建|删除|运行|安装|发布到|升级到)").unwrap()
+});
+static STATE_PREDICATE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^(?:[\p{Han}A-Za-z0-9_-]{0,12}\s*(?:是|为)|已|共计|均已|完成了|成功了)").unwrap()
+});
+
+fn plan_request(s: &str) -> bool {
+    PLAN_REQUEST.is_match(s) || PLAN_ACTION.find(s).is_some_and(|verb| {
+        // A leading verb can also name a subject, as in “运行版本为 …”.
+        let tail = &s[verb.end()..];
+        !STATE_PREDICATE.is_match(tail) || tail.starts_with(['并', '到', '后', '前'])
+    })
+}
 static PROHIBITION: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^(?:严禁|禁止|不得|不可|不要直接|never\s+|must\s+not\s+)").unwrap());
 static STANDING: Lazy<Regex> = Lazy::new(|| {
@@ -40,18 +63,23 @@ pub(super) fn is_correction(category: &str) -> bool {
     matches!(category, "wrong_edit" | "bad_advice" | "missing_test")
 }
 
-fn unsupported_context(ask: &str) -> bool {
+fn unsupported_prompt(ask: &str) -> bool {
     is_non_guardrail_one_off_prompt(ask)
         || is_scheduled_sop_template_session(&[RawTurnRef { hm: "", ask, answer: "", actions: &[] }])
-        || ask.ends_with(['?', '？', '؟', '吗', '么'])
         || INDIRECT.is_match(&URL_TOKEN_RE.replace_all(ask, "<url>"))
         || SELF_CORR_RE.is_match(ask)
-        || MID_INTERROGATIVE_RE.is_match(ask)
-        || PURE_QUESTION_CUE_RE.is_match(ask)
         || ask.starts_with(['“', '「', '『', '"', '‘', '«'])
         || crate::redact::is_machine_noise(ask)
         || crate::import::has_no_capture_marker(ask)
         || crate::redact::contains_raw_secret(ask)
+}
+
+fn unsupported_context(ask: &str) -> bool {
+    unsupported_prompt(ask)
+        || ask.ends_with(['?', '？', '؟', '吗', '么'])
+        || LOCAL_CONTEXT.is_match(&URL_TOKEN_RE.replace_all(ask, "<url>"))
+        || MID_INTERROGATIVE_RE.is_match(ask)
+        || PURE_QUESTION_CUE_RE.is_match(ask)
 }
 
 // A reminder can name the remaining scope of a single edit. A correction can
@@ -150,6 +178,7 @@ pub(crate) fn bind_item(
     start: usize,
     end: usize,
     project: &str,
+    agent: &str,
 ) -> bool {
     let rule = it.kind == "guardrail";
     if end > turns.len()
@@ -173,7 +202,19 @@ pub(crate) fn bind_item(
             let category = automatic_rule_category(t.ask)?;
             return (value == verbatim(t.ask)).then_some((i, "user", category));
         }
-        let user = quoted_statement(t.ask, quote, anchor) && !unsupported_context(t.ask);
+        // Antigravity prepends /plan to the whole turn, including unrelated factual
+        // statements. Keep the original text for rules, skills and provenance.
+        let plan = t.ask.trim_start().strip_prefix("/plan")
+            .filter(|s| agent == "antigravity" && s.starts_with(char::is_whitespace));
+        let user = if let Some(body) = plan {
+            let body = body.trim_start();
+            !unsupported_prompt(body) && body.split(['\n', '。', '！', '!']).any(|sentence| {
+                let s = sentence.trim();
+                quoted_statement(s, quote, anchor) && !plan_request(s) && !s.contains(['?', '？', '؟']) && !unsupported_context(s)
+            })
+        } else {
+            quoted_statement(t.ask, quote, anchor) && !unsupported_context(t.ask)
+        };
         let assistant = it.kind == "fact" && quoted_statement(t.answer, quote, anchor);
         if user && assistant && it.source_role.is_empty() {
             return None;

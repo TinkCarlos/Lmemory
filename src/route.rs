@@ -286,7 +286,7 @@ pub fn run_status_route(vault: &Path) -> String {
     let live=crate::import::live::status(vault);
     if live["last_capture"].as_object().is_some_and(|x|!x.is_empty()) || live["queue"].as_object().is_some_and(|x|!x.is_empty()) {
         lines.push(format!("live_capture: {live}"));
-        if ["retry","invalid","unknown","skill_review"].iter().any(|k|live["queue"][*k].as_u64().unwrap_or(0)>0) {
+        if ["retry","invalid","unknown","received","skill_review"].iter().any(|k|live["queue"][*k].as_u64().unwrap_or(0)>0) {
             lines.push("host_action: Review live capture status. Do not replay unknown model requests.".into());
         }
     }

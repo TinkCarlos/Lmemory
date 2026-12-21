@@ -61,7 +61,7 @@ struct Review {
     protected_ordinals: usize,
 }
 
-fn bind_legacy(line: &str, turns: &[RawTurnRef<'_>], project: &str, report: &mut Review) -> String {
+fn bind_legacy(line: &str, turns: &[RawTurnRef<'_>], project: &str, agent: &str, report: &mut Review) -> String {
     let Some(caps) = ITEM_META_RE.captures(line) else {
         return line.into();
     };
@@ -87,7 +87,7 @@ fn bind_legacy(line: &str, turns: &[RawTurnRef<'_>], project: &str, report: &mut
     if matches!(
         claim.kind.as_str(),
         "decision" | "preference" | "fact" | "correction"
-    ) && bind_item(&mut claim, turns, 0, turns.len(), project)
+    ) && bind_item(&mut claim, turns, 0, turns.len(), project, agent)
         && claim.old_value == item["old"].as_str().unwrap_or_default()
         && claim.scope == item["scope"].as_str().unwrap_or("project")
     {
@@ -272,6 +272,7 @@ fn clean_page(
                 line,
                 &evidence,
                 meta.get("project").map_or("", String::as_str),
+                meta.get("agent").map_or("", String::as_str),
                 report,
             );
             pending |= unverified(line);

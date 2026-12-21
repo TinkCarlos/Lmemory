@@ -28,6 +28,16 @@ The `.receipt` file records `indexed_at` and, when applicable, `reflection_queue
 can use `capture drain`. Check the live receipt and the history job output separately. An unknown model
 outcome requires reconciliation before any replay. Local-only capture never enables a new model provider.
 
+A complete model response is recorded as `received` before publishing the excerpt. If publication fails,
+`capture status` reports `received` and `import --queue-status` lists the job under `unpublished`.
+The same input revision cannot trigger a second model call. A later capture with different evidence
+can be reviewed separately. The worker can repair a pending receipt on disk without contacting the
+provider. Check the final `complete` or `empty` status and the excerpt's `digest_turns` for coverage.
+
+Antigravity plan mode keeps the original `/plan` turn in the excerpt. A supported user statement
+can supply evidence for a memory item independently of a separate follow-up question. This does
+not relax the checks for creating rules or skills.
+
 With a writable local MCP, a model can submit a project procedure using `lmemory_reflect`. The compact
 schema accepts a `workflow` object. The full schema exposes the fields directly. Use the session from
 the current hook, an absolute project path, a short name and trigger, 2–12 steps, an optional list of

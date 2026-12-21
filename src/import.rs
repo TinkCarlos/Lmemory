@@ -1028,6 +1028,9 @@ struct ImportProgress {
     eligible: usize,
     unknown: bool,
     deferred: bool,
+    // Set only between a validated model response and its publication checkpoint.
+    received_revision: Option<String>,
+    retry_after_receipt: bool,
     queued_run: bool,
     review_offset: Option<usize>,
     candidates: usize,
@@ -1189,6 +1192,7 @@ fn append_checkpoint(latest:&str, rendered:&str,en:bool)->Result<String,String>{
 }
 
 fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSession, day: NaiveDate, dturns: &[RawTurn], existing: &ExistingPages, mode: DistillMode, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool, budget: &mut ImportProgress) -> Result<(usize, bool, bool, usize, usize), String> {
+    budget.received_revision = None;
     if dturns.is_empty() { return Ok((0, false, false, 0, 0)); }
     let policy_at_start=read_import_state()?;
     let local_evidence=live::restricted(vault,sess) || policy_at_start.local_only(&sess.agent);
@@ -1331,8 +1335,13 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
                 let generation=read_import_state()?.queue_id;
                 let lease = acquire_named_lock(&format!("history-{id}")).map_err(|e| e.to_string())?;
                 if live::restricted(vault,sess) || queue::uncertain(vault,&id)? {return Err("restricted or unresolved model request".into());}
-                queue::record(vault,&id,&generation,"running",budget)?;
-                request=Some((id,generation,lease));
+                let revision = queue::revision(sess, dturns);
+                if queue::received(vault, &id, &revision)? {
+                    budget.received_revision = Some(revision);
+                    // Skip this day, not the rest of a multi-day live session.
+                    return Ok((0, false, true, 0, 0));
+                }
+                let token = queue::record(vault,&id,&generation,"running",budget)?;
                 budget.unknown=false;
                 budget.deferred=false;
                 let existing_guardrails = crate::ops::active_guardrails_context_for_prompt(vault, &proot, 20);
@@ -1340,6 +1349,12 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
                     Ok(res) => {
                         budget.rejected_items += res.rejected_items;
                         budget.rejected_actions += res.rejected_actions;
+                        // A concurrent capture can replace the last reply while the model runs.
+                        // Acknowledge delivery before any fallible local writes, under the job lock.
+                        if res.failed_error.is_none() {
+                            budget.received_revision = Some(revision);
+                            queue::acknowledge(vault, &id, &generation, &token, budget)?;
+                        }
                         uncertain_turns.extend(res.review_turns.iter().map(|n| start + *n - 1));
                         uncertain_turns.sort_unstable();
                         uncertain_turns.dedup();
@@ -1370,6 +1385,7 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
                         if mode == DistillMode::LlmOrLocal { collect_local(&mut ext_guards, dc); }
                     }
                 }
+                request=Some((id,generation,lease));
             }
         } else if !dry_run && !skip_sop && mode == DistillMode::LocalOnly {
             collect_local(&mut ext_guards, dc);
@@ -1556,6 +1572,7 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
         let status=if budget.unknown {"unknown"} else if budget.deferred {"deferred"} else if dist_fail {"failed"}
             else if dist_now {"complete"} else {"empty"};
         queue::record(vault,&id,&generation,status,budget)?;
+        budget.received_revision = None;
     }
     if published>0 && !dry_run && !sess.nocapture && !is_excluded_eval_session(sess) {
         crate::assist::after_import(vault, &proot, &wpaths);
@@ -1697,13 +1714,26 @@ fn import_parsed_session(vault: &Path, sess: RawSession, cwd_hint: Option<&str>,
         }
     }
     let (mut pages_tot, mut dist_any, mut dist_fail_any, mut gw_tot, mut sk_tot) = (0usize, false, false, 0usize, 0usize);
-    for (day, dt) in by_day {
+    let mut unpublished = None;
+    let mut retryable_failure = false;
+    let mut days = by_day.into_iter().peekable();
+    while let Some((day, dt)) = days.next() {
+        budget.retry_after_receipt = retryable_failure || days.peek().is_some();
         let (pw, dn, df, gw, sk) = write_session_day_pages(vault, &folder, en, &sess, day, &dt, &existing, mode, cli_opt, model_opt, dry_run, budget)?;
+        if budget.received_revision.is_some() {
+            unpublished = budget.received_revision.take();
+        } else {
+            retryable_failure |= df;
+        }
         pages_tot += pw; dist_any |= dn; dist_fail_any |= df; gw_tot += gw; sk_tot += sk;
     }
     if !dry_run && (gw_tot > 0 || sk_tot > 0 || dist_any) {
         let mut con = crate::index::connect(&crate::index::cache_path(vault)).map_err(|e| e.to_string())?;
         crate::index::refresh_with_embed(vault, &mut con, false, sync_embed).map_err(|e| e.to_string())?;
+    }
+    if unpublished.is_some() && !budget.unknown && !retryable_failure {
+        budget.received_revision = unpublished;
+        return Err("model response already received, publication not confirmed".into());
     }
     Ok((pages_tot, dist_any, dist_fail_any, gw_tot, sk_tot))
 }

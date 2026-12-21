@@ -780,7 +780,7 @@ pub fn reflect_from_turns_llm(
                         } else {
                             normalize_llm_item(&mut it, project);
                         }
-                        if !evidence::bind_item(&mut it, turns, start_idx, idx, project) {
+                        if !evidence::bind_item(&mut it, turns, start_idx, idx, project, agent) {
                             rejected_items += 1;
                             continue;
                         }
@@ -1373,6 +1373,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plan_binds_only_supported_statements() {
+        let ask = "/plan Lmemory 2.5.2 已发布到 GitHub 和 npm。本轮只检查安装。主分支 CI 通过 14 项检查。能否重发未确认的请求？";
+        let turns = [RawTurnRef { hm: "13:27", ask, answer: "", actions: &[] }];
+        let mut item = MemoryItem { kind: "fact".into(), source_role: "user".into(), turn_idx: 1, ..Default::default() };
+        let statements: Vec<_> = ask.trim_start_matches("/plan ").split('。').collect();
+        for (i, part) in statements.into_iter().enumerate() {
+            item.value = part.into();
+            assert_eq!(evidence::bind_item(&mut item, &turns, 0, 1, "Lmemory", "antigravity"), i == 0 || i == 2);
+            assert!(!evidence::bind_item(&mut item, &turns, 0, 1, "Lmemory", "codex"));
+        }
+        for request in [
+            "请整理发布验收纪要。",
+            "按上次的方案发布到 npm。",
+            "修复模型已返回却没有写入回执的问题。",
+            "提交并推送代码。",
+        ] {
+            let plan = format!("/plan {request}");
+            let prompt = [RawTurnRef { ask: &plan, ..turns[0].clone() }];
+            item.value = request.into();
+            assert!(!evidence::bind_item(&mut item, &prompt, 0, 1, "Lmemory", "antigravity"));
+        }
+        let status = [RawTurnRef { ask: "/plan 运行版本为 2.5.2。提交为 96aa6a9。", ..turns[0].clone() }];
+        for value in ["运行版本为 2.5.2", "提交为 96aa6a9"] {
+            item.value = value.into();
+            assert!(evidence::bind_item(&mut item, &status, 0, 1, "Lmemory", "antigravity"));
+        }
+        item.kind = "guardrail".into();
+        item.value = ask.into();
+        assert!(!evidence::bind_item(&mut item, &turns, 0, 1, "Lmemory", "antigravity"));
+        for role in ["assistant", "user"] {
+            item.source_role = role.into();
+            item.kind = "fact".into();
+            item.value = "Lmemory 2.5.2 已发布".into();
+            assert!(!evidence::bind_item(&mut item, &turns, 0, 1, "Lmemory", "antigravity"));
+        }
+    }
+
+    #[test]
     fn local_fallback_filters_sql_commit_auth_and_slash_task_prompts_but_keeps_real_corrections() {
         let turns = [
             RawTurnRef {
@@ -1445,18 +1483,18 @@ mod tests {
         assert!(uncertain_rule(cue));
         assert!(!uncertain_rule(turns[6].ask));
         let mut item = items[1].clone();
-        assert!(!evidence::bind_item(&mut item, &turns, 0, 7, "Lmemory"));
-        assert!(evidence::bind_item(&mut item, &turns, 7, 9, "Lmemory"));
+        assert!(!evidence::bind_item(&mut item, &turns, 0, 7, "Lmemory", "codex"));
+        assert!(evidence::bind_item(&mut item, &turns, 7, 9, "Lmemory", "codex"));
         assert_eq!(item.value, turns[7].ask);
         assert_eq!(item.ts, turns[7].hm);
         item.source_role = "assistant".into();
-        assert!(!evidence::bind_item(&mut item, &turns, 7, 9, "Lmemory"));
+        assert!(!evidence::bind_item(&mut item, &turns, 7, 9, "Lmemory", "codex"));
         for (i,t) in turns.iter().take(6).enumerate() {
             assert!(!has_durable_evidence(t.ask));
             item.value = t.ask.into();
             item.turn_idx = i + 1;
             item.source_role.clear();
-            assert!(!evidence::bind_item(&mut item, &turns, 0, turns.len(), "Lmemory"));
+            assert!(!evidence::bind_item(&mut item, &turns, 0, turns.len(), "Lmemory", "codex"));
         }
     }
 
@@ -1498,7 +1536,7 @@ mod tests {
         };
         normalize_llm_item(&mut preference, "DemoRepo");
         assert_eq!(preference.kind, "preference");
-        assert!(evidence::bind_item(&mut preference, &turns, 0, turns.len(), "DemoRepo"));
+        assert!(evidence::bind_item(&mut preference, &turns, 0, turns.len(), "DemoRepo", "codex"));
         assert_eq!(preference.scope, "project");
 
         // LLM normalization: global preference & explicit global/long-term decision -> guardrail

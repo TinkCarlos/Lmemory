@@ -96,10 +96,15 @@ fn read_receipt(v: &Path, id: &str) -> Result<Value, String> {
             let r: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
             if !matches!(
                 r["status"].as_str(),
-                Some("running" | "unknown" | "complete" | "empty" | "covered" | "excluded" | "failed" | "deferred" | "changed")
+                Some("running" | "received" | "unknown" | "complete" | "empty" | "covered" | "excluded" | "failed" | "deferred" | "changed")
             ) || !r["generation"].is_string()
             {
                 return Err("invalid history receipt".into());
+            }
+            if r["status"] == "running" {
+                if let Some(ack) = pending_ack(v, id, &raw, &r)? {
+                    return Ok(ack);
+                }
             }
             Ok(r)
         }
@@ -108,8 +113,65 @@ fn read_receipt(v: &Path, id: &str) -> Result<Value, String> {
     }
 }
 
+// Only the exact pre-call receipt can be completed by a fallback acknowledgment.
+// Keep no prompt, model output or authorization data in the live queue.
+fn ack_path(v: &Path, id: &str) -> PathBuf {
+    vault_state_dir(v).join("live").join(format!("{id}.ack"))
+}
+
+fn pending_ack(v: &Path, id: &str, raw: &[u8], running: &Value) -> Result<Option<Value>, String> {
+    let bytes = match fs::read(ack_path(v, id)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let ack: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if running["status"] != "running" || ack["token"] != sha256_hex(raw) {
+        return Ok(None);
+    }
+    if !ack["at"].is_string() || !ack["revision"].as_str().is_some_and(|r|
+        r.len() == 64 && r.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err("invalid pending acknowledgement".into());
+    }
+    let mut row = running.clone();
+    row["status"] = json!("received");
+    row["model_received"] = json!(true);
+    row["input_revision"] = ack["revision"].clone();
+    row["at"] = ack["at"].clone();
+    row["new_items"] = json!(0);
+    if row["review_state"] == "running" { row["review_state"] = json!("received"); }
+    Ok(Some(row))
+}
+
+pub(super) fn restore_ack(v: &Path, id: &str) -> Result<(), String> {
+    let Some(_import) = try_acquire_named_lock("import").map_err(|e| e.to_string())? else { return Ok(()) };
+    let Some(_job) = try_acquire_named_lock(&format!("history-{id}")).map_err(|e| e.to_string())? else { return Ok(()) };
+    let path = receipt(v, id);
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    let row = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if let Some(ack) = pending_ack(v, id, &bytes, &row)? {
+        write_verified(&path, ack.to_string().as_bytes())?;
+    }
+    fs::remove_file(ack_path(v,id)).map_err(|e| e.to_string())
+}
+
+pub(super) fn acknowledge(v: &Path, id: &str, generation: &str, token: &str, stats: &ImportProgress) -> Result<(), String> {
+    if let Err(error) = record(v, id, generation, "received", stats) {
+        let ack = json!({"token":token,"revision":stats.received_revision,"at":Utc::now().to_rfc3339()});
+        write_verified(&ack_path(v,id), ack.to_string().as_bytes())?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub(super) fn uncertain(v: &Path, id: &str) -> Result<bool, String> {
     Ok(matches!(read_receipt(v, id)?["status"].as_str(), Some("running" | "unknown")))
+}
+
+pub(super) fn received(v: &Path, id: &str, revision: &str) -> Result<bool, String> {
+    let row = read_receipt(v, id)?;
+    Ok(row["status"] == "received" && row["input_revision"].as_str().is_none_or(|r| r == revision))
 }
 
 // A process killed during a model call leaves a running receipt. Only a live
@@ -130,11 +192,14 @@ fn active(id: &str) -> Result<bool, String> {
 
 fn status(v: &Path, job: &Job, generation: &str) -> Result<String, String> {
     let row = read_receipt(v, &job.id)?;
-    if row["status"] == "running" && active(&job.id)? {
+    if matches!(row["status"].as_str(), Some("running" | "received")) && active(&job.id)? {
         return Ok("running".into());
     }
     if matches!(row["status"].as_str(), Some("running" | "unknown")) {
         return Ok("unknown".into());
+    }
+    if row["status"] == "received" && row["input_revision"].as_str().is_none_or(|r| r == job.revision) {
+        return Ok("received".into());
     }
     if row["generation"] != generation {
         return Ok("pending".into());
@@ -145,10 +210,18 @@ fn status(v: &Path, job: &Job, generation: &str) -> Result<String, String> {
     Ok(row["status"].as_str().unwrap_or("pending").into())
 }
 
-pub(super) fn record(v: &Path, id: &str, generation: &str, state: &str, stats: &ImportProgress) -> Result<(), String> {
+pub(super) fn record(v: &Path, id: &str, generation: &str, state: &str, stats: &ImportProgress) -> Result<String, String> {
     let mut row = json!({"generation":generation,"status":state,"at":Utc::now().to_rfc3339(),
         "review_offset":stats.review_offset,"new_items":stats.new_items,"review_candidates":stats.candidates,
         "conflicts":stats.conflicts,"rejected_items":stats.rejected_items,"rejected_actions":stats.rejected_actions});
+    if let Some(revision) = &stats.received_revision {
+        row["model_received"] = json!(true);
+        row["input_revision"] = json!(revision);
+    }
+    if state == "received" {
+        // Candidates are not committed items.
+        row["new_items"] = json!(0);
+    }
     if stats.review_offset.is_some() {
         row["review_state"] = json!(state);
     } else {
@@ -159,7 +232,9 @@ pub(super) fn record(v: &Path, id: &str, generation: &str, state: &str, stats: &
             row["review_offset"] = prev["review_offset"].clone();
         }
     }
-    write_verified(&receipt(v, id), row.to_string().as_bytes())
+    let bytes = row.to_string();
+    write_verified(&receipt(v, id), bytes.as_bytes())?;
+    Ok(sha256_hex(bytes.as_bytes()))
 }
 
 fn process(
@@ -230,6 +305,8 @@ fn process(
     )?;
     Ok(if progress.unknown {
         "unknown"
+    } else if progress.received_revision.is_some() && failed {
+        "received"
     } else if progress.deferred {
         "deferred"
     } else if failed || progress.preserved > 0 {
@@ -270,6 +347,7 @@ pub(super) fn confirm_unexecuted(v: &Path, id: &str, revision: &str, dry: bool) 
 fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
     let st = read_import_state()?;
     let mut unresolved_rows = Vec::new();
+    let mut unpublished = Vec::new();
     if op == "--queue-status" {
         // Live captures and prior queue generations share the same uncertainty barrier.
         let folder = vault_state_dir(v).join("history-receipts");
@@ -277,7 +355,10 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
             for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
                 let path = entry.map_err(|e| e.to_string())?.path();
                 if let Some(id) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".json")) {
-                    if uncertain(v, id)? && !active(id)? {
+                    let row = read_receipt(v, id)?;
+                    if row["status"] == "received" && !active(id)? {
+                        unpublished.push(json!({"job":id,"at":row["at"]}));
+                    } else if matches!(row["status"].as_str(), Some("running" | "unknown")) && !active(id)? {
                         unresolved_rows.push(unresolved(v, id)?);
                     }
                 }
@@ -285,7 +366,7 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
         }
     }
     if !st.allows_model() || !st.applies_to(v) || st.queue_id.is_empty() {
-        return Ok(json!({"import":"off","pending":0,"unknown":unresolved_rows.len(),"unresolved":unresolved_rows}));
+        return Ok(json!({"import":"off","pending":0,"unknown":unresolved_rows.len(),"unresolved":unresolved_rows,"unpublished":unpublished}));
     }
     let plan: Plan = serde_json::from_slice(&fs::read(manifest(v, &st.queue_id)).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -358,7 +439,9 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("history {} {}: {}", j.agent, &j.id[..12], redact_secrets_always(&e));
-                    if stats.sessions > 0 {
+                    if stats.received_revision.is_some() {
+                        "received"
+                    } else if stats.sessions > 0 {
                         "unknown"
                     } else {
                         "failed"
@@ -383,7 +466,7 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
         if state == "unknown" && !unresolved_rows.iter().any(|r| r["job"] == j.id) {
             unresolved_rows.push(unresolved(v, &j.id)?);
         }
-        if matches!(state.as_str(), "failed" | "changed") {
+        if matches!(state.as_str(), "failed" | "changed" | "received") {
             failed += 1;
         }
         *counts.entry(j.agent.clone()).or_default().entry(state).or_default() += 1;
@@ -393,8 +476,8 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
         write_verified(&finished(v), st.queue_id.as_bytes())?;
     }
     Ok(
-        json!({"import":if dry {"dry-run"} else if unknown+failed>0 {"partial"} else if running>0 {"running"} else if pending>0 {"queued"} else {"done"},
-        "total":plan.jobs.len(),"pending":pending,"running":running,"unknown":unknown,"unresolved":unresolved_rows,"failed":failed,"channels":counts}),
+        json!({"import":if dry {"dry-run"} else if unknown+failed>0 || !unpublished.is_empty() {"partial"} else if running>0 {"running"} else if pending>0 {"queued"} else {"done"},
+        "total":plan.jobs.len(),"pending":pending,"running":running,"unknown":unknown,"unresolved":unresolved_rows,"unpublished":unpublished,"failed":failed,"channels":counts}),
     )
 }
 
@@ -409,4 +492,27 @@ pub(super) fn command(v: &Path, op: &str, dry: bool, summary: &mut Value) -> i32
             1
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn acknowledged_input_is_not_an_ambiguous_send() {
+    let _lock = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env = crate::tests::TestEnvGuard::new();
+    let root = std::env::temp_dir().join(format!("lmemory-receipt-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    env.set("LMEMORY_STATE_DIR", &root);
+    let id = sha256_hex(root.as_os_str().as_encoded_bytes());
+    let mut stats = ImportProgress::default();
+    let token = record(&root, &id, "", "running", &stats).unwrap();
+    assert!(uncertain(&root, &id).unwrap());
+    let revision = sha256_hex(token.as_bytes());
+    stats.received_revision = Some(revision.clone());
+    acknowledge(&root, &id, "", &token, &stats).unwrap();
+    assert!(received(&root, &id, &revision).unwrap());
+    assert!(!uncertain(&root, &id).unwrap());
+    assert!(confirm_unexecuted(&root, &id, unresolved(&root, &id).unwrap()["revision"].as_str().unwrap(), true).is_err());
+    record(&root, &id, "", "empty", &stats).unwrap();
+    assert!(!received(&root, &id, &revision).unwrap());
+    fs::remove_dir_all(&root).unwrap();
 }

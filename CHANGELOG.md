@@ -4,6 +4,12 @@
 
 Nothing yet.
 
+## 2.5.3 — 2026-12-21
+
+- Record a validated model response before publishing the local excerpt. A failed write leaves a `received` receipt and the same input revision is protected against duplicate calls. Use `capture status` and `import --queue-status` to identify unpublished results.
+- Recover pending receipt writes locally when storage becomes writable. Keep uncertain requests separate from confirmed responses.
+- Preserve supported project facts in Antigravity plan-mode turns that also include questions or temporary instructions. Keep the original evidence and the existing checks for rules and skills.
+
 ## 2.5.2 — 2026-12-21
 
 - Protect foreground requests, background capture and reflection during shared MCP maintenance on macOS. An idle check and a 30-second pause now happen together.
