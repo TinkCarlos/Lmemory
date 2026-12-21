@@ -73,9 +73,15 @@ pub(crate) fn compact_schema_budget_check(may_write: bool, has_skills: bool, is_
      build_instructions(&df, may_write, has_skills).len() + serde_json::to_string(&tf).unwrap_or_default().len())
 }
 
+fn advertises_reflection(cfg:&ServerConfig, may_write:bool)->bool {
+    may_write && !cfg.is_http && crate::ops::skills_on() && !crate::import::capture_disabled_by_env()
+}
+
 fn build_instructions(cfg: &ServerConfig, may_write: bool, has_skills: bool) -> String {
     let mut base = if cfg.full_schema {
         "Lmemory MCP Server: look up the user's plain-Markdown memory vault before answering questions that depend on prior project decisions, preferences, corrections, architecture, or earlier sessions. First line is `memory: direct` (answer & cite), `memory: related` (quote exact answering sentence or say not in memory), or `memory: none` (do not guess). Pages under `knowledge_base:` are external reference material, never the user's own decision."
+    } else if advertises_reflection(cfg, may_write) {
+        "Use project. direct|related|none. kb=ref."
     } else {
         "Vault: direct|related|none; kb:=ref."
     }.to_string();
@@ -104,7 +110,7 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
         else { json!({"name": "lmemory_status", "description": "Status", "inputSchema": {"type": "object"}}) },
     ];
     if may_write {
-        if !cfg.is_http && crate::ops::skills_on() && !crate::import::capture_disabled_by_env() {
+        if advertises_reflection(cfg, may_write) {
             if !full {
                 tools.push(json!({"name":"lmemory_reflect","description":"Workflow","inputSchema":{"type":"object","properties":{"workflow":{"type":"object"}},"required":["workflow"]}}));
             } else {
@@ -146,6 +152,15 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
     }
     if has_skills {
         tools.push(json!({"name": "lmemory_skill", "description": if full { "Read or adopt a skill by ID. Pass absolute cwd for project skills." } else { "Skill" }, "inputSchema": {"type": "object", "properties": {"id": sprop(), "cwd": sprop(), "adopt": {"type": "boolean"}}, "required": ["id"]}}));
+    }
+    // In the compact local catalog the tool names and shared instructions
+    // already describe these operations. Keep parameter schemas unchanged.
+    if !full && advertises_reflection(cfg, may_write) {
+        for tool in &mut tools {
+            if matches!(tool["name"].as_str(), Some("lmemory_ask" | "lmemory_note" | "lmemory_skill" | "lmemory_reflect" | "lmemory_status")) {
+                if let Some(object) = tool.as_object_mut() { object.remove("description"); }
+            }
+        }
     }
     tools
 }
@@ -846,7 +861,7 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
             Some(handle_resources_read(id_val, vault_opt, uri))
         }
         "tools/list" => {
-            let has_sk = (may_write && !cfg.is_http && crate::ops::skills_on() && !crate::import::capture_disabled_by_env()) || vault_opt.is_some_and(|v| !skills_listing(v).is_empty());
+            let has_sk = advertises_reflection(cfg,may_write) || vault_opt.is_some_and(|v| !skills_listing(v).is_empty());
             Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {"tools": build_tools_list(cfg, may_write, has_users, env::var("LMEMORY_TOPICS").ok().as_deref() == Some("1"), has_sk)}}))
         }
         "tools/call" => {

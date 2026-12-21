@@ -46,7 +46,7 @@ The demo builds a temporary sample vault. It exercises a lookup, a changed decis
 Run the pinned release demo from a shell.
 
 ```sh
-uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.5.0 lmemory demo --lang en
+uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.5.1 lmemory demo --lang en
 ```
 
 Intel Macs support full-text search out of the box starting with v2.4.2. Local embeddings and reranking require an x86_64 ONNX Runtime library. See the [installation guide](docs/INSTALL.md) for `ORT_DYLIB_PATH` setup.

@@ -4,6 +4,11 @@
 
 Nothing yet.
 
+## 2.5.1 — 2026-12-21
+
+- Fit the writable MCP catalog within the 1,500-byte compact budget for both tight and spaced JSON. Keep every operation and its parameter schema, with full descriptions available in full mode.
+- Include the capture, reflection and retrieval changes from the 2.5.0 release candidate.
+
 ## 2.5.0 — 2026-12-21
 
 - Capture eligible completed turns from Codex, Antigravity and opt-in OpenCode 2.x. A per-session queue publishes local evidence before background reflection. Check pending jobs with `lmemory capture status`.
