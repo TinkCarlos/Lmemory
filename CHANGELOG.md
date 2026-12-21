@@ -123,7 +123,7 @@ Lmemory ranks evidence more accurately in Chinese and English. A partly matching
 ## Lmemory source baseline — 2026-11-19
 
 - Rebranded the CLI, Python and JavaScript packages, MCP names, installers and documentation to Lmemory. Tink maintains this fork.
-- Reduced regular-expression work when indexing paragraph evidence. The [public benchmark](README.md#cold-lookup-comparison) measures first-query wait on the same synthetic vault.
+- Reduced regular-expression work when indexing paragraph evidence. The [public benchmark](https://github.com/TinkCarlos/Lmemory/blob/bcb47dc/README.md#cold-lookup-comparison) measures first-query wait on the same synthetic vault.
 
 ## Upstream KRouter history
 

@@ -1,6 +1,6 @@
 # Lmemory
 
-[English](README.md) · [npm](https://www.npmjs.com/package/dsh-lmemory) · [发布版本](https://github.com/TinkCarlos/Lmemory/releases) · [实测数据](#相比-krouter-改了什么)
+[English](README.md) · [npm](https://www.npmjs.com/package/dsh-lmemory) · [发布版本](https://github.com/TinkCarlos/Lmemory/releases) · [实测数据](#检索实测)
 
 ![Lmemory 封面，档案卡片上的原文证据被高亮标出](docs/img/lmemory-hero.webp)
 
@@ -20,11 +20,11 @@ npx dsh-lmemory@latest
 
 | 结果 | 测试条件 |
 | --- | --- |
-| **首问耗时缩短 20.7%** | 同一份 1,801 页知识库，与本机 KRouter 做六轮空缓存对照。含索引重建的首问中位数从 7.334 秒降到 5.818 秒。 |
-| **3,090 对检索回执一致** | 1,030 道题分别回放三轮，去掉观测时间戳后两版回执逐字一致。两版均在 1,014 道跨项目题中找回了 1,012 道题的原会话和日期。 |
+| **查询中位数 2.56–2.96 毫秒** | 在测试 Mac 上运行三轮热缓存测试，每轮执行 120 次 stdio MCP 查询。 |
+| **24/24 道题首位命中** | 在基于虚构发布手册的 24 道公开合成题上，Lmemory 每次都将预期来源排在首位。 |
 | **证据载荷少 79.9%** | 在 24 道公开合成题上，同一批来源全文需要 72,864 token，MCP 回执用 14,644 token。这个数字衡量发送给 Agent 的证据载荷。 |
 
-[查看测试方法、评分口径和复现命令](#相比-krouter-改了什么)
+[查看测试方法、评分口径和复现命令](#检索实测)
 
 ### 运行命令行演示
 
@@ -108,22 +108,7 @@ Lmemory 安装器支持从 Codex、Claude Code 等客户端本地导入历史。
 
 证据不足时，检索可返回 `none`。只有相关材料时，可返回 `related`，Agent 可以顺着回执核对原文。查看[检索回执示例](docs/OVERVIEW.zh.md)和[基准测试](docs/BENCHMARK.md)。
 
-## 相比 KRouter 改了什么
-
-Lmemory 在重建索引时对每个段落只做一次文本规范化，供分词和证据打标签共用。同一次重建中，重复出现的段落会复用处理结果。日期、时长、频率等数字证据也减少了正则扫描。按日期检索历史对话时，可以识别 KRouter 和 Lmemory 导入的会话摘录。
-
-### 本地 Codex 知识库对比
-
-两个版本在同一台 Mac 上使用 Python 3.12.13，读取同一份 **1,801 页 Markdown** 的知识库快照。基线是此前日常使用、已包含早期优化的 KRouter 本机版。每轮使用独立空缓存，计时从发出第一条 stdio MCP 查询开始，到完成索引重建并返回回执为止。两版交替先运行。
-
-| 指标 | 本机 KRouter | Lmemory |
-| --- | ---: | ---: |
-| 含索引重建的首问耗时中位数，共 6 轮 | 7.334 秒 | **5.818 秒** |
-| 跨项目题命中原会话和日期 | 1,012 / 1,014 | 1,012 / 1,014 |
-| 跨项目题完整覆盖全部预期事实 | 1,012 / 1,014 | 1,012 / 1,014 |
-| 跨项目来源中可核对的事实 | 1,958 / 1,962 | 1,958 / 1,962 |
-
-Lmemory **六轮都更快**，首问中位数缩短 **20.7%**。另外用同一批 **1,030 道题**复测三轮，去掉观测时间戳后，**3,090 对检索回执逐字一致**。以上结果衡量本机安装版的检索和来源证据。本仓库公开汇总结果和索引优化代码，公开版从库内笔记和已导入的摘录取证。
+## 检索实测
 
 ### 热缓存召回与 token 节省
 
@@ -140,34 +125,6 @@ Lmemory **六轮都更快**，首问中位数缩短 **20.7%**。另外用同一�
 uv run --no-project --with tiktoken==0.14.0 python bench/scale/context_budget.py
 ```
 
-### 空缓存首问对比
-
-这是使用 `lmemory-bench-20261119` 标签对应版本进行的较早一轮对比。
-
-三个版本在同一台 Apple M5、同一套 Python 3.12.13 上，使用相同的 **10,017 页 Markdown**（10,000 页生成内容加公开模板）。每次从空缓存发出第一道 stdio MCP 查询，共测六轮，交替反转执行顺序。
-
-| 版本 | 首问耗时中位数 | 段落证据 |
-| --- | ---: | --- |
-| [KRouter v2.1.2](https://github.com/398894496-arch/KRouter/releases/tag/v2.1.2) | 6.681 秒 | 基准 |
-| [上游 KRouter `673007d`](https://github.com/398894496-arch/KRouter/commit/673007d) | 7.482 秒 | 逐项一致 |
-| **Lmemory** | **6.159 秒** | 逐项一致 |
-
-在这批样本里，Lmemory 的首问中位数比衍生基线低 **17.7%**，比正式发布版低 **7.8%**。每轮比较首问和 36 道公开检索题，去除时间戳和安装路径的差异后，每组对比的 **222/222 份回执逐字一致**。和 v2.1.2 对照时有五轮更快，和固定上游提交对照时六轮都更快。这组数字衡量的是合成库检索，模型作答和其他资料库的表现可能不同。
-
-### 复现对比
-
-在 Lmemory 仓库目录执行以下命令。`lmemory-bench-20261119` 标签指向本次实测的版本。
-
-```sh
-git clone https://github.com/398894496-arch/KRouter.git ../krouter-upstream
-git -C ../krouter-upstream worktree add --detach ../krouter-v2.1.2 v2.1.2
-git -C ../krouter-upstream worktree add --detach ../krouter-673007d 673007d
-git worktree add --detach ../lmemory-bench lmemory-bench-20261119
-python3 ../lmemory-bench/bench/scale/cold_rebuild.py ../krouter-v2.1.2 ../krouter-673007d ../lmemory-bench --rounds 6
-```
-
-脚本自行生成笔记并使用隔离缓存，输出首问耗时、检索回执和段落证据是否一致。
-
 ## 项目文档
 
 <a name="能接哪些应用"></a>
@@ -181,7 +138,7 @@ python3 ../lmemory-bench/bench/scale/cold_rebuild.py ../krouter-v2.1.2 ../kroute
 <a name="用数字说话"></a>
 <a name="自己复现"></a>
 
-- 查看[本地 Codex 知识库对比](#本地-codex-知识库对比)和[可复现的合成库基准](#空缓存首问对比)。
+- 查看[可复现的 MCP 检索实测](#检索实测)，了解查询耗时和证据载荷。
 
 ## 致谢与许可证
 

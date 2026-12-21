@@ -20,5 +20,6 @@ dist/
 dist-release/
 /target/
 /.closed-loop/
+/.talking-us/
 /.cache/
 /reports/

@@ -2,7 +2,7 @@
 
 <!-- mcp-name: io.github.tinkcarlos/lmemory -->
 
-[简体中文](README.zh.md) · [npm](https://www.npmjs.com/package/dsh-lmemory) · [Releases](https://github.com/TinkCarlos/Lmemory/releases) · [Benchmarks](#what-changed-from-krouter)
+[简体中文](README.zh.md) · [npm](https://www.npmjs.com/package/dsh-lmemory) · [Releases](https://github.com/TinkCarlos/Lmemory/releases) · [Benchmarks](#retrieval-benchmarks)
 
 ![Lmemory logo beside a highlighted source line in an archive](docs/img/lmemory-hero.webp)
 
@@ -22,11 +22,11 @@ You can also download the [macOS and Linux installer](https://github.com/TinkCar
 
 | Result | Test |
 | --- | --- |
-| **20.7% shorter first lookup** | From 7.334 s to 5.818 s, including index rebuild, over six cold rounds against the local KRouter baseline on the same 1,801-page vault. |
-| **3,090 matching retrieval receipts** | Three replays of 1,030 questions produced the same receipts on both builds after removing observation timestamps. Both recovered the original session and date for 1,012 of 1,014 cross-project questions. |
+| **2.56–2.96 ms median lookup** | Three warm runs of 120 stdio MCP lookups each on the test Mac. |
+| **24/24 first-source hits** | Lmemory ranked the expected source first for all 24 public synthetic questions about fictional runbooks. |
 | **79.9% smaller evidence payload** | On 24 public synthetic questions, MCP receipts used 14,644 tokens versus 72,864 for the full text of the same retrieved notes. This measures evidence sent to the agent. |
 
-[Benchmark setup, scoring and reproduction](#what-changed-from-krouter)
+[Benchmark setup, scoring and reproduction](#retrieval-benchmarks)
 
 ### Try the CLI demo
 
@@ -110,22 +110,7 @@ The Lmemory installer offers local history import for Codex, Claude Code, and ot
 
 A lookup can return `none` when it lacks evidence, or `related` when it finds material that may help. A receipt gives the agent a way to check what the vault supports. See the [example receipt](docs/OVERVIEW.md) and [benchmark results](docs/BENCHMARK.md).
 
-## What changed from KRouter
-
-Lmemory normalizes each paragraph once for tokenization and evidence tagging. It reuses results for repeated paragraphs within the same rebuild and reduces regular-expression work for dates, durations, frequencies, and other numeric evidence. Dated recall recognizes session excerpts imported by both KRouter and Lmemory.
-
-### Local Codex vault comparison
-
-Both versions used the same frozen vault of **1,801 Markdown pages** with Python 3.12.13 on the same Mac. The baseline was the previously installed local KRouter build, which already included earlier optimizations. Each cold round started with a separate empty cache, timed the first stdio MCP lookup through the completed index rebuild, and alternated the order of the two builds between rounds.
-
-| Metric | Local KRouter | Lmemory |
-| --- | ---: | ---: |
-| Median first lookup with a rebuilt index, 6 rounds | 7.334 s | **5.818 s** |
-| Cross-project questions that found the original session and date | 1,012 / 1,014 | 1,012 / 1,014 |
-| Cross-project questions with all expected facts covered | 1,012 / 1,014 | 1,012 / 1,014 |
-| Verifiable facts in cross-project sources | 1,958 / 1,962 | 1,958 / 1,962 |
-
-Lmemory was faster in **all six cold rounds** and reduced the median by **20.7%**. In a separate three-round replay of the same **1,030 questions**, all **3,090 pairs of retrieval receipts** matched after removing observation timestamps. The comparison covers retrieval and source evidence in the local installation. This repository publishes the aggregate results and the indexed retrieval improvements. The public lookup uses saved vault notes and imported excerpts as evidence.
+## Retrieval benchmarks
 
 ### Warm recall and context tokens
 
@@ -142,34 +127,6 @@ That is **79.9% fewer context tokens** in this workload. This counts the compare
 uv run --no-project --with tiktoken==0.14.0 python bench/scale/context_budget.py
 ```
 
-### Cold lookup comparison
-
-This earlier comparison uses the Lmemory build pinned by `lmemory-bench-20261119`.
-
-Each checkout used the same 10,017 Markdown pages (10,000 generated pages plus the public template) on an Apple M5 with Python 3.12.13. We timed the first stdio MCP query with an empty cache, ran six rounds, and reversed checkout order every other round.
-
-| Checkout | Median first lookup | Indexed paragraph evidence |
-| --- | ---: | --- |
-| [KRouter v2.1.2](https://github.com/398894496-arch/KRouter/releases/tag/v2.1.2) | 6.681 s | Baseline |
-| [Upstream KRouter `673007d`](https://github.com/398894496-arch/KRouter/commit/673007d) | 7.482 s | Identical |
-| **Lmemory** | **6.159 s** | Identical |
-
-On this workload, Lmemory reduced median cold lookup by **17.7%** versus its upstream base and **7.8%** versus the stable release. The first query and 36 public retrieval questions produced **222/222 identical receipts** per comparison across the six rounds after normalizing timestamps and checkout paths. Lmemory was faster in five of six rounds against v2.1.2 and in all six against the pinned upstream base. These are retrieval measurements on a synthetic vault. Model-generated answers and other vaults can behave differently.
-
-### Reproduce the comparison
-
-Run these commands from the Lmemory checkout. The `lmemory-bench-20261119` tag pins the build measured here.
-
-```sh
-git clone https://github.com/398894496-arch/KRouter.git ../krouter-upstream
-git -C ../krouter-upstream worktree add --detach ../krouter-v2.1.2 v2.1.2
-git -C ../krouter-upstream worktree add --detach ../krouter-673007d 673007d
-git worktree add --detach ../lmemory-bench lmemory-bench-20261119
-python3 ../lmemory-bench/bench/scale/cold_rebuild.py ../krouter-v2.1.2 ../krouter-673007d ../lmemory-bench --rounds 6
-```
-
-The benchmark generates its own notes and uses isolated caches. It reports cold lookup time, receipt equality, and paragraph evidence equality.
-
 ## Documentation
 
 <a name="works-with"></a>
@@ -183,7 +140,7 @@ The benchmark generates its own notes and uses isolated caches. It reports cold 
 <a name="measured-not-claimed"></a>
 <a name="check-it-yourself"></a>
 
-- See the [local Codex vault comparison](#local-codex-vault-comparison) and the [reproducible synthetic benchmark](#cold-lookup-comparison).
+- See the [reproducible MCP retrieval benchmark](#retrieval-benchmarks) for lookup latency and evidence size.
 
 ## Credits and license
 

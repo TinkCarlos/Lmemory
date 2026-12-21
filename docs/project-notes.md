@@ -8,9 +8,9 @@
   - 首次启用只应针对获准的项目和库。读模式仅提示续办和核查效果。高风险动作不因建议出现而获得授权。三页核验预算不够时，系统放弃本轮推断。只说“以后别提醒”但无法定位对象时，不宣布持久停用。
   - 保留首位证据、所有命中和长页回读。新补充规则只在唯一且核实的语义匹配下占用额外位置。原始项目过滤、显式取代、候选冲突和历史问题分别诊断。why 使用内存词法预览，冷启动成本另计。重复短问支持无多语模型时的本地明确上轮摘要，不能把上一客户端的请求当作本次上下文。
 
-- `20261220-1404-proactive` · 2026-12-20 14:04 +08:00 · [主动协作与自进化方案](../.talking-us/20261220-1404-Lmemory-主动协作与自进化-开发设计文档.md) · N07 主动补充的运行边界与回退，仅设计，未实施。
+- `20261220-1404-proactive` · 2026-12-20 14:04 +08:00 · 本机设计稿《主动协作与自进化方案》 · N07 主动补充的运行边界与回退，仅设计，未实施。
 - `20261217-global-rules-and-engine` → `2026-12-17` → 本地实施两层改动约束（未提交、未推送、未改本机真实宿主全局规则及 `~/.local/bin/lmemory`）：托管块（`LMEMORY_PROACTIVE_START/END`）遵守 CommonMark 围栏边界、CRLF 与原文件权限保留、Claude `@` 引用多行注释与大小写归一化去重；`uninstall.sh` 在 `LMEMORY_NO_MCP=1/0` 均经 `bootstrap.py --remove-global-rules` 单次清理且跳过非 UTF-8 报错不中断；`src/extract.rs` 拆分显式规则短语与裸作用域词，禁止裸作用域词拦截 `lmemory_learn` 或污染全局 `SKILL.md`；`record_user_rule` 写 `global` 后无锁调用 `sync_auto_skills_to_hosts` 并按实际落盘如实回报 `host_sync`（次要同步失败不推翻主写入） → 本地定向验证通过（仅本地未发布）
-- `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已本地实施并定向验证改造约束（未提交、未替换 `~/.local/bin/lmemory`）：写入锁全局锁序与防 `.ok()` 吞锁、绝对化独立 `GIT_INDEX_FILE` 隔离提交与 `GIT_LITERAL_PATHSPECS=1` / 操作围栏、文件 CAS 平台边界、`doctor` 词法只读防下载与中英文零串语，以及 `intraday_capture` 历史壁钟槽位漂移说明 → 影响架构/写入/诊断/日内定时 → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
+- `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已本地实施并定向验证改造约束（未提交、未替换 `~/.local/bin/lmemory`）：写入锁全局锁序与防 `.ok()` 吞锁、绝对化独立 `GIT_INDEX_FILE` 隔离提交与 `GIT_LITERAL_PATHSPECS=1` / 操作围栏、文件 CAS 平台边界、`doctor` 词法只读防下载与中英文零串语，以及 `intraday_capture` 历史壁钟槽位漂移说明 → 影响架构/写入/诊断/日内定时 → 来源：本机设计稿《20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md》 → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
 - `20261215-immediate-rules` · 项目要求由宿主核实语义后本轮执行 correct；ask 只提示，不把一次性改进任务或文档引用直接持久化。手工纠正规则与通用建议分开；失败分别报告。未切换本机运行版本。
 - `20261214-skill-scope` · 项目 Skill 随会话加载，复用和精简规则见 [Skill 生命周期](SKILL_REFLECTION.md)，本地验证见 REG-36。仅本地。
 - `20261213-recall-phase5-f` → `2026-12-13 19:31 +08:00` → 用户续办第五阶段并暂停跨语言专项。补充分组防泄露与严格首答解释。 工作区 `f90cfab14d0b`，见 REG-35，仅本地。
@@ -87,7 +87,7 @@ REG-35 使用原始用户消息按先后组成窗口，输入侧的项目来自�
 
 ## 4. Mote P0 轻量改造架构与兼容约束（`20261216-1812-mote-p0-lightweight`，已本地实现，未部署）
 
-来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md)（本轮已在工作区 `target/debug/lmemory` 实施并通过 3 轮独立 `/code-review`，未提交 Git、未替换 `/Users/libo/.local/bin/lmemory`）：
+来源：本机设计稿《20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md》（本轮已在工作区 `target/debug/lmemory` 实施并通过 3 轮独立 `/code-review`，未提交 Git、未替换 `/Users/libo/.local/bin/lmemory`）：
 
 1. **写入锁序与禁吞锁**：严禁对 `acquire_vault_lock` 使用 `.ok()` 忽略锁错；`team_record` 使用独立内层锁 `team-<v>`（因 `note_now` 持 `vault_lock` 调用 `team_record`，重入同一锁会自死锁）；`nightly`/`daily-evolution` 在入口顶部即获取非阻塞 `nightly-<v>` 锁且严禁在 LLM 网络调用期间长持 `vault_lock`。
 2. **隔离 Git 提交**：自动提交使用经 `rev-parse --absolute-git-dir` 绝对化的独立临时 `GIT_INDEX_FILE` plumbing + `GIT_LITERAL_PATHSPECS=1` + `update-ref` CAS + `git reset --quiet HEAD -- <uniq>` 同步本轮路径，确保相对路径 `--vault`、含 `[draft]` 通配符文件名与无关暂存区均不受损；遇 `MERGE_HEAD`/`rebase-merge` 等进行中 Git 操作跳过提交并如实落账。

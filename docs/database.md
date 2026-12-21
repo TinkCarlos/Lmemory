@@ -11,8 +11,8 @@
   - events-YYYYMM.jsonl 由当前授权来源派生，按事件标识去重。观察反馈没有实测分组凭据时 policy_version 为空。control.json 和不可变 policies 单独保留。pending.json 表明管理操作需对账，后续变更按 last_op 与 revision 判断结果，audit.jsonl 只记操作和版本等元数据。
   - 问答卡和技能维护分别记录 answer_cards-inflight.json、skills-inflight.json。技能游标关联请求编号。同一来源的外部结果未知时不自动重新发起。健康页与报告以本轮编号和时间互相核实，沿用历史格式的读兼容。
 
-- `20261220-1404-proactive` · 2026-12-20 14:04 +08:00 · [主动协作与自进化方案](../.talking-us/20261220-1404-Lmemory-主动协作与自进化-开发设计文档.md) · D07 项目查询与派生状态，仅设计，未实施。
-- `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已本地实施并定向验证（无表结构变更，沿用 `recall-rust-v6`，严格零外键、无需迁移，未提交/未部署）：落地 Top-N `files(rel)` 主键点查回盘、写入锁序与文件级 CAS 持久化边界 → 影响 `files`/`docs_meta`/`doc_inputs`/`meta` 只读使用与 `${LMEMORY_STATE_DIR}/locks/` → 来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md) → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
+- `20261220-1404-proactive` · 2026-12-20 14:04 +08:00 · 本机设计稿《主动协作与自进化方案》 · D07 项目查询与派生状态，仅设计，未实施。
+- `20261216-1812-mote-p0-lightweight` → `2026-12-16 19:21 +08:00` → 已本地实施并定向验证（无表结构变更，沿用 `recall-rust-v6`，严格零外键、无需迁移，未提交/未部署）：落地 Top-N `files(rel)` 主键点查回盘、写入锁序与文件级 CAS 持久化边界 → 影响 `files`/`docs_meta`/`doc_inputs`/`meta` 只读使用与 `${LMEMORY_STATE_DIR}/locks/` → 来源：本机设计稿《20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md》 → 基线：`827cfe1` + 本机工作区 → 本地定向验证通过（仅本地未发布）
 - `20261215-immediate-rules` · 无需迁移。guardrail 的 when 记录日常问法；memory_facts 与 docs_meta 检查项目身份和状态，复核原页。经验卡为独立 provisional 建议，适用于字段只从通用内容取词；不进入事实召回。
 - `20261214-skill-scope` · 技能沿用 Markdown 存储和版本字段，无需迁移索引或移动项目文件。仅本地。
 - `20261213-recall-phase5-f` → `2026-12-13 19:31 +08:00` → 用户续办第五阶段并暂停跨语言专项。核对只读 v6 候选、会话状态和隔离快照。 工作区 `f90cfab14d0b`，见 REG-35，仅本地。
@@ -110,7 +110,7 @@ REG-35 不改表。当前主题仅在 DeltaSession 中保存上一明确主体�
 
 ## 4. Mote P0 轻量改造存储与持久化边界（`20261216-1812-mote-p0-lightweight`，已本地实现，无 Schema 迁移）
 
-来源：[20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md](../.talking-us/20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md)（REQ-01 / REQ-03 / REQ-04，未提交/未部署）：
+来源：本机设计稿《20261216-1812-Lmemory-Mote借鉴P0轻量改造开发设计文档.md》（REQ-01 / REQ-03 / REQ-04，未提交/未部署）：
 
 1. **零表变更与零外键**：未修改 `src/index.rs` 与 `recall-rust-v6` 任何表/列/索引，`rg "FOREIGN KEY" src/index.rs` 为 0 命中，不触发存量缓存重建。
 2. **新增只读查询路径与执行计划依据**：
