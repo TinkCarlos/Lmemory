@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const VERSION: &str = "2.5.1";
+pub const VERSION: &str = "2.5.2";
 pub const ROUTES: &[&str] = &[
     "search",
     "evidence",

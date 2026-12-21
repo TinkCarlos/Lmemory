@@ -30,7 +30,7 @@ def bridge(vault: Path, engine: str, *, dry: bool = False, install: bool = False
     if not dry:
         action = "install" if install else "check"
         result = subprocess.run([sys.executable, str(SERVICE), action, "--vault", str(vault), "--engine", engine],
-                                timeout=90, stdout=subprocess.DEVNULL)
+                                timeout=420 if install else 90, stdout=subprocess.DEVNULL)
         if result.returncode:
             raise RuntimeError("Shared MCP unavailable. Repair it using --shared. No direct server was registered.")
     return [str(CLIENT)]

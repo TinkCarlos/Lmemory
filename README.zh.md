@@ -44,7 +44,7 @@ lmemory demo --lang zh
 也可以直接运行固定发布版的演示。
 
 ```sh
-uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.5.1 lmemory demo --lang zh
+uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.5.2 lmemory demo --lang zh
 ```
 
 从 v2.4.2 起，Intel Mac 安装后即可使用全文检索。本地向量检索和重排需要 x86_64 版 ONNX Runtime，`ORT_DYLIB_PATH` 的配置方法见[安装指南](docs/INSTALL.zh.md)。

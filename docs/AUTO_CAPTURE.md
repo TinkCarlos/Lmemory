@@ -41,6 +41,30 @@ answer and its evidence keep their separate confidence rating. For a lasting cor
 Use `python3 tests/verify_live_capture.py --help` for isolated replay against an authorized local session.
 The verifier uses a disposable vault, disables model calls and sends several notices for one real session.
 
+## Safe restart of the macOS shared service
+
+Use the maintenance command from the matching checkout or installed package.
+
+```sh
+python3 extras/shared-mcp/install.py check
+python3 extras/shared-mcp/install.py restart --wait 120
+```
+
+For the first upgrade, install the new engine and run `python3 extras/shared-mcp/install.py install`.
+The installer protects the old worker with its existing file locks before upgrading the bridge.
+Check, restart and uninstall use the current user's private service directory.
+
+The supervisor watches foreground requests, capture and reflection. A busy restart waits up to
+120 seconds by default. Use `--wait 0` for an immediate refusal when busy. A timeout leaves the
+service running. A successful drain reserves a 30-second window to stop the process. During this
+window new calls receive error -32002 before submission, and queued events stay on disk for the next
+worker. If maintenance is abandoned, the same worker resumes automatically after the window.
+Direct process kills and forced launchctl restarts bypass this protocol.
+
+For an isolated regression run, use `python3 tests/verify_shared_restart.py --help` and supply
+a real multi-turn Codex transcript that qualifies for local reflection. The test uses local-only
+processing, temporary storage and real locks. It never changes the registered service.
+
 ## Historical Python implementation and measurements
 
 How Lmemory turns sessions into "what was decided" lines, how it lives next to another collector, and what moving the

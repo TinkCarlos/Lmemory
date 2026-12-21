@@ -4,6 +4,13 @@
 
 Nothing yet.
 
+## 2.5.2 — 2026-12-21
+
+- Protect foreground requests, background capture and reflection during shared MCP maintenance on macOS. An idle check and a 30-second pause now happen together.
+- Add `python3 extras/shared-mcp/install.py restart --wait 120`. Restart, upgrades and removal wait for active work to finish. A busy timeout leaves the service running.
+- Check worker compatibility before replacement, protect upgrades from earlier bridges and verify service removal before starting a replacement.
+- Add an isolated regression check with a real session transcript and concurrent restart requests.
+
 ## 2.5.1 — 2026-12-21
 
 - Fit the writable MCP catalog within the 1,500-byte compact budget for both tight and spaced JSON. Keep every operation and its parameter schema, with full descriptions available in full mode.

@@ -852,7 +852,7 @@ function prepareBridge(launch) {
   const { env, native } = launch;
   const action = env.LMEMORY_SHARED === "1" ? "install" : "check";
   const result = spawnSync("python3", [path.join(PKG_ROOT, "extras/shared-mcp/install.py"), action,
-    "--vault", native.args[1], "--engine", native.command], { env, stdio: "inherit", timeout: 90000 });
+    "--vault", native.args[1], "--engine", native.command], { env, stdio: "inherit", timeout: action === "install" ? 420000 : 90000 });
   if (result.status !== 0) throw new Error("Shared MCP unavailable. Use --shared to repair it. No direct server was registered.");
 }
 

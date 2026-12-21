@@ -906,6 +906,8 @@ fn json_http_resp(status: u16, body: &Value, extra: &[(&str, &str)]) -> Response
     r
 }
 
+mod shared;
+
 pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let (mut vault, mut http_addr, mut tok_f, mut allow_o, mut label, mut log_q, mut allow_w, mut ref_s) =
         (vault_opt.map(Path::to_path_buf), None, None, Vec::new(), env::var("LMEMORY_LABEL").unwrap_or_default(), false, false, 2u64);
@@ -960,22 +962,15 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     };
 
     if !is_http {
-        if env_flag_on("LMEMORY_SHARED_WORKER",false) && !crate::import::capture_disabled_by_env() {
-            if let Some(v)=cfg.default_vault.clone() {
-                for reviewing in [false,true] {
-                    let v=v.clone();
-                    std::thread::spawn(move ||loop {
-                        if let Err(e)=crate::import::live::drain_stage(&v,None,reviewing){eprintln!("lmemory: live recovery: {e}");}
-                        std::thread::sleep(Duration::from_secs(if reviewing {5} else {1}));
-                    });
-                }
-            }
-        }
+        let mut worker=env_flag_on("LMEMORY_SHARED_WORKER",false)
+            .then(||shared::Worker::start(cfg.default_vault.as_deref()));
         let (stdin, mut stdout) = (io::stdin(), io::stdout());
         for line in stdin.lock().lines().map_while(Result::ok) {
             let tr = line.trim(); if tr.is_empty() { continue; }
             let reply = match serde_json::from_str::<Value>(tr) {
-                Ok(v @ (Value::Object(_) | Value::Array(_))) => run_rpc(v, cfg.default_vault.as_deref(), "", None, "stdio", false),
+                Ok(v @ (Value::Object(_) | Value::Array(_))) => worker.as_mut()
+                    .and_then(|w| w.control(&v))
+                    .or_else(||run_rpc(v, cfg.default_vault.as_deref(), "", None, "stdio", false)),
                 _ => Some(json!({"jsonrpc": "2.0", "id": Value::Null, "error": {"code": -32700, "message": "parse error"}})),
             };
             if let Some(rv) = reply { if let Ok(s) = serde_json::to_string(&rv) { let _ = writeln!(stdout, "{s}"); let _ = stdout.flush(); } }

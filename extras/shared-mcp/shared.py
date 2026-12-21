@@ -30,30 +30,34 @@ def serve():
 
     async def run():
         lock = asyncio.Lock()
-        drain_until = 0.0
+        foreground = 0
         worker = await asyncio.create_subprocess_exec(
             engine, "mcp", "--vault", HOME / ".pi/agent/lmemory",
             env={**os.environ, "LMEMORY_SHARED_WORKER":"1"},
             cwd="/", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=LIMIT)
 
+        def is_control(request):
+            return isinstance(request, dict) and request.get("method") in ("lmemory/bridgeStatus", "lmemory/drain")
+
         async def process(request, packet, reader):
             # Only one worker owns the embedding engine. A queue timeout does not
             # interrupt the active request or submit another client's write.
-            nonlocal drain_until
             target = request[-1] if isinstance(request, list) and request else request
             if not isinstance(target, dict) or target.get("id") is None:
                 raise ValueError("expected a request")
             method = target.get("method")
-            if method == "lmemory/drain" and not lock.locked():
-                drain_until = time.monotonic() + 30
-            if method in ("lmemory/bridgeStatus", "lmemory/drain"):
-                draining = drain_until > time.monotonic()
+            control = is_control(request)
+            if control and (foreground or lock.locked()):
                 return line({"id":target["id"], "result":{"pid":worker.pid, "sha256":digest,
-                             "busy":lock.locked(), "draining":draining, "service":os.getpid()}})
+                    "service":os.getpid(), "foreground_busy":True, "busy":True,
+                    "draining":False, "acquired":False, "drain_version":1}})
             started = time.monotonic()
-            await asyncio.wait_for(lock.acquire(), 1 if method == "lmemory/recollect" else 15)
+            if control:
+                await lock.acquire()
+            else:
+                await asyncio.wait_for(lock.acquire(), 1 if method == "lmemory/recollect" else 15)
             try:
-                if reader.at_eof() or drain_until > time.monotonic():
+                if reader.at_eof() or worker.stdin.is_closing():
                     return None
                 submitted = time.monotonic()
                 try:
@@ -63,10 +67,21 @@ def serve():
                     if not reply.endswith(b"\n"):
                         raise EOFError("worker disconnected")
                 except (asyncio.TimeoutError, ValueError, EOFError, OSError):
-                    # A late response must never be handed to the next client.
-                    if worker.returncode is None:
-                        worker.kill()
+                    # Retire this pipe permanently. EOF lets the engine finish its
+                    # current work, including model receipts, before exiting.
+                    worker.stdin.close()
+                    # A large late reply can block stdout before the worker sees EOF.
+                    while await worker.stdout.read(65536):
+                        continue
                     raise
+                if control:
+                    data = json.loads(reply)
+                    state = data.get("result", {})
+                    if (data.get("id") != target["id"] or state.get("drain_version") != 1
+                            or state.get("pid") != worker.pid):
+                        raise ValueError("worker lacks safe restart support")
+                    state.update(service=os.getpid(), sha256=digest, foreground_busy=False)
+                    return line(data)
                 elapsed = time.monotonic() - submitted
                 if submitted - started > 1 or elapsed > 5:
                     print(f"shared queue={submitted-started:.2f}s execution={elapsed:.2f}s", file=sys.stderr)
@@ -75,16 +90,23 @@ def serve():
                 lock.release()
 
         async def handle(reader, writer):
+            nonlocal foreground
             try:
                 packet = await asyncio.wait_for(reader.readline(), 5)
                 if not packet:
                     return
                 if not packet.endswith(b"\n"):
                     raise ValueError("partial frame")
-                reply = await process(json.loads(packet), packet, reader)
-                if reply:
-                    writer.write(reply)
-                    await writer.drain()
+                request = json.loads(packet)
+                count = not is_control(request)
+                foreground += int(count)
+                try:
+                    reply = await process(request, packet, reader)
+                    if reply:
+                        writer.write(reply)
+                        await writer.drain()
+                finally:
+                    foreground -= int(count)
             except (ValueError, asyncio.TimeoutError, OSError, EOFError) as exc:
                 print("shared transport:", type(exc).__name__, file=sys.stderr)
             finally:
@@ -159,6 +181,8 @@ def client():
                     params["_meta"].pop("lmemory/delta", None)
                 # Restore this client's identity/capabilities atomically with every call.
                 replies = exchange([init, req])
+                if len(replies) == 2 and replies[1].get("error", {}).get("code") == -32002:
+                    return replies[1]
                 if len(replies) != 2 or "result" not in replies[0]:
                     raise ValueError("initialize failed")
                 result = replies[1]
