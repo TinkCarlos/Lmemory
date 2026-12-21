@@ -4,6 +4,13 @@
 
 Nothing yet.
 
+## 2.5.0 — 2026-12-21
+
+- Capture eligible completed turns from Codex, Antigravity and opt-in OpenCode 2.x. A per-session queue publishes local evidence before background reflection. Check pending jobs with `lmemory capture status`.
+- Add the local `lmemory_reflect` tool for verified project workflows, with source validation, skill readback and feedback tied to the skill version.
+- Verify Codex hook trust with the host, preserve interrupted workflows and recover a finished OpenCode reply across a service restart.
+- Improve cross-language retrieval with a second local semantic check on weak matches. Include section references for long procedures and enforce project scope on resource reads.
+
 ## 2.4.3 — 2026-12-21
 
 - Refresh the English and Chinese READMEs with npm installation, local MCP memory examples, and a shared cover image.

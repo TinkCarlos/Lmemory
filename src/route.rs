@@ -99,7 +99,17 @@ pub(crate) fn safe_vault_resource_uri(
     {
         return None;
     }
-    Some(uri)
+    let mut uri=uri;
+    if project_bound_resource(&canon_rel,meta) {
+        let root=meta.get("project_root").or_else(||meta.get("project"))?;
+        uri.push_str("&project=");
+        uri.push_str(&percent_encode_vault_rel(root).replace('&',"%26").replace('=',"%3D"));
+    }
+    (uri.len()<=MAX_RESOURCE_URI_LEN).then_some(uri)
+}
+pub(crate) fn project_bound_resource(canon:&str,meta:&BTreeMap<String,String>)->bool{
+    meta.get("project_evidence").is_some_and(|v|v=="true") ||
+       (matches!(meta.get("type").map(String::as_str),Some("guardrail"|"lmemory-skill")) && crate::markdown::page_scope(canon,meta)!="global")
 }
 
 fn long_page_resource_uri(vault: &Path, real_rel: &str, line: Option<usize>) -> Option<String> {
@@ -128,7 +138,7 @@ pub(crate) fn scoped_aliases(vault: &Path, _query: &str, ctx: Option<&RecallProj
         let meta = split_frontmatter(&raw).0;
         let canon = zones::canon(vault, &r.rel);
         if is_secret_page(&canon, &meta) { return false; }
-        if meta.get("type").map(String::as_str) == Some("guardrail") && crate::markdown::page_scope(&canon, &meta) != "global" {
+        if meta.get("project_evidence").is_some_and(|s|s=="true") || (matches!(meta.get("type").map(String::as_str), Some("guardrail"|"lmemory-skill")) && crate::markdown::page_scope(&canon, &meta) != "global") {
             let p = meta.get("project").map_or("", String::as_str);
             let pr = meta.get("project_root").map_or("", String::as_str);
             return ctx.is_some_and(|c| c.matches_rule(p, pr));
@@ -147,7 +157,7 @@ pub(crate) fn hit_belongs_to_other_project(vault: &Path, rel: &str, query: &str,
         || is_secret_page(&canon, &meta)
         || (doc_type == "guardrail" && meta.get("status").is_none_or(|s| s != "active")) { return true; }
     let doc_scope = crate::markdown::page_scope(&canon,&meta);
-    if doc_type == "guardrail" && doc_scope != "global" {
+    if project_bound_resource(&canon,&meta) {
         let Some(ctx) = project_ctx else { return true; };
         return !ctx.matches_rule(meta.get("project").map_or("", String::as_str),
             meta.get("project_root").map_or("", String::as_str));
@@ -273,6 +283,13 @@ pub fn run_status_route(vault: &Path) -> String {
         "status: active".into(),
         "route: status".into(),
     ];
+    let live=crate::import::live::status(vault);
+    if live["last_capture"].as_object().is_some_and(|x|!x.is_empty()) || live["queue"].as_object().is_some_and(|x|!x.is_empty()) {
+        lines.push(format!("live_capture: {live}"));
+        if ["retry","invalid","unknown","skill_review"].iter().any(|k|live["queue"][*k].as_u64().unwrap_or(0)>0) {
+            lines.push("host_action: Review live capture status. Do not replay unknown model requests.".into());
+        }
+    }
     let home = zones::path(vault, "Agent第二大脑.md");
     lines.push(format!("source: {}", home.display()));
     if let Ok(bytes) = fs::read(&home) {
@@ -331,9 +348,17 @@ pub(crate) fn execute_route_lexical(vault: &Path, con: &mut Connection, route: &
 
 pub(crate) fn execute_route_with_project_status(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool, refresh_first: bool, project_ctx: Option<&RecallProjectCtx>) -> Result<(String, bool), String> {
     let mut run = || route_inner(vault, con, route, query, compact, refresh_first, project_ctx, true);
-    if recall::private_query(query, project_ctx) {
+    let (mut text,used)=if recall::private_query(query, project_ctx) {
         crate::config::without_query_log(run)
-    } else { run() }
+    } else { run() }?;
+    if matches!(route,"search"|"project") {
+        if let Some(ctx)=project_ctx {
+            if let Some(s)=crate::ops::reflect::suggest(vault,&ctx.project_root,query) {
+                text.push_str(&format!("\n{s}"));
+            }
+        }
+    }
+    Ok((text,used))
 }
 
 fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool, refresh_first: bool, project_ctx: Option<&RecallProjectCtx>, use_models: bool) -> Result<(String, bool), String> {

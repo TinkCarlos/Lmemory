@@ -58,6 +58,7 @@ static EXPLICIT_ZH_PERIOD_RE: Lazy<Regex> =
 static QUOTED_SUBJECT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"「([^」\n]{2,80})」|『([^』\n]{2,80})』|“([^”\n]{2,80})”|《([^》\n]{2,80})》|"([^"\n]{2,80})""#).unwrap()
 });
+const STRONG_SEMANTIC:f32=0.845;
 static PROPER_ASCII_WORD_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[A-Za-z][A-Za-z0-9_]{2,}").unwrap());
 static EXPLICIT_TURN_OVERRIDE_RE: Lazy<Regex> = Lazy::new(|| {
@@ -991,6 +992,43 @@ fn quotes_corrected(raw: &str, skipped: &HashSet<usize>, text: &str) -> bool {
     })
 }
 
+// A clipped lead of a long procedure often only includes setup. Keep the
+// original quote and append source-local headings and operation labels.
+fn procedure_sections(turn:&TurnMatch)->Vec<SnippetLine>{
+    let rows:Vec<_>=turn.ans_raw.lines().collect();
+    let headings:Vec<_>=rows.iter().enumerate().filter_map(|(i,line)|{
+        let trimmed=line.trim();
+        (trimmed.starts_with("## ") || trimmed.starts_with("### ")).then_some(i)
+    }).collect();
+    if !(2..=6).contains(&headings.len()){return Vec::new()}
+    let mut out=Vec::new();
+    for (number,&start) in headings.iter().enumerate(){
+        let stop=headings.get(number+1).copied().unwrap_or(rows.len());
+        let section=&rows[start+1..stop];
+        let labels=section.iter().filter_map(|line|{
+            let (prefix,tail)=line.split_once("**")?;
+            if !prefix.trim().chars().all(|c| c.is_ascii_digit() || ".-*) ".contains(c)) {return None}
+            let (label,body)=tail.split_once("**")?;
+            (label.chars().count()<=48).then_some((label,body))
+        }).collect::<Vec<_>>();
+        let details=if labels.len()>=2 {
+            let mut text=labels.iter().take(10).map(|(name,_)|*name).collect::<Vec<_>>().join(" · ");
+            // Keep the last step's conditions and alternatives with its label.
+            if let Some((_,last))=labels.last().filter(|_|labels.len()<=10) {
+                text.push_str(last);
+            }
+            text
+        } else {
+            section.iter().filter(|l|!l.trim().is_empty()).take(3).copied().collect::<Vec<_>>().join(" ")
+        };
+        if details.trim().is_empty(){continue}
+        let title=rows[start].split("（[").next().unwrap_or(rows[start]);
+        let text=single_line_clean(&format!("{} — {}",title.trim().trim_start_matches('#').trim(),details),260);
+        out.push(SnippetLine{line:turn.ans_line+start,end_line:Some(turn.ans_line+stop-1),text});
+    }
+    out
+}
+
 fn build_snippets_for_hit(
     con: &Connection, vault: &Path, rid: i64, rel: &str, canon_rel: &str, doc_type: &str,
     qa: &QueryAnalysis, best_turn: Option<&TurnMatch>, best_passage: Option<&PassageHit>,
@@ -1067,6 +1105,10 @@ fn build_snippets_for_hit(
                 line, end_line: None,
                 text: if primary.is_digest { ans_snip } else { format!("{label}{ans_snip}") },
             });
+            if is_rank1 && override_turn.is_none() && !primary.is_digest && primary.ans_raw.chars().count()>cap {
+                out.extend(procedure_sections(primary).into_iter()
+                    .filter(|sn|unchanged(sn.line,sn.end_line.unwrap_or(sn.line))));
+            }
             if is_rank1 && override_turn.is_some() {
                 let (_, old_snip) = answer_passage(&t.ans_raw, qa, 200);
                 out.push(SnippetLine { line: t.ans_line.max(t.ask_line + 1), end_line: None, text: format!("(superseded earlier turn L{}) {old_snip}", t.ask_line) });
@@ -1226,6 +1268,7 @@ fn try_historical_quoted_recall(
         let field = |key: &str| meta.get(key).map_or("", String::as_str);
         field("type") == "session-excerpt" && field("date") == r.5 && field("project") == r.8
             && field("project_root") == r.12 && field("status") == r.3
+            && (field("project_evidence")!="true" || project_ctx.is_some_and(|c|c.matches_rule(&r.8,&r.12)))
             && !project_ctx.is_some_and(|ctx| !ctx.project_root.is_empty() && !r.12.is_empty()
                 && ctx.project_name.eq_ignore_ascii_case(&r.8) && !ctx.matches_doc(&r.8,&r.12))
             && in_force(&meta, &crate::ops::effective_today().to_string())
@@ -1610,7 +1653,7 @@ pub(crate) fn recall_with_models(
         }
     } else { RefreshStats::default() };
     // Apply the original privacy decision to every derived clause, before unwrapping.
-    let rank = || rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, true, stats);
+    let rank = || rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, true, stats, None);
     let mut result = if embed::remote_embedding_configured() && private_query(query, project_ctx) {
         crate::config::without_query_log(rank)
     } else { rank() };
@@ -1787,7 +1830,7 @@ fn resolve_evidence(vault: &Path, con: &Connection, query: &str, ctx: Option<&Re
 fn rank_memory(
     vault: &Path, con: &mut Connection, query: &str, scope_rel: &str, slots: (usize, usize),
     lines_budget: usize, gate: bool, project_ctx: Option<&RecallProjectCtx>, use_models: bool,
-    allow_alignment: bool, stats: RefreshStats,
+    allow_alignment: bool, stats: RefreshStats, vector_view: Option<&str>,
 ) -> RecallResult {
     let (limit, direct_limit) = slots;
     let scope_clean = scope_rel.replace('\\', "/").trim_matches('/').to_string();
@@ -1948,7 +1991,7 @@ fn rank_memory(
 
     // On a well-separated parallel question, defer the expensive passage scan.
     let private_query = embed::remote_embedding_configured() && crate::config::no_query_log();
-    let q_vec = if use_models && !private_query && aligned.is_none() { embed::embed_query(&passage_query.cleaned) } else { None };
+    let q_vec = if use_models && !private_query && aligned.is_none() { embed::embed_query(vector_view.unwrap_or(&passage_query.cleaned)) } else { None };
     let has_vectors = q_vec.is_some();
     let mut passage_hits: HashMap<i64, PassageHit> = HashMap::new();
     let mut best_passage_by_rid: HashMap<i64, PassageHit> = HashMap::new();
@@ -2197,6 +2240,45 @@ fn rank_memory(
         doc_base_scores = scoped;
     }
 
+    // Global retrieval can miss a newly indexed project turn before its semantic
+    // passages are ready. Add a bounded local candidate set without evicting any hit.
+    let mut recent_subject=None;
+    if let Some(ctx)=project_ctx.filter(|ctx|!ctx.project_root.is_empty() && scope_clean.is_empty()
+        && exact_query_days.is_empty() && query_month_periods.is_empty() && history_project.is_none()
+        && link.is_none() && aligned.is_none() && !symbol && !wants_prior_answer(query)
+        && query.chars().count()<=160) {
+        let names:HashSet<String>=PROPER_ASCII_WORD_RE.find_iter(query).map(|m|m.as_str())
+            .filter(|s|s.len()>=4 && s.bytes().any(|b|b.is_ascii_uppercase())
+                && !crate::tokenize::is_en_stopword(&s.to_lowercase()) && !s.eq_ignore_ascii_case(&ctx.project_name))
+            .map(str::to_lowercase).collect();
+        if !names.is_empty() {
+            let candidates=(||->rusqlite::Result<Vec<(i64,usize)>>{
+                let mut q=con.prepare_cached("SELECT d.rid,t.turn_idx,t.ask_raw,substr(t.ans_raw,1,1024)
+                    FROM docs_meta d JOIN turns t ON t.rid=d.rid
+                    WHERE d.project_root=?1 AND d.date=?2 AND d.status='imported' AND d.doc_type='session-excerpt'
+                    AND t.is_refusal=0 AND t.is_digest=0 AND length(t.ans_raw)>=12
+                    ORDER BY t.turn_id DESC LIMIT 64")?;
+                let mut found=Vec::new();
+                let mut rows=q.query(params![ctx.project_root,today])?;
+                while let Some(r)=rows.next()? {
+                    let rid=r.get::<_,i64>(0)?;
+                    if blocked.contains(&rid){continue}
+                    let ask=r.get::<_,String>(2)?;
+                    if crate::redact::is_automated_prompt(strip_transport(&ask).trim()){continue}
+                    let has_names=|text:&str|names.iter().all(|name|PROPER_ASCII_WORD_RE.find_iter(text)
+                        .any(|m|m.as_str().eq_ignore_ascii_case(name)));
+                    if has_names(&ask) && has_names(&r.get::<_,String>(3)?) {found.push((rid,r.get(1)?))}
+                }
+                Ok(found)
+            })();
+            if let Ok(matches)=candidates {
+                if let [key]=matches.as_slice(){
+                    doc_base_scores.entry(key.0).or_default();
+                    recent_subject=Some(*key);
+                }
+            }
+        }
+    }
     doc_base_scores.retain(|rid,_| !blocked.contains(rid));
     // Keep global FTS/vector budgets unchanged. Scoped routes never rerank other pages.
     if !scope_clean.is_empty() {
@@ -2321,6 +2403,8 @@ fn rank_memory(
         if wrapped && !best_turn_by_rid.get(&rid).is_some_and(|tm| !tm.is_refusal && tm.turn_score > 0.0) {
             continue;
         }
+        if doc_type=="session-excerpt" && !doc_root.is_empty() && !project_ctx.is_some_and(|ctx|ctx.matches_rule(&project,&doc_root))
+            && crate::route::hit_belongs_to_other_project(vault,&rel,query,project_ctx,true) {continue}
         let mut guardrail_matches_ctx = false;
         if doc_type == "guardrail" && doc_scope != "global" {
             let Some(ctx) = project_ctx else { continue; };
@@ -2664,7 +2748,7 @@ fn rank_memory(
     if aligned.is_some() && !live_cands.first().is_some_and(|c| {
         best_turn_by_rid.get(&c.rid).is_some_and(|t| t.aligned_question)
     }) {
-        return rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, false, stats);
+        return rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, false, stats, vector_view);
     }
     // Compare answer-bearing turns, not surface similarity of headings or a page's best unrelated snippet.
     let mut verified_by_pair = None;
@@ -2847,6 +2931,32 @@ fn rank_memory(
     }
     dead_cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     asked_pages.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Prefer the unique, explicitly named project conversation over foreign
+    // fuzzy logs. Preserve the original score, evidence and refusal thresholds.
+    let mut recent_promoted=false;
+    if let (Some((rid,turn)),Some(ctx),Some(first))=(recent_subject,project_ctx,live_cands.first()) {
+        if first.doc_type=="session-excerpt" && first.project_root!=ctx.project_root && !first.exact_memory_hit
+            && best_turn_by_rid.get(&rid).is_some_and(|t|t.turn_idx==turn && !t.is_refusal && !t.is_digest) {
+            if let Some(pos)=live_cands.iter().position(|c|c.rid==rid && c.project_root==ctx.project_root && c.status=="imported"){
+                // Project scope and a matching named subject can disambiguate
+                // two strong semantic neighbours. Only use the local encoder.
+                let local_similarity=||->Option<f32>{
+                    if embed::remote_embedding_configured(){return None}
+                    let q=q_vec.as_deref()?;
+                    let t=best_turn_by_rid.get(&rid)?;
+                    let passage=format!("{} {}",t.ask_raw.chars().take(240).collect::<String>(),
+                        t.ans_raw.chars().take(360).collect::<String>());
+                    let vectors=embed::embed_passages(&[passage])?;
+                    Some(embed::cosine_i8(q,vectors.first()?))
+                };
+                if live_cands[..pos].iter().take(direct_limit.min(limit)).all(|d|!d.verbatim && d.tier!="rule")
+                    && local_similarity().is_some_and(|s|s>=STRONG_SEMANTIC) {
+                    live_cands[..=pos].rotate_right(1);
+                    recent_promoted=true;
+                }
+            }
+        }
+    }
     let top_live_sc = live_cands.first().map_or(0.0, |d| d.score);
     let top_auth = live_cands.first().is_some_and(|d| d.exact_memory_hit || d.tier == "rule" || (d.doc_type == "correction" && d.status == "active"));
     let asked_lead = !top_auth && !asked_pages.is_empty() && asked_pages[0].1 > top_live_sc;
@@ -2957,7 +3067,7 @@ fn rank_memory(
         && (opaque_missing || !semantic_leader)
         && (unseen_entities >= 2 || (matched_proper_in_top == 0 && top.anchor_hits == 0)));
     let sem_strong = aligned_top || has_vectors
-        && (semantic_leader || top.sem_cos >= 0.845
+        && (semantic_leader || top.sem_cos >= STRONG_SEMANTIC
             || (top.sem_cos >= 0.810 && (top.sem_cos - bg_sem) >= 0.040)
             || (top.sem_cos >= 0.790 && (top.anchor_hits >= 1 || top.strong_count >= 2)));
     let sem_weak = has_vectors && top.sem_cos < 0.805 && (top.sem_cos - bg_sem) < 0.035;
@@ -3008,7 +3118,37 @@ fn rank_memory(
         }
     }
     if refuse && aligned.is_some() {
-        return rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, false, stats);
+        return rank_memory(vault, con, query, scope_rel, slots, lines_budget, gate, project_ctx, use_models, false, stats, vector_view);
+    }
+    // A function-word-heavy question in a different script can have zero literal
+    // hits even when its vector separates the correct turn from the background.
+    // Retry only the local encoder. All lexical, entity and refusal checks still
+    // see the original text. Require independent agreement on the same source.
+    if refuse && vector_view.is_none() && has_vectors && !embed::remote_embedding_configured()
+        && unseen_proper == 0 && proper_entities.is_empty() && !symbol && !asked_lead
+        && scope_clean.is_empty() && exact_query_days.is_empty() && query_month_periods.is_empty()
+        && query.is_ascii() && qa.upper_identifiers.is_empty() && link.is_none()
+        && refusal_reasons.iter().any(|r|r.gate_code=="unseen_entities")
+        && top.doc_type=="session-excerpt" && top.status=="imported" && top.strong_count==0
+        && top.sem_cos-bg_sem>=0.04 && semantic_rank.get(&top.rid).is_some_and(|r|*r<DEFAULT_LIMIT)
+        && project_ctx.is_some_and(|ctx| !ctx.project_root.is_empty() && ctx.project_root==top.project_root)
+        && best_turn_by_rid.get(&top.rid).is_some_and(|t|!t.is_digest && !t.is_refusal && t.ask_raw.chars().any(crate::tokenize::is_cjk))
+    {
+        let words=qa.cleaned.split_whitespace().filter(|w|!crate::tokenize::is_en_stopword(&w.to_lowercase())).collect::<Vec<_>>();
+        let focused=words.join(" ");
+        if words.len()>=3 && focused!=qa.cleaned {
+            let mut retry=rank_memory(vault,con,query,scope_rel,slots,lines_budget,gate,project_ctx,use_models,false,stats.clone(),Some(&focused));
+            let turn=&best_turn_by_rid[&top.rid];
+            let replacement=find_intra_session_override(con,top.rid,turn,&qa);
+            let answer=replacement.as_ref().unwrap_or(turn);
+            let lines=answer.ans_line..answer.ans_line+answer.ans_raw.lines().count();
+            if retry.hits.first().is_some_and(|h|h.rel==top.rel && h.snippets.iter().any(|s|
+                lines.contains(&s.line) && (s.text.starts_with("**答**") || s.text.starts_with("**A**"))))
+                && retry.missing_identifiers.is_empty() {
+                retry.confidence="low".into();
+                return retry;
+            }
+        }
     }
     if refuse {
         return RecallResult {
@@ -3035,7 +3175,7 @@ fn rank_memory(
 
     let top_after = &live_cands[0];
     let partial = passage_query.content_tokens.len() > 1 && top_after.strong_count < 2 && !top_after.exact_memory_hit && !sem_strong;
-    let confidence = if partial { "low" }
+    let confidence = if partial || recent_promoted { "low" }
         else if (margin >= 1.5 && matches!(top_after.tier.as_str(), "rule" | "topic")) || top_after.sem_cos >= 0.84 { "high" }
         else if margin >= 1.15 || top_after.exact_memory_hit || sem_strong { "medium" }
         else { "low" };

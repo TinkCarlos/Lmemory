@@ -1274,6 +1274,8 @@ pub(crate) fn secret_like_text(text: &str) -> bool {
     SECRET_SHAPE_RE.is_match(text) || LONG_RUN_RE.find_iter(text).any(|m| m.as_str().split(&['-', '_'][..]).any(|p| p.len() >= 24 && p.chars().any(|c| c.is_ascii_alphabetic()) && p.chars().any(|c| c.is_ascii_digit())))
 }
 pub fn experience_digest_on() -> bool { env_flag_on("LMEMORY_EXPERIENCE", true) }
+pub(crate) mod reflect;
+
 pub(crate) fn skills_on() -> bool { experience_digest_on() && env_flag_on("LMEMORY_SKILLS", true) }
 pub(crate) fn effective_today() -> NaiveDate {
     env::var("LMEMORY_TODAY").ok().and_then(|r| NaiveDate::parse_from_str(&r.trim().chars().take(10).collect::<String>(), "%Y-%m-%d").ok()).unwrap_or_else(|| Local::now().date_naive())
@@ -2139,6 +2141,17 @@ pub fn promote_skill(vault: &Path, id_or_slug: &str) -> Result<Value, String> {
     Ok(json!({"skill_id": sk.id, "slug": sk.slug, "status": "active", "changed": true}))
 }
 
+// Reading a local skill in its own project does not authorize background inference.
+fn local_project_skill(vault:&Path,skill:&SkillDoc,root:&str)->bool{
+    if root.is_empty() || skill.scope!="project" || skill.project_root!=root || crate::import::excluded_project(root) {return false}
+    fs::read_to_string(&skill.path).is_ok_and(|raw|{
+        let meta=split_frontmatter(&raw).0;
+        meta.get("project_root").is_some_and(|r|r==root) && meta.get("skill_id")==Some(&skill.id)
+            && in_force(&meta,&effective_today().to_string())
+            && !is_outbound_secret_page(&zones::canon(vault,&skill.rel),&meta)
+    })
+}
+
 fn allowed_in_model_prompt(vault: &Path, rel: &str) -> bool {
     fs::read_to_string(vault.join(rel)).is_ok_and(|raw| {
         let meta = split_frontmatter(&raw).0;
@@ -2632,6 +2645,9 @@ fn render_auto_skill_md(
             if let Some(v) = meta.get(field) { fm.push((field, v.clone())); }
         }
     }
+    if history_lines.iter().any(|s|s.contains("reflect-local:")) || prior.is_some_and(|s|split_frontmatter(s).0.get("local_only").is_some_and(|v|v=="true")) {
+        fm.push(("local_only","true".into()));
+    }
     if !promoted.is_empty() { fm.push(("promoted", promoted.into())); }
     if scope == "project" && !proj_name.is_empty() { fm.push(("project", q(proj_name))); }
     if scope == "project" && !proj_root.is_empty() { fm.push(("project_root", proj_root.into())); }
@@ -2668,7 +2684,7 @@ pub(crate) fn auto_skills_context_for_prompt(
         if s.managed != "auto" || !project_scope_matches(&s.scope, &s.project_root, root) { continue; }
         let Ok(raw) = fs::read_to_string(&s.path) else { continue; };
         let (meta, body) = split_frontmatter(&raw);
-        if is_outbound_secret_page(&zones::canon(vault, &s.rel), &meta) { continue; }
+        if is_outbound_secret_page(&zones::canon(vault, &s.rel), &meta) || meta.get("local_only").is_some_and(|s|s=="true") { continue; }
         let (steps, pitfalls, verify, _) = parse_skill_sections(body);
         let cited = segment.contains(&s.id) || (!s.slug.is_empty() && segment.contains(&s.slug));
         let score = 2 * overlap(&format!("{} {}", s.name, s.use_when))
@@ -2768,7 +2784,7 @@ pub fn apply_dated_skill_actions(
             && project_scope_matches(&s.scope, &s.project_root, &eff_proot)
             && (s.id.eq_ignore_ascii_case(needle) || s.slug.eq_ignore_ascii_case(needle)));
         let sk = matches.next()?;
-        if matches.next().is_some() || !allowed_in_model_prompt(vault, &sk.rel) || !current_for_source(&sk) { return None; }
+        if matches.next().is_some() || !(allowed_in_model_prompt(vault, &sk.rel) || (src_note.starts_with("reflect-local:") && local_project_skill(vault,&sk,&eff_proot))) || !current_for_source(&sk) { return None; }
         Some(sk.clone())
     };
     let project_bound = |text: &str| crate::extract::has_skill_project_leak(text, &eff_pname)

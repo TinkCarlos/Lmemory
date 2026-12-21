@@ -33,7 +33,7 @@ pub(super) fn source_id(path: &Path) -> String {
     sha256_hex(path.as_os_str().as_encoded_bytes())
 }
 
-fn revision(sess: &RawSession, turns: &[RawTurn]) -> String {
+pub(super) fn revision(sess: &RawSession, turns: &[RawTurn]) -> String {
     let mut hash = sha2::Sha256::new();
     hash.update(sess.cwd.as_bytes());
     for turn in turns {
@@ -170,6 +170,7 @@ fn process(
     existing: &ExistingPages,
     progress: &mut ImportProgress,
 ) -> Result<&'static str, String> {
+    if st.local_only(&job.agent) {return Ok("excluded");}
     let day = NaiveDate::parse_from_str(&job.day, "%Y-%m-%d").map_err(|e| e.to_string())?;
     let mut origin: Option<RawSession> = None;
     let mut turns = Vec::new();

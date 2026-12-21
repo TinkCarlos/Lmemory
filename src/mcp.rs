@@ -104,6 +104,19 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
         else { json!({"name": "lmemory_status", "description": "Status", "inputSchema": {"type": "object"}}) },
     ];
     if may_write {
+        if !cfg.is_http && crate::ops::skills_on() && !crate::import::capture_disabled_by_env() {
+            if !full {
+                tools.push(json!({"name":"lmemory_reflect","description":"Workflow","inputSchema":{"type":"object","properties":{"workflow":{"type":"object"}},"required":["workflow"]}}));
+            } else {
+            tools.push(json!({"name":"lmemory_reflect","description":"Verified project procedure. Use hook session. Quote exact short result in final answer for local verification. No secrets. Report failed reuse by name.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{
+                    "project":sprop(),"session":sprop(),"name":sprop(),"trigger":sprop(),
+                    "steps":{"type":"array","items":sprop(),"minItems":2,"maxItems":12},
+                    "pitfalls":{"type":"array","items":sprop(),"maxItems":8},
+                    "verification":sprop(),"result":sprop(),"outcome":{"type":"string","enum":["verified","failed"]}},
+                    "required":["project","session","name","trigger","steps","verification","result","outcome"]}}));
+            }
+        }
         tools.push(json!({"name": "lmemory_note", "description": if full { "Append a one-sentence decision, correction, or note to today's notes page with git audit trail." } else { "Note" },
             "inputSchema": {"type": "object", "properties": {"text": sprop(), "kind": if full { json!({"type": "string", "enum": ["decision", "correction", "note"]}) } else { sprop() }}, "required": ["text"]}}));
         let mut cp = serde_json::Map::from_iter([("new".into(), sprop()), ("old".into(), sprop()), ("page".into(), sprop()),
@@ -290,6 +303,17 @@ fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: Reque
             let Some(v) = vault_opt else { return ("No vault configured: run the Lmemory one-line install, or set LMEMORY_VAULT (or the old name OBSIDIAN_VAULT) for this server.".into(), true, false); };
             let samp = cfg.ctx.lock().is_ok_and(|c| c.sampling_declared);
             (format!("{pfx}{}\nclient_sampling: {} (Lmemory does not use MCP sampling; with no key it borrows the agent's own CLI, see lmemory doctor)", crate::route::run_status_route(v), if samp { "declared" } else { "not declared" }), false, false)
+        }
+        "lmemory_reflect" if may_write && !cfg.is_http => {
+            let Some(v)=vault_opt else {return ("vault required".into(),true,false)};
+            let fields=match args.get("workflow") {
+                Some(Value::Object(obj)) if args.len()==1=>obj,
+                None=>args,
+                _=>return ("expected workflow object".into(),true,false),
+            };
+            let result=crate::ops::reflect::submit(v,fields);
+            cfg.invalidate_vault(v);
+            match result {Ok(msg)=>(msg,false,false),Err(e)=>(e,true,false)}
         }
         "lmemory_note" | "lmemory_correct" | "lmemory_learn" => {
             if !cfg.allow_write || (tool_name == "lmemory_learn" && !experience_digest_on()) { return (format!("unknown tool {tool_name}"), true, false); }
@@ -587,16 +611,12 @@ pub(crate) fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri
         return rpc_err(id_val, -32003, "ACCESS_DENIED", None);
     }
     let doc_type = meta.get("type").cloned().unwrap_or_default();
-    let doc_scope = crate::markdown::page_scope(&canon_rel, &meta);
-    if let Some(proj_arg) = qparams.get("project").filter(|s| !s.trim().is_empty()) {
-        if doc_type == "guardrail" && doc_scope != "global" {
-            let ok = RecallProjectCtx::from_arg(proj_arg).is_some_and(|ctx| {
-                ctx.matches_rule(meta.get("project").map_or("", String::as_str), meta.get("project_root").map_or("", String::as_str))
-            });
-            if !ok {
-                return rpc_err(id_val, -32003, "PROJECT_SCOPE_MISMATCH", None);
-            }
-        }
+    let doc_scope=crate::markdown::page_scope(&canon_rel,&meta);
+    if crate::route::project_bound_resource(&canon_rel,&meta) {
+        let ok=qparams.get("project").and_then(|p| RecallProjectCtx::from_arg(p)).is_some_and(|ctx| {
+            ctx.matches_rule(meta.get("project").map_or("",String::as_str),meta.get("project_root").map_or("",String::as_str))
+        });
+        if !ok {return rpc_err(id_val,-32003,"PROJECT_SCOPE_MISMATCH",None)}
     }
     let status = meta.get("status").cloned().unwrap_or_default();
     let today = crate::ops::effective_today().to_string();
@@ -826,7 +846,7 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
             Some(handle_resources_read(id_val, vault_opt, uri))
         }
         "tools/list" => {
-            let has_sk = vault_opt.is_some_and(|v| !skills_listing(v).is_empty());
+            let has_sk = (may_write && !cfg.is_http && crate::ops::skills_on() && !crate::import::capture_disabled_by_env()) || vault_opt.is_some_and(|v| !skills_listing(v).is_empty());
             Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {"tools": build_tools_list(cfg, may_write, has_users, env::var("LMEMORY_TOPICS").ok().as_deref() == Some("1"), has_sk)}}))
         }
         "tools/call" => {
@@ -925,6 +945,17 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     };
 
     if !is_http {
+        if env_flag_on("LMEMORY_SHARED_WORKER",false) && !crate::import::capture_disabled_by_env() {
+            if let Some(v)=cfg.default_vault.clone() {
+                for reviewing in [false,true] {
+                    let v=v.clone();
+                    std::thread::spawn(move ||loop {
+                        if let Err(e)=crate::import::live::drain_stage(&v,None,reviewing){eprintln!("lmemory: live recovery: {e}");}
+                        std::thread::sleep(Duration::from_secs(if reviewing {5} else {1}));
+                    });
+                }
+            }
+        }
         let (stdin, mut stdout) = (io::stdin(), io::stdout());
         for line in stdin.lock().lines().map_while(Result::ok) {
             let tr = line.trim(); if tr.is_empty() { continue; }

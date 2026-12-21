@@ -398,6 +398,8 @@ fn collect_managed_hook_scripts(v: &Value, out: &mut Vec<String>) {
     }
 }
 
+mod hooks;
+
 fn check_host_hooks(home: &Path, zh: bool) -> DoctorCheck {
     let codex_home = env::var("CODEX_HOME").ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)).unwrap_or_else(|| home.join(".codex"));
     let t3_base = env::var("T3_DATA_DIR").ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)).unwrap_or_else(|| home.join(".t3")).join("userdata/providers/antigravity");
@@ -445,7 +447,11 @@ fn check_host_hooks(home: &Path, zh: bool) -> DoctorCheck {
             }
         }
     }
+    let codex_cfg = codex_home.join("hooks.json");
+    let codex = fs::read_to_string(&codex_cfg).ok().filter(|raw| raw.contains("lmemory") && raw.contains("capture"))
+        .map(|_| hooks::inspect(&codex_cfg).unwrap_or_else(|error| json!({"unavailable":error})));
     let details = json!({
+        "codex": codex,
         "managed_configs": managed,
         "missing_scripts": missing_scripts,
         "missing_stop_arg": missing_stop_arg,
@@ -469,6 +475,14 @@ fn check_host_hooks(home: &Path, zh: bool) -> DoctorCheck {
             fix: String::new(),
             details,
         };
+    }
+    if let Some(states) = codex {
+        if ["sessionStart","userPromptSubmit","stop","sessionEnd"].iter().any(|k| states[*k] != "trusted") {
+            return DoctorCheck { id:"host_hooks",status:"note",reason_code:"CODEX_HOOKS_NEED_REVIEW",
+                message: if zh {format!("Codex 采集未确认，请用 /hooks 核对运行状态 {states}")}
+                    else {format!("Codex capture unverified. Review /hooks {states}")},
+                fix:"codex /hooks".into(), details };
+        }
     }
     if managed == 0 {
         return DoctorCheck {

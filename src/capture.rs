@@ -888,7 +888,10 @@ fn recollect_prompt_inner(vault: &Path, text: &str, agent: &str, session_id: &st
             }
         }
     }
-    let rendered = render_recollected_hits(&hits);
+    let mut rendered = render_recollected_hits(&hits);
+    if !quiet && !skip_side_effects && Path::new(cwd).is_absolute() {
+        if let Some(s)=crate::ops::reflect::suggest(vault,&project_root(cwd),text) {rendered.push_str(&format!("\n{s}"));}
+    }
     if !skip_side_effects && rendered.is_empty() {
         let stamp = state_dir().join(format!("recall-refresh-{}.stamp", &sha256_hex(vault.to_string_lossy().as_bytes())[..12]));
         let stale = fs::metadata(&stamp).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_none_or(|d| d.as_secs() >= 60);
@@ -1096,29 +1099,37 @@ fn capture_reflect_state_file(agent: &str, sid: &str, tf: &Path) -> PathBuf {
     state_dir().join(format!("capture-reflect-{agent}-{}.json", &sha256_hex(key.as_bytes())[..16]))
 }
 
-// Some Codex hosts emit start/prompt but omit Stop. Only check the file
-// observed by this project's own previous hook, never walk old sessions.
-fn resume_codex_capture(vault: &Path, cwd: &str, sid: &str, file: &str, remember: bool) {
-    if !import::agent_allowed("codex") || import::capture_disabled_by_env() || !consented() || !Path::new(cwd).is_absolute()
-        || import::is_eval_or_temp_cwd(cwd) || import::excluded_project(cwd)
-        || session_opted_out("codex", sid) { return; }
-    let root = project_root(cwd);
-    if crate::assist::enabled_for(vault, &root) {
-        spawn_detached_args(&["capture".as_ref(), "--vault".as_ref(), vault.as_os_str(),
-            "--agent".as_ref(), "codex".as_ref(), "import-bg".as_ref(), file.as_ref(),
-            sid.as_ref(), root.as_ref(), if remember { "handoff-prompt" } else { "handoff-start" }.as_ref()]);
+fn queue_live(v:&Path, agent:&str, sid:&str, file:&str, cwd:&str, event:&str,prompt:&str) {
+    if in_distill_env() {return}
+    match import::live::enqueue(v,agent,sid,file,cwd,event,prompt) {
+        Ok(Some(id))=>spawn_detached_args(&["capture".as_ref(),"--vault".as_ref(),v.as_os_str(),"drain".as_ref(),id.as_ref()]),
+        Ok(None)=>{},
+        Err(e)=>eprintln!("lmemory: could not queue {agent} event: {e}"),
     }
+}
+
+fn reflection_hint(v:&Path,agent:&str,sid:&str,cwd:&str)->String{
+    if !crate::ops::skills_on() || !import::read_import_state().is_ok_and(|st|st.consent && st.applies_to(v))
+        || !import::agent_allowed(agent) || import::capture_disabled_by_env() || import::excluded_project(cwd)
+        || import::is_eval_or_temp_cwd(cwd) || session_opted_out(agent,sid) || sid.is_empty() {return String::new()}
+    format!("For a reusable procedure before replying call lmemory_reflect with workflow object: session={agent}:{sid}, project (absolute), name, trigger, steps[], verification, outcome=verified|failed, result (exact short quote also in final answer), optional pitfalls[]. No secrets, proposals or ordinary Q&A. Use lmemory_correct for explicit lasting rules.")
 }
 
 pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let (mut which, mut agent, mut vault_ov, mut rest, mut i) = (String::new(), "claude".to_string(), vault_opt.map(Path::to_path_buf), Vec::new(), 0);
     while i < args.len() {
         match args[i].as_str() {
-            "--agent" if i + 1 < args.len() => { if matches!(args[i + 1].as_str(), "claude" | "codex" | "cursor") { agent = args[i + 1].clone(); } i += 2; }
+            "--agent" if i + 1 < args.len() => { if matches!(args[i + 1].as_str(), "claude" | "codex" | "cursor" | "opencode") { agent = args[i + 1].clone(); } i += 2; }
             "--vault" if i + 1 < args.len() => { vault_ov = Some(expand_tilde(&args[i + 1])); i += 2; }
             s if which.is_empty() && !s.starts_with('-') => { which = s.into(); i += 1; }
             _ => { rest.push(args[i].clone()); i += 1; }
         }
+    }
+    if matches!(which.as_str(),"drain"|"status"|"enable-opencode-local") {
+        let Some(v)=vault_ov.or_else(||vault_path(None)).filter(|p|p.is_dir()) else {return 2};
+        if which=="status" {println!("{}",import::live::status(&v));return 0}
+        let result=if which=="enable-opencode-local" {import::live::enable_opencode(&v)} else {import::live::drain(&v,rest.first().map(String::as_str))};
+        return match result {Ok(())=>0,Err(e)=>{eprintln!("lmemory: {e}");1}};
     }
     if !import::agent_allowed(&agent) && which!="start" { return 0; }
     if which == "import-bg" {
@@ -1204,7 +1215,9 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 if !tstr.is_empty() && Path::new(&tstr).is_file() { let (sc, _) = scan_agent_transcript(&agent, &sid, Path::new(&tstr)); mark_rehyd(sc.compacts); }
             }
             if agent == "codex" {
-                if let Some(v) = &res_v { resume_codex_capture(v, &cwd, &sid, &tstr, false); }
+                if let Some(v)=&res_v { if !in_distill_env() && consented() && !import::capture_disabled_by_env() && crate::config::vault_state_dir(v).join("live").is_dir() {
+                    spawn_detached_args(&["capture".as_ref(),"--vault".as_ref(),v.as_os_str(),"drain".as_ref()]);
+                }}
             }
             let mode = env::var("LMEMORY_INJECT").unwrap_or_default();
             if mode != "0" { if let Some(v) = res_v.filter(|p| p.is_dir()) { let t = hook_start(&v, &cwd, &mode, &agent, &sid); if !t.is_empty() {
@@ -1219,8 +1232,8 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                 let quiet = session_nocapture(&agent, &sid, contains_no_capture(&text) || sc_opt.as_ref().is_some_and(|(s, _)| s.nocapture))
                     || import::excluded_project(&cwd);
                 let skip_capture = quiet || import::is_eval_or_temp_cwd(&cwd) || import::is_eval_prompt_text(&text);
-                if agent == "codex" && !skip_capture {
-                    resume_codex_capture(v, &cwd, &sid, &tstr, true);
+                if matches!(agent.as_str(),"codex"|"opencode") && !skip_capture && (agent=="opencode" || !tstr.is_empty()) {
+                    queue_live(v,&agent,&sid,&tstr,&cwd,"prompt",&text);
                 }
                 if !import::capture_disabled_by_env() { append_correction_candidate(v, &agent, &sid, &cwd, &text, skip_capture); }
                 if agent != "cursor" {
@@ -1228,12 +1241,19 @@ pub fn cli_capture(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                     if mode != "0" {
                         let rehyd = if let Some((ref sc, true)) = sc_opt { reset_session_recalled(v, &agent, &sid); mark_rehyd(sc.compacts); start_text(v, &cwd, &mode) } else { String::new() };
                         let rec = recollect_prompt_inner(v, &text, &agent, &sid, &cwd, quiet, skip_capture);
-                        let comb = match (!rehyd.is_empty(), !rec.is_empty()) { (true, true) => format!("{rehyd}\n\n{rec}"), (true, false) => rehyd, (false, true) => rec, _ => String::new() };
+                        let mut comb = match (!rehyd.is_empty(), !rec.is_empty()) { (true, true) => format!("{rehyd}\n\n{rec}"), (true, false) => rehyd, (false, true) => rec, _ => String::new() };
+                        if !skip_capture && matches!(agent.as_str(),"codex"|"opencode") {
+                            let hint=reflection_hint(v,&agent,&sid,&cwd);
+                            if !hint.is_empty(){comb.push_str(&format!("\n{hint}"));}
+                        }
                         if !comb.is_empty() { println!("{}", json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": comb}})); }
                     }
                 }
             } }
             emit_cursor("prompt", &agent);
+        }
+        "turn" | "end" | "interrupt" if matches!(agent.as_str(),"codex"|"opencode")=>{
+            if let Some(v)=&res_v {queue_live(v,&agent,&sid,&tstr,&cwd,&which,"");}
         }
         "turn" | "end" => {
             if let Some(ref v) = res_v { if !tstr.is_empty() && Path::new(&tstr).is_file() && consented() && !import::capture_disabled_by_env() && !import::is_eval_or_temp_cwd(&cwd) {
@@ -1355,7 +1375,7 @@ fn agy_reflect_state_file(cid: &str, tf: &Path) -> PathBuf {
     agy_scan_state_file(cid).with_file_name(format!("agy-reflect-{}.json", &sha256_hex(key.as_bytes())[..16]))
 }
 
-fn should_reflect_from_asks(sf: &Path, asks: &[String], action_count: usize) -> (bool, usize, usize) {
+pub(crate) fn should_reflect_from_asks(sf: &Path, asks: &[String], action_count: usize) -> (bool, usize, usize) {
     let total = asks.len();
     if total == 0 { return (false, 0, action_count); }
     let st: ReflectThrottleState = fs::read_to_string(sf).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -1495,6 +1515,11 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                     let quiet = session_nocapture("antigravity", cid, contains_no_capture(&unwr) || sc_opt.as_ref().is_some_and(|(s, _)| s.nocapture))
                         || import::excluded_project(&cwd);
                     let skip_capture = quiet || is_eval_cwd || import::is_eval_prompt_text(&unwr);
+                    if !skip_capture {
+                        queue_live(v,"antigravity",cid,ts,&cwd,"prompt",&text);
+                        let hint=reflection_hint(v,"antigravity",cid,&cwd);
+                        if mode!="0" && !hint.is_empty(){steps.push(json!({"systemMessage":{"systemMessage":hint}}));}
+                    }
                     if !import::capture_disabled_by_env() { append_correction_candidate(v, "antigravity", cid, &cwd, &text, skip_capture); }
                     let inj = if mode == "0" { String::new() } else { recollect_prompt_inner(v, &text, "antigravity", cid, &cwd, quiet, skip_capture) };
                     if !inj.is_empty() { steps.push(json!({"systemMessage": {"systemMessage": inj}})); }
@@ -1503,17 +1528,8 @@ pub fn cli_agy_hook(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if steps.is_empty() { println!("{{}}"); } else { println!("{}", json!({"injectSteps": steps})); }
         }
         "stop" | "end" => {
-            if !ts.is_empty() && Path::new(ts).is_file() && !in_distill_env() && !import::capture_disabled_by_env() && !is_eval_cwd && consented() {
-                let mut bg_args: Vec<&std::ffi::OsStr> = vec![std::ffi::OsStr::new("agy-hook")];
-                if let Some(ref v) = res_v {
-                    bg_args.push(std::ffi::OsStr::new("--vault"));
-                    bg_args.push(v.as_os_str());
-                }
-                bg_args.extend([std::ffi::OsStr::new("import-bg"), std::ffi::OsStr::new(ts), std::ffi::OsStr::new(cid), std::ffi::OsStr::new(&cwd), std::ffi::OsStr::new(&sub)]);
-                let lock_name = agy_import_lock_name(cid, ts);
-                if sub == "end" || !matches!(try_acquire_named_lock(&lock_name), Ok(None)) {
-                    spawn_detached_args(&bg_args);
-                }
+            if !cid.is_empty() && !in_distill_env() && !import::capture_disabled_by_env() && !is_eval_cwd && consented() {
+                if let Some(v)=res_v {queue_live(&v,"antigravity",cid,ts,&cwd,&sub,"");}
             }
             println!("{{}}");
         }

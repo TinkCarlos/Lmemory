@@ -1,5 +1,48 @@
 # Auto-capture: what is written down, when, and what it costs
 
+## Live capture in the Rust engine
+
+Codex uses the existing start, prompt, turn and end commands. Run `lmemory doctor --json` in the project and
+check the Codex event states. Review changed commands in Codex `/hooks`. Lmemory never writes hook trust.
+Antigravity uses its existing PreInvocation and Stop integration. OpenCode 2.x uses a local plugin and reads
+one session from the host database. Enable it only for an already authorized vault.
+
+```sh
+python3 scripts/enable_opencode_live.py --vault "$LMEMORY_VAULT"
+lmemory --vault "$LMEMORY_VAULT" capture status
+lmemory --vault "$LMEMORY_VAULT" capture drain
+```
+
+Start a fresh OpenCode server to load the plugin. The opt-in records a time boundary for a newly added channel.
+Existing authorizations remain in force. Re-running it preserves the first boundary. The installer leaves the
+MCP server selection alone. Use the same vault in all clients. To stop the plugin, remove only the installed
+`lmemory-capture.js` and restart OpenCode. Revoke capture separately when needed.
+
+The queue in the per-vault state directory contains local source identifiers, paths and prompt hashes.
+New notices for the same session replace older notices. A worker publishes eligible completed turns and
+checks the saved text before attempting model work. It reconciles edits and incomplete days against the
+source transcript. Hook workers process their own session first. The shared stdio worker checks capture notices every second
+and pending reflections every five seconds. Local capture and model processing use separate locks.
+The `.receipt` file records `indexed_at` and, when applicable, `reflection_queued_at`. A separate
+`.reflected` receipt records the review outcome. A queued request alone cannot attest to a completed model call. Standalone installs
+can use `capture drain`. Check the live receipt and the history job output separately. An unknown model
+outcome requires reconciliation before any replay. Local-only capture never enables a new model provider.
+
+With a writable local MCP, a model can submit a project procedure using `lmemory_reflect`. The compact
+schema accepts a `workflow` object. The full schema exposes the fields directly. Use the session from
+the current hook, an absolute project path, a short name and trigger, 2–12 steps, an optional list of
+pitfalls, a verification method, an outcome of `verified` or `failed`, and a short result quoted in the
+final answer. Omit raw credentials. The tool checks the source, scope and observed actions. Pending
+candidates can be checked again at the end of the turn. A failed reuse can suppress the corresponding
+version from project suggestions. Skill rank measures the procedural suggestion only. The ordinary
+answer and its evidence keep their separate confidence rating. For a lasting correction use
+`lmemory_correct`. Project-bound resource reads must preserve the project parameter of the returned URI.
+
+Use `python3 tests/verify_live_capture.py --help` for isolated replay against an authorized local session.
+The verifier uses a disposable vault, disables model calls and sends several notices for one real session.
+
+## Historical Python implementation and measurements
+
 How Lmemory turns sessions into "what was decided" lines, how it lives next to another collector, and what moving the
 work from the nightly run to the end of each session costs. Code: `import_sessions.py`, `lmemory_capture.py`,
 `answer_cards.py`. Measured on the author's machine on 2026-10-30 unless said otherwise.

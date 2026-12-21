@@ -4,14 +4,7 @@ use super::*;
 pub(super) fn discover() -> Vec<(&'static str, PathBuf)> {
     let home = home_dir();
     let mut sources = Vec::new();
-    let db = env::var("LMEMORY_OPENCODE_DB").map(|s| expand_tilde(&s)).unwrap_or_else(|_| {
-        env::var("XDG_DATA_HOME")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(|v| expand_tilde(&v))
-            .unwrap_or_else(|| home.join(".local/share"))
-            .join("opencode/opencode.db")
-    });
+    let db = opencode_path();
     if !db.as_os_str().is_empty() && !matches!(db.try_exists(), Ok(false)) {
         sources.push(("opencode", db));
     }
@@ -111,6 +104,9 @@ fn action(t: &mut RawTurn, name: &str, args: &Value) {
 }
 
 pub(super) fn read_opencode(path: &Path, only: Option<&str>) -> Result<Vec<RawSession>, String> {
+    read_opencode_rows(path,only,false)
+}
+pub(super) fn read_opencode_rows(path:&Path,only:Option<&str>,final_only:bool)->Result<Vec<RawSession>,String>{
     if !fs::symlink_metadata(path).map_err(|e| e.to_string())?.is_file() {
         return Err("expected a regular database file".into());
     }
@@ -205,11 +201,15 @@ pub(super) fn read_opencode(path: &Path, only: Option<&str>) -> Result<Vec<RawSe
             }
             let ts = DateTime::<Utc>::from_timestamp_millis(millis).ok_or("invalid message time")?;
             accepting = user_message(s, &texts, &ts.to_rfc3339())?;
+        } else if role=="synthetic" && msg["metadata"]["notice"]=="restart" {
+            // OpenCode resumes the outstanding human request after a service restart.
+            continue;
         } else if role != "assistant" || msg["summary"] == true {
             accepting = false;
         } else if !reverted && accepting && msg["error"].is_null() {
             if let Some(t) = s.turns.last_mut() {
-                if !texts.is_empty() {
+                // A failed or unfinished retry must not erase an earlier completed answer.
+                if !texts.is_empty() && (!final_only || msg["finish"]=="stop") {
                     t.answer = texts.join("\n");
                 }
                 for p in parts.iter().filter(|p| p["type"] == "tool" && p["state"]["status"] == "completed") {
@@ -436,4 +436,15 @@ fn read_gemini(path: &Path) -> Result<Vec<RawSession>, String> {
     } else {
         Ok(Vec::new())
     }
+}
+
+pub(super) fn opencode_path() -> PathBuf {
+    env::var("LMEMORY_OPENCODE_DB").map(|s| expand_tilde(&s)).unwrap_or_else(|_| {
+        env::var("XDG_DATA_HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| expand_tilde(&v))
+            .unwrap_or_else(|| home_dir().join(".local/share"))
+            .join("opencode/opencode.db")
+    })
 }

@@ -132,13 +132,13 @@ pub(crate) fn in_valid_window(from: &str, until: &str, today: &str) -> bool {
 pub(crate) fn model_source_allowed(rel: &str, meta: &BTreeMap<String, String>, allow_sessions: bool) -> bool {
     let field = |key: &str| meta.get(key).map_or("", String::as_str);
     if rel.starts_with("03 资料与证据/") || rel.starts_with("Clippings/")
-        || field("type") == "correction-candidates"
+        || field("type") == "correction-candidates" || field("local_only")=="true"
         || crate::redact::is_outbound_secret_page(rel, meta)
         || (!field("project_root").is_empty() && crate::import::excluded_project(field("project_root")))
     { return false; }
     let session = rel.starts_with("05 时间日志/会话摘录/") || field("type") == "session-excerpt";
     let sid = field("session");
-    (!session || (allow_sessions && crate::import::agent_allowed(field("agent")))) && (sid.is_empty() || !crate::capture::session_opted_out(field("agent"), sid))
+    (!session || (allow_sessions && crate::import::agent_allowed(field("agent")) && !crate::import::local_only_agent(field("agent")))) && (sid.is_empty() || !crate::capture::session_opted_out(field("agent"), sid))
 }
 
 pub(crate) fn page_scope(canon_rel: &str, meta: &BTreeMap<String, String>) -> String {

@@ -58,7 +58,8 @@ OPERATIONS, HOOKS & NIGHTLY SUBCOMMANDS:
   recall [--query Q] [--json] [--rebuild] ...    Direct index refresh / JSON recall
   lookup --vault V [--query Q] [--suggest] ...   Canonical alias lock lookup
   zones <real|install-path|lang> <VAULT> [REL]   Zone prefix mapping resolver
-  capture <start|prompt|turn|end> [--agent ...]  Claude/Codex/Cursor lifecycle hook
+  capture <start|prompt|turn|end|interrupt> [--agent ...]  Lifecycle hook
+  capture <status|drain|enable-opencode-local>  Local capture queue and new OpenCode opt-in
   agy-hook <start|prompt|stop|import-bg> ...     Antigravity lifecycle hook
   exec-gate                                      Pre-tool Clippings & Obsidian safety gate
   recollect [--json] <text>                      Prompt-time subconscious recollection
