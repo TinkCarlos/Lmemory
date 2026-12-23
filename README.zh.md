@@ -18,7 +18,7 @@ Lmemory 让多个编程助手共用一份本地 Markdown 记忆库。它能保�
 >
 > **出处**　`02 经验与方法/发版日（改）.md`，2026 年 11 月 4 日。
 
-在 2.5.3 的中文演示库里，`lmemory_ask` 将这条查询标为 `related`，并把改期记录排在首位。助手要读到原文写着「发版改到每周二上午，不再周五，因为测试周一才跑完」，才能同时回答时间和原因。
+在 2.5.4 的中文演示库里，`lmemory_ask` 将这条查询标为 `related`，并把改期记录排在首位。助手要读到原文写着「发版改到每周二上午，不再周五，因为测试周一才跑完」，才能同时回答时间和原因。
 
 ## 快速开始
 
@@ -27,7 +27,7 @@ Lmemory 让多个编程助手共用一份本地 Markdown 记忆库。它能保�
 已有 [uv](https://docs.astral.sh/uv/) 和 Git 时，运行下面的命令。首次运行会下载程序。演示用临时库，不接入你的客户端，也不读取你的聊天历史。
 
 ```sh
-uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.5.3 lmemory demo --lang zh
+uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.5.4 lmemory demo --lang zh
 ```
 
 看前两个问题的结果。即使问句里带着「周五」，排在前面的仍应是改到周二的那页。演示结束后临时库会自动清理。

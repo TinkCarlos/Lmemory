@@ -23,7 +23,7 @@ In the bundled demo, a team originally shipped on Friday afternoons. Two days la
 > **Source**<br>
 > `02 Methods/Release day, changed.md`, November 4, 2026.
 
-On the English demo vault in 2.5.3, `lmemory_ask` marks this query `related` and ranks the updated note first. The agent should read the cited passage before giving a reason for the change. The earlier note is still there if you want to check the history.
+On the English demo vault in 2.5.4, `lmemory_ask` marks this query `related` and ranks the updated note first. The agent should read the cited passage before giving a reason for the change. The earlier note is still there if you want to check the history.
 
 ## Quick start
 
@@ -32,7 +32,7 @@ On the English demo vault in 2.5.3, `lmemory_ask` marks this query `related` and
 With [uv](https://docs.astral.sh/uv/) and Git installed, run the following command. The first run downloads the software. The demo uses a temporary vault and leaves your client settings and chat history alone.
 
 ```sh
-uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.5.3 lmemory demo --lang en
+uvx --from git+https://github.com/TinkCarlos/Lmemory@v2.5.4 lmemory demo --lang en
 ```
 
 Look at the first two results. Even the question about Friday should bring back the Tuesday decision. The demo removes its temporary vault when it finishes.

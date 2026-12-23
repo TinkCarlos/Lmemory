@@ -717,8 +717,8 @@ pub(crate) fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri
                 },
                 _ => start_line.saturating_add(80),
             };
-            if end_line < start_line || (end_line - start_line + 1) > MAX_RESOURCE_LINES_SPAN {
-                return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "line span must be 1..=200"})));
+            if end_line < start_line {
+                return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "end_line must be >= start_line"})));
             }
             if let Some(exp_sha) = qparams.get("expected_sha256").map(String::as_str).filter(|s| !s.is_empty()) {
                 if !valid_sha256_hex(exp_sha) {
@@ -740,13 +740,16 @@ pub(crate) fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri
             if total_lines > 0 && start_line > total_lines {
                 return rpc_err(id_val, -32602, "INVALID_PARAMS", Some(json!({"reason": "start_line exceeds total_lines", "total_lines": total_lines})));
             }
+            // A long request stops at its original end even when the last page fits one window.
+            let bounded = end_line - start_line >= MAX_RESOURCE_LINES_SPAN
+                || qparams.get("bounded").is_some_and(|v| v == "1");
+            let range_end = end_line.min(total_lines);
+            let last_line = if bounded { range_end } else { total_lines };
             let mut text = String::new();
             let mut emitted = 0usize;
             let mut actual_end = if total_lines == 0 { 0 } else { start_line.saturating_sub(1) };
-            let mut truncated_bytes = false;
-            let mut line_truncated = false;
             let mut next_offset_chars: Option<usize> = None;
-            for lno in start_line..=end_line.min(total_lines) {
+            for lno in (start_line..=range_end).take(MAX_RESOURCE_LINES_SPAN) {
                 let raw_l = all_lines[lno - 1];
                 let line_s = if redact_on { crate::redact::redact(raw_l) } else { raw_l.to_string() };
                 if emitted == 0 && (offset_chars > 0 || line_s.len() > MAX_RESOURCE_SLICE_BYTES) {
@@ -758,8 +761,6 @@ pub(crate) fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri
                     actual_end = lno;
                     emitted = 1;
                     if more_in_line {
-                        line_truncated = true;
-                        truncated_bytes = true;
                         next_offset_chars = Some(next_off);
                         break;
                     }
@@ -767,7 +768,6 @@ pub(crate) fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri
                 }
                 let extra = line_s.len() + usize::from(emitted > 0);
                 if emitted > 0 && text.len() + extra > MAX_RESOURCE_SLICE_BYTES {
-                    truncated_bytes = true;
                     break;
                 }
                 if emitted > 0 { text.push('\n'); }
@@ -775,16 +775,26 @@ pub(crate) fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri
                 emitted += 1;
                 actual_end = lno;
             }
-            let has_more = line_truncated || truncated_bytes || actual_end < total_lines;
-            let next_cursor: Option<String> = if let Some(no) = next_offset_chars {
+            let mut next_cursor = if let Some(no) = next_offset_chars {
                 Some(format!("view=lines&start_line={actual_end}&end_line={end_line}&offset_chars={no}&expected_sha256={source_sha256}"))
-            } else if actual_end < total_lines {
+            } else if actual_end < last_line {
                 let next_start = actual_end + 1;
-                let next_end = (next_start + (end_line - start_line)).min(total_lines);
+                let next_end = if bounded {
+                    last_line
+                } else {
+                    (next_start + (end_line - start_line)).min(total_lines)
+                };
                 Some(format!("view=lines&start_line={next_start}&end_line={next_end}&expected_sha256={source_sha256}"))
             } else {
                 None
             };
+            if let Some(cursor) = &mut next_cursor {
+                if bounded { cursor.push_str("&bounded=1"); }
+                if let Some(project) = qparams.get("project") {
+                    cursor.push_str("&project=");
+                    cursor.push_str(&crate::route::percent_encode_vault_rel(project));
+                }
+            }
             json!({
                 "rel": norm_rel,
                 "source_sha256": source_sha256,
@@ -792,10 +802,10 @@ pub(crate) fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri
                 "line_start": start_line,
                 "line_end": actual_end,
                 "offset_chars": offset_chars,
-                "line_truncated": line_truncated,
+                "line_truncated": next_offset_chars.is_some(),
                 "next_offset_chars": next_offset_chars,
                 "next_cursor": next_cursor,
-                "has_more": has_more,
+                "has_more": next_cursor.is_some(),
                 "text": text,
             })
         }
@@ -854,7 +864,7 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
         "resources/templates/list" => Some(json!({"jsonrpc": "2.0", "id": id_val, "result": {"resourceTemplates": [
             {"uriTemplate": "lmemory://vault/{rel}?view=outline", "name": "page-outline", "description": "Read Markdown H1-H6 outline and source_sha256", "mimeType": "application/json"},
             {"uriTemplate": "lmemory://vault/{rel}?view=section&section_id={section_id}&expected_sha256={expected_sha256}&offset_chars={offset_chars}&max_bytes={max_bytes}", "name": "page-section", "description": "Read one section with CAS expected_sha256 and lossless UTF-8 paging", "mimeType": "application/json"},
-            {"uriTemplate": "lmemory://vault/{rel}?view=lines&start_line={start_line}&end_line={end_line}&expected_sha256={expected_sha256}", "name": "page-lines", "description": "Read bounded line range from a vault Markdown page", "mimeType": "application/json"}
+            {"uriTemplate": "lmemory://vault/{rel}?view=lines&start_line={start_line}&end_line={end_line}&expected_sha256={expected_sha256}", "name": "page-lines", "description": "Read up to 200 lines or 32 KiB per page. For longer ranges, replace the URI query with next_cursor while has_more is true.", "mimeType": "application/json"}
         ]}})),
         "resources/read" => {
             let uri = obj.get("params").and_then(|p| p.get("uri")).and_then(Value::as_str).unwrap_or("");
@@ -1309,6 +1319,35 @@ mod tests {
         assert!(sk_after.contains("status: active"), "sk_after={sk_after}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resources_read_pages_only_the_requested_long_range() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = crate::tests::TestEnvGuard::new();
+        env.remove("LMEMORY_REDACT");
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+        let source = fs::read_to_string(docs.join("DETAILS.md")).unwrap();
+        let read = |query: &str| -> Value {
+            let uri = format!("lmemory://vault/DETAILS.md?{query}");
+            let response = handle_resources_read(json!(1), Some(&docs), &uri);
+            assert!(response["error"].is_null(), "{}", response["error"]);
+            serde_json::from_str(response["result"]["contents"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let first = read("view=lines&start_line=5&end_line=205&project=/work/A%26B");
+        assert_eq!(first["line_end"], 204);
+        assert_eq!(first["has_more"], true);
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let params = parse_query_params(cursor).unwrap();
+        assert_eq!(params["project"], "/work/A&B");
+        assert_eq!(params["expected_sha256"], first["source_sha256"]);
+        let last = read(cursor);
+        assert_eq!(last["line_start"], 205);
+        assert_eq!(last["line_end"], 205);
+        assert_eq!(last["has_more"], false);
+        assert!(last["next_cursor"].is_null());
+        let text = format!("{}\n{}", first["text"].as_str().unwrap(), last["text"].as_str().unwrap());
+        assert_eq!(text, source.lines().skip(4).take(201).collect::<Vec<_>>().join("\n"));
     }
 
     #[test]

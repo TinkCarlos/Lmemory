@@ -21,7 +21,7 @@ const RESOURCE_LINE_PAD: usize = 20;
 const MAX_RESOURCE_URI_LEN: usize = 4096;
 const MODEL_KEY_CANON: &str = "90 系统文件/自动化/自进化钥匙.md";
 
-fn percent_encode_vault_rel(rel: &str) -> String {
+pub(crate) fn percent_encode_vault_rel(rel: &str) -> String {
     let mut out = String::with_capacity(rel.len() + 16);
     for &b in rel.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {

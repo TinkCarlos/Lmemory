@@ -4,6 +4,12 @@
 
 Nothing yet.
 
+## 2.5.4 — 2026-12-23
+
+- MCP `resources/read` now accepts line ranges longer than 200 lines. Each page contains up to 200 lines and 32 KiB of text. Follow `next_cursor` until the requested end line or the end of the file.
+- Continuation requests preserve the project, file version and character offset, including when a long line spans multiple pages.
+- Updated the MCP resource template and agent instructions to explain how to read the next page.
+
 ## 2.5.3 — 2026-12-21
 
 - Record a validated model response before publishing the local excerpt. A failed write leaves a `received` receipt and the same input revision is protected against duplicate calls. Use `capture status` and `import --queue-status` to identify unpublished results.
