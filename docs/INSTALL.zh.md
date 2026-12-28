@@ -132,6 +132,8 @@ lmemory import --queue-status
 
 **复核已有历史**。先执行 `lmemory import --review-history --dry-run` 查看影响，再执行 `lmemory import --review-history` 在本地核对自动摘录、历史提炼依据和规则归属。该操作不调用模型。原件按内容摘要保存在当前库的状态目录 `review-originals/`，规则清单在 `rule-review/history/`。证据不足的旧摘要保留原文并标为 `needs_review`，退出生效事实和摘要召回。确证误归或误激活的自动规则转为 `retired`。
 
+如需逐条定位待核摘要，可执行 `LMEMORY_PROGRESS=1 lmemory import --review-history --dry-run`。标准错误中的 `[progress]` 行提供原页 SHA-256、摘要行号和未通过原因。若能唯一定位，`source_line` 指向问答中对应发言的起始行。诊断不输出对话正文。局部文字或同一行的多个技术标识只帮助定位，不能据此确认摘要。完整原句还须符合发言人、记录时间、轮次、提炼范围、主体、作用域和旧值。
+
 需要模型从头复核时，在上面的完整预演命令中加 `--reprocess` 并明确选好获准的渠道。去掉 `--dry-run` 会保存这些渠道的持续授权并创建新队列。复核进度独立保存，保留原有摘要和未决请求。用 `--resume` 或 `--worker` 续跑已有任务。分渠道的 `running` 表示正在执行，`complete` 表示有新产出，`empty` 表示核对后无新增，`covered` 表示普通队列中已由其他入口处理。
 
 **明确选择模型整理后**，npx 的 `--import distill` 或 Python 安装脚本的 `--import-distill` 先完成本地导入，再启动后台任务。安装器默认每批 10 个会话日，`--distill-max 0` 表示不限制批大小。按本地日期拆分会话，优先处理明确的纠正和长期要求，在各渠道之间轮转。普通单轮闲聊、自动任务、私密摘录和排除项目不会自动发给模型。长对话可能分多次请求。
@@ -140,6 +142,17 @@ lmemory import --queue-status
 - `channels` 按渠道列出文件、解析、排除、写入和处理情况。`sessions` 是会话日数，`pages` 是摘录页数，`pending` 为待处理数，`empty` 表示已核对但没有可沉淀内容。`chars` 只是问答字符估算，不能代替模型实际输入 Token。
 - `queued` 表示已排队。后台按批推进。中断或额度不足时，后续已开启的夜间、日内任务和受支持的会话结束钩子可续跑。已授权的队列也可用 `lmemory import --resume` 处理一批或 `--worker` 连续处理。两者都会调用模型。直接执行 `import --distill` 不会自动创建队列，超过单次额度会显示 `limited`。
 - `partial` 表示存在失败、源内容变化或未决请求。先查看 `--queue-status`。进程中断或请求结果未知时，后台不会重发该项。只有通过服务端记录确认该次请求没有执行，才可用 `lmemory import --confirm-unexecuted JOB REVISION` 登记核对结果，两项参数均取自当前未决回执。该命令本身不会发送内容。无法核对时保留未决。
+- `--queue-status` 的 `unknown` 包括同一记忆库的实时采集和旧批次，`queue_unknown` 只计当前清单内的未决任务。两者有重叠。`pending` 等于 `ready` 加 `waiting_source`。前者表示已发现来源、尚需校验版本的候选，后者保留原任务，等来源恢复后再校验。缺源任务不占用批次名额。`failed` 可能包含仍在等待的可重试项，不能直接与 `pending` 相加。
+- 自动选择通道时，之前没有拿到明确结果的命令行会排到其他候选之后。冷却结束后仍可作为备选，成功调用后恢复原顺序。指定单一通道时保持原选择。当前请求结果未知时不会换通道重发。
+
+**旧版清单对账**。先运行 `lmemory import --reconcile-queue --dry-run` 看数量，再用 `lmemory import --reconcile-queue` 只更新本地回执。两条命令都不调用模型，不改写清单或摘录。该操作适用于没有版本号的历史清单。旧版工具动作规则仅在完整输入摘要与原清单一致、且两种解析得到相同问答时生效。
+
+Codex 在原目录把 `.jsonl` 压缩成 `.jsonl.zst` 后，队列可以在原文件缺失时找到压缩件。找到文件只代表来源可用，提交前仍须校验原清单版本和授权。已有回复但尚未确认写入的会话日会计入 `prior_received`，不占用新请求名额。
+
+用 `lmemory nightly --status` 离线查看维护时间、上次运行结果和待核实的请求。返回的 `open_receipts` 按维护步骤列出输入数和批次数，一个批次可能包含多个输入。共享 MCP 的 `lmemory_status` 也会在有待核实记录时返回 `nightly_open_receipts`。读取失败会标为 `unverified`。这些数量与会话日队列分开统计。查询状态不会发送或清除请求。
+
+- `covered` 表示已有提炼进度覆盖全部核验过的问答。`deferred` 表示保留已核实的进度，后续由原授权的任务处理剩余部分。两者都不代表新模型调用成功。
+- `needs_review` 表示证据待核实，停止自动提交。`changed` 表示输入仍不匹配，保留原任务。旧版程序将待核实项显示为 `changed`。结果未知、收到但未能发布的请求仍保留原回执，不能通过对账解除。
 - `lmemory import --revoke` 停止后续采集与队列处理。已经发出的请求和已有摘录会保留。单个会话可用 `#不记` 排除。证据来源、项目范围和技能处理规则见[对话提炼说明](SKILL_REFLECTION.md)。
 
 ## 从你自己的代码里用

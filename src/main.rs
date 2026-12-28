@@ -68,6 +68,7 @@ OPERATIONS, HOOKS & NIGHTLY SUBCOMMANDS:
   experience [digest|learn|suggest] ...          Experience card manager
   skills [nightly|list|show|use|adopt|promote|export|sync|undo] ...  Skill lifecycle & exporter
   nightly [--steps ...] [--dry-run]              12-step nightly self-evolution runner
+  nightly --status                               Read last run and outstanding maintenance receipts
   daily-evolution [--dry-run] [--if-due]         Daily seal + nightly runner
   backup [status|init|run|verify|restore|saved]  Encrypted restore-verified archive manager
   checkup [--days 60] [--json]                   Memory health & stale rule audit

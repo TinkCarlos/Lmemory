@@ -28,11 +28,34 @@ The `.receipt` file records `indexed_at` and, when applicable, `reflection_queue
 can use `capture drain`. Check the live receipt and the history job output separately. An unknown model
 outcome requires reconciliation before any replay. Local-only capture never enables a new model provider.
 
+Live jobs with a missing transcript appear as `waiting_source`. A shorter snapshot that would
+overwrite a more complete excerpt appears as `waiting_snapshot`. Both keep the job and the
+existing receipt. The worker checks again when the file changes or after a day without changes.
+
+An unresolved session day blocks that input. A new timeout still stops further submissions
+in the import pass. The daily report keeps history failures visible. A failed older queue does
+not prevent sealing an independently successful day when the entire queue predates that day.
+An unconfirmed query consolidation blocks that step even if the query log is rotated.
+
 A complete model response is recorded as `received` before publishing the excerpt. If publication fails,
 `capture status` reports `received` and `import --queue-status` lists the job under `unpublished`.
 The same input revision cannot trigger a second model call. A later capture with different evidence
 can be reviewed separately. The worker can repair a pending receipt on disk without contacting the
 provider. Check the final `complete` or `empty` status and the excerpt's `digest_turns` for coverage.
+
+An executed `nightly` run emits a single JSON report. Check each entry in `steps` for its state,
+reason and any details under the step's name. The standalone subcommands retain their own output.
+A previous response awaiting publication stays protected even if a later step fails validation
+or cannot persist its result. Query consolidation keeps one receipt for the entire uncommitted
+window. Answer cards can acknowledge individual pages after their saved text has been read back.
+Keep unresolved receipts until the service outcome or the corresponding write is verified.
+
+Use `lmemory nightly --status` to inspect the last run and its schedule offline. The
+`open_receipts` field groups outstanding maintenance inputs by step and distinct batch.
+One batch may cover multiple inputs. An unreadable ledger is marked `unverified`.
+The shared MCP status tool exposes the same groups as `nightly_open_receipts` when
+attention is needed. These counts exclude the session-day queue, which has its own
+`lmemory import --queue-status` report. Neither status check submits or clears a request.
 
 Antigravity plan mode keeps the original `/plan` turn in the excerpt. A supported user statement
 can supply evidence for a memory item independently of a separate follow-up question. This does
@@ -51,6 +74,27 @@ answer and its evidence keep their separate confidence rating. For a lasting cor
 Use `python3 tests/verify_live_capture.py --help` for isolated replay against an authorized local session.
 The verifier uses a disposable vault, disables model calls and sends several notices for one real session.
 
+### Verifying an original turn offline
+
+New Rust captures keep the question and the reply in the Markdown excerpt. Collection removes recognized
+host envelopes, applies the vault's existing local masking setting, trims outer whitespace and converts
+CRLF to LF. Interior blank lines and indentation survive. Only the allowed text blocks of a message
+contribute to the role text. Tool rows remain separate.
+
+The front matter records the one-based `turn_start` for the agent, session and day. For a digest item,
+find the part containing its `turn_idx` and read `turn_evidence[turn_idx - turn_start]`. Each entry holds
+the source timestamp when valid, the question's line count and separate SHA-256 hashes of the UTF-8
+user and assistant text. A missing timestamp or reply has a null value. The two-space continuation
+indent and the Markdown role labels are outside the hashes. Guardrail links still count from one within
+their linked part.
+
+Hashes detect a mismatch between the stored text and its metadata. They cannot authenticate a writer
+or prove a summary. On conflicting evidence the importer preserves the earlier excerpt. Review keeps
+its existing checks for the speaker, turn and claim. Older pages remain readable and gain evidence only
+when captured again from a compatible source. Avoid alternating writers on a vault because older engines
+that scan just the first 2,500 characters can miss a large header. A changed prompt in an approved history
+manifest still blocks replay.
+
 ## Safe restart of the macOS shared service
 
 Use the maintenance command from the matching checkout or installed package.
@@ -63,6 +107,12 @@ python3 extras/shared-mcp/install.py restart --wait 120
 For the first upgrade, install the new engine and run `python3 extras/shared-mcp/install.py install`.
 The installer protects the old worker with its existing file locks before upgrading the bridge.
 Check, restart and uninstall use the current user's private service directory.
+
+During a slow call the bridge answers startup probes, protocol negotiation, catalog requests
+and ping from the running worker's discovery metadata. Each tool call still carries that
+client's initialization to the same worker. The bridge never caches tool results or page data.
+Error `-32001` means the queue wait expired before submission. If the transport reports an
+unknown outcome, check the receipt before retrying a write.
 
 The supervisor watches foreground requests, capture and reflection. A busy restart waits up to
 120 seconds by default. Use `--wait 0` for an immediate refusal when busy. A timeout leaves the

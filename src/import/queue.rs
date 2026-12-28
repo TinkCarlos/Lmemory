@@ -20,6 +20,8 @@ pub(super) struct Job {
 
 #[derive(Serialize, Deserialize)]
 struct Plan {
+    #[serde(default)]
+    revision_version: u8,
     generation: String,
     batch: usize,
     jobs: Vec<Job>,
@@ -31,6 +33,23 @@ pub(super) fn key(sess: &RawSession, day: NaiveDate) -> String {
 
 pub(super) fn source_id(path: &Path) -> String {
     sha256_hex(path.as_os_str().as_encoded_bytes())
+}
+
+fn queue_sources(st: &ImportState) -> HashMap<String, PathBuf> {
+    let mut paths = HashMap::new();
+    for (agent, path) in discover_all_transcript_files() {
+        if !st.includes(agent) { continue; }
+        // Codex may compress a session in place after enqueue. A path match
+        // only locates the file. process() still verifies the full revision.
+        if agent == "codex" && path.extension().is_some_and(|s| s == "zst") {
+            let plain = path.with_extension("");
+            if fs::symlink_metadata(&plain).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                paths.entry(source_id(&plain)).or_insert_with(|| path.clone());
+            }
+        }
+        paths.insert(source_id(&path), path);
+    }
+    paths
 }
 
 pub(super) fn revision(sess: &RawSession, turns: &[RawTurn]) -> String {
@@ -83,7 +102,7 @@ pub(super) fn publish(v: &Path, st: &ImportState, batch: usize, mut jobs: Vec<Jo
         *n += 1;
         (!j.priority, *n)
     });
-    let plan = Plan { generation: st.queue_id.clone(), batch, jobs };
+    let plan = Plan { revision_version: 2, generation: st.queue_id.clone(), batch, jobs };
     write_verified(&manifest(v, &st.queue_id), &serde_json::to_vec(&plan).map_err(|e| e.to_string())?)
 }
 
@@ -96,7 +115,7 @@ fn read_receipt(v: &Path, id: &str) -> Result<Value, String> {
             let r: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
             if !matches!(
                 r["status"].as_str(),
-                Some("running" | "received" | "unknown" | "complete" | "empty" | "covered" | "excluded" | "failed" | "deferred" | "changed")
+                Some("running" | "received" | "unknown" | "complete" | "empty" | "covered" | "excluded" | "failed" | "deferred" | "changed" | "needs_review")
             ) || !r["generation"].is_string()
             {
                 return Err("invalid history receipt".into());
@@ -169,9 +188,26 @@ pub(super) fn uncertain(v: &Path, id: &str) -> Result<bool, String> {
     Ok(matches!(read_receipt(v, id)?["status"].as_str(), Some("running" | "unknown")))
 }
 
-pub(super) fn received(v: &Path, id: &str, revision: &str) -> Result<bool, String> {
+// Capture, nightly imports and history share a single receipt per session day.
+// Only a newly authorized review may revisit a previously settled generation.
+pub(super) fn blocks_submission(v: &Path, id: &str, revision: &str, start: usize, review: bool, generation: &str) -> Result<bool, String> {
     let row = read_receipt(v, id)?;
-    Ok(row["status"] == "received" && row["input_revision"].as_str().is_none_or(|r| r == revision))
+    Ok(match row["status"].as_str() {
+        Some("running" | "unknown" | "needs_review" | "changed") => true,
+        Some("failed") => row["not_submitted"] != true,
+        Some("complete" | "empty" | "covered") if !review || row["generation"] == generation => {
+            start == 0 || row["input_revision"] == revision
+                || row["review_offset"].as_u64().is_some_and(|offset| offset > start as u64)
+        }
+        _ => false,
+    })
+}
+
+pub(super) fn received(v: &Path, id: &str) -> Result<Option<String>, String> {
+    let row = read_receipt(v, id)?;
+    if row["status"] != "received" { return Ok(None); }
+    row["input_revision"].as_str().map(|r| Some(r.to_owned()))
+        .ok_or_else(|| "unpublished model response without an input revision".into())
 }
 
 // A process killed during a model call leaves a running receipt. Only a live
@@ -190,7 +226,7 @@ fn active(id: &str) -> Result<bool, String> {
     }
 }
 
-fn status(v: &Path, job: &Job, generation: &str) -> Result<String, String> {
+fn status(v: &Path, job: &Job, plan: &Plan) -> Result<String, String> {
     let row = read_receipt(v, &job.id)?;
     if matches!(row["status"].as_str(), Some("running" | "received")) && active(&job.id)? {
         return Ok("running".into());
@@ -198,11 +234,23 @@ fn status(v: &Path, job: &Job, generation: &str) -> Result<String, String> {
     if matches!(row["status"].as_str(), Some("running" | "unknown")) {
         return Ok("unknown".into());
     }
-    if row["status"] == "received" && row["input_revision"].as_str().is_none_or(|r| r == job.revision) {
+    if row["status"] == "received" {
         return Ok("received".into());
     }
-    if row["generation"] != generation {
+    // A legacy failure may have been a paid but unparsable reply.
+    if (plan.revision_version == 0 && !row.is_null() && row["generation"] != plan.generation)
+        || (row["status"] == "failed" && row["not_submitted"] != true)
+        || row["needs_review"] == true {
+        return Ok("needs_review".into());
+    }
+    if row["generation"] != plan.generation {
         return Ok("pending".into());
+    }
+    if job.reprocess && matches!(row["status"].as_str(), Some("complete" | "empty"))
+        && !matches!(row["review_state"].as_str(), Some("complete" | "empty" | "covered")) {
+        return Ok(if row["model_received"] == true && row["input_revision"] == job.revision {
+            "covered"
+        } else { "needs_review" }.into());
     }
     if job.reprocess {
         return Ok(row["review_state"].as_str().unwrap_or("pending").into());
@@ -222,6 +270,9 @@ pub(super) fn record(v: &Path, id: &str, generation: &str, state: &str, stats: &
         // Candidates are not committed items.
         row["new_items"] = json!(0);
     }
+    if state == "failed" && stats.sessions == 0 && stats.received_revision.is_none() {
+        row["not_submitted"] = json!(true);
+    }
     if stats.review_offset.is_some() {
         row["review_state"] = json!(state);
     } else {
@@ -232,44 +283,52 @@ pub(super) fn record(v: &Path, id: &str, generation: &str, state: &str, stats: &
             row["review_offset"] = prev["review_offset"].clone();
         }
     }
+    if state == "needs_review" {
+        // Older readers already treat changed inputs as non-retryable.
+        row["status"] = json!("changed");
+        row["review_state"] = json!("changed");
+        row["needs_review"] = json!(true);
+    }
     let bytes = row.to_string();
     write_verified(&receipt(v, id), bytes.as_bytes())?;
     Ok(sha256_hex(bytes.as_bytes()))
 }
 
-fn process(
-    v: &Path,
-    st: &ImportState,
-    job: &Job,
-    paths: &HashMap<String, PathBuf>,
-    existing: &ExistingPages,
-    progress: &mut ImportProgress,
-) -> Result<&'static str, String> {
-    if st.local_only(&job.agent) {return Ok("excluded");}
-    let day = NaiveDate::parse_from_str(&job.day, "%Y-%m-%d").map_err(|e| e.to_string())?;
+fn load_day(
+    job: &Job, day: NaiveDate, paths: &HashMap<String, PathBuf>, existing: &ExistingPages,
+    progress: &mut ImportProgress, format: ActionFormat, offline: bool,
+) -> Result<Option<(RawSession, Vec<RawTurn>)>, String> {
     let mut origin: Option<RawSession> = None;
     let mut turns = Vec::new();
     for source in &job.sources {
         let path = paths.get(source).ok_or("source missing")?;
+        if job.agent == "codex" && path.extension().is_some_and(|s| s == "zst") {
+            let actual = source_id(path);
+            if actual != *source && (job.sources.contains(&actual)
+                || !fs::symlink_metadata(path.with_extension("")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)) {
+                return Err("ambiguous Codex archive source".into());
+            }
+        }
         let sessions = if job.agent == "opencode" {
             sources::read_opencode(path, Some(job.database_session.as_deref().ok_or("missing database session")?))?
         } else {
-            read_source(&job.agent, path)?
+            read_source(&job.agent, path, format)?
         };
         for mut s in sessions {
             if key(&s, day) != job.id {
                 continue;
             }
             if s.nocapture {
+                if offline { return Ok(None); }
                 // A marker added after enqueue must also protect the previously imported excerpt.
                 crate::capture::persist_session_opt_out(&s.agent, &s.session_id)?;
                 if !crate::capture::session_opt_out_status(&s.agent, &s.session_id)? {
                     return Err("session opt-out was not persisted".into());
                 }
-                return Ok("excluded");
+                return Ok(None);
             }
             if is_excluded_eval_session(&s) || skip_session(existing, &s, s.nocapture, progress, None, true)? {
-                return Ok("excluded");
+                return Ok(None);
             }
             turns.extend(std::mem::take(&mut s.turns).into_iter().filter(|t| t.day == day));
             if origin.as_ref().is_none_or(|o| o.cwd.is_empty()) {
@@ -281,9 +340,84 @@ fn process(
     let mut turns = normalize_turns(&s.agent, turns);
     let expected: HashSet<_> = job.turns.iter().collect();
     turns.retain(|t| expected.contains(&turn_fingerprint(t)));
-    if revision(&s, &turns) != job.revision {
+    Ok(Some((s, turns)))
+}
+
+// A count alone cannot establish which answers were reviewed. Legacy jobs
+// only resume over an intact, single-page excerpt with the same Q/A sequence.
+fn verified_excerpt(v: &Path, existing: &ExistingPages, s: &RawSession, day: NaiveDate, turns: &[RawTurn], progress: &mut ImportProgress) -> Result<Option<usize>, String> {
+    let id = (s.agent.clone(), s.session_id.clone(), day.to_string());
+    let Some([path]) = existing.get(&id).map(Vec::as_slice) else { return Ok(None) };
+    if path.is_symlink() { return Ok(None); }
+    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    progress.checked_excerpt = Some((path.clone(), sha256_hex(raw.as_bytes())));
+    let (meta, _) = split_frontmatter(&raw);
+    let field = |key: &str| meta.get(key).map_or("", String::as_str);
+    let (digest, covered, _, superseded, secret) = extract_existing_digest_and_supplements(&raw);
+    if !matches!(field("source"), MARK_SOURCE | "krouter-import") || field("type") != "session-excerpt"
+        || field("agent") != s.agent || field("session") != s.session_id || field("date") != id.2
+        || field("status") != "imported" || !superseded.is_empty() || secret
+        || !crate::markdown::in_force(&meta, &crate::ops::effective_today().to_string())
+        || field("first_turn") != turn_fingerprint(&turns[0])
+        || field("turns").parse().ok() != Some(turns.len()) || covered > turns.len()
+        || meta.contains_key("digest_turns") && field("digest_turns").parse().ok() != Some(covered)
+        || !digest.is_empty() && (covered == 0 || digest.lines().any(review::unverified)) {
+        return Ok(None);
+    }
+    let en = zones::lang(v) == "en";
+    let heading = if en { "\n## Excerpt (" } else { "\n## 摘录（" };
+    let Some((prefix, _)) = raw.split_once(heading) else { return Ok(None) };
+    if prefix.lines().filter(|line| line.starts_with("# ")).count() != 1
+        || !extract_existing_digest_and_supplements(prefix).2.is_empty()
+        || turns.len() > 1 && turns.iter().map(excerpt_chars).sum::<usize>() > PAGE_MAX_CHARS {
+        return Ok(None);
+    }
+    let evidence = |text: &str| {
+        let (_, block) = text.split_once(heading)?.1.split_once('\n')?;
+        let body = block.split_once("\n## ").map_or(block, |(body, _)| body);
+        Some(body.lines().filter(|line| !line.starts_with("- **Tool**: ")).collect::<Vec<_>>().join("\n"))
+    };
+    if !evidence_intact(&raw, Some(turns), false) { return Ok(None); }
+    let first = meta.contains_key("turn_evidence").then_some(1);
+    let rendered = render_excerpt_page(en, &s.agent, &s.session_id, day, "", "", "", turns, "", "", 0, "", 1, 1, first);
+    Ok(match (evidence(&raw), evidence(&rendered)) {
+        (Some(actual), Some(expected)) if actual.trim_end() == expected.trim_end() => Some(covered),
+        _ => None,
+    })
+}
+
+fn process(
+    v: &Path, st: &ImportState, job: &Job, paths: &HashMap<String, PathBuf>,
+    existing: &ExistingPages, progress: &mut ImportProgress, offline: bool,
+) -> Result<&'static str, String> {
+    if st.local_only(&job.agent) {return Ok("excluded");}
+    let day = NaiveDate::parse_from_str(&job.day, "%Y-%m-%d").map_err(|e| e.to_string())?;
+    let Some((s, turns)) = load_day(job, day, paths, existing, progress, ActionFormat::Current, offline)?
+        else { return Ok("excluded") };
+    if turns.is_empty() || !turns.iter().map(turn_fingerprint).eq(job.turns.iter().cloned()) {
         return Ok("changed");
     }
+    if revision(&s, &turns) != job.revision {
+        if !progress.legacy_queue || !matches!(job.agent.as_str(), "codex" | "pi" | "antigravity" | "claude-code") {
+            return Ok("changed");
+        }
+        let Some((original, old)) = load_day(job, day, paths, existing, progress, ActionFormat::Legacy, offline)?
+            else { return Ok("excluded") };
+        if revision(&original, &old) != job.revision || original.cwd != s.cwd || old.len() != turns.len()
+            || old.iter().zip(&turns).any(|(a,b)| a.ts != b.ts || a.hm != b.hm || a.ask != b.ask || a.answer != b.answer) {
+            return Ok("changed");
+        }
+        progress.authorized_turns = Some(old);
+    }
+    if progress.legacy_queue {
+        if live::restricted(v, &s) {return Ok("excluded");}
+        let _publish = if offline { None } else { Some(acquire_named_lock(&format!("publish-{}",job.id)).map_err(|e|e.to_string())?) };
+        let Some(covered) = verified_excerpt(v, existing, &s, day, &turns, progress)? else { return Ok("needs_review") };
+        if covered == turns.len() {return Ok("covered");}
+        if progress.review_offset.is_some_and(|off| off > covered) {return Ok("needs_review");}
+        progress.review_offset = Some(progress.review_offset.unwrap_or_default().max(covered));
+    }
+    if offline {return Ok("deferred");}
     let folder = zones::path(v, FOLDER_DEFAULT);
     if !slice_needs_distill(&s, day, &turns, existing, job.reprocess) {
         return Ok("covered");
@@ -323,6 +457,71 @@ fn process(
 fn unresolved(v: &Path, id: &str) -> Result<Value, String> {
     let row = read_receipt(v, id)?;
     Ok(json!({"job":id,"at":row["at"],"revision":sha256_hex(row.to_string().as_bytes())}))
+}
+
+// Only pre-send mismatches and legacy excerpt checkpoints need reconciliation.
+// This path never invokes the model or publishes an excerpt.
+fn reconcile(v: &Path, st: &ImportState, plan: &Plan, paths: &HashMap<String, PathBuf>, dry: bool) -> Result<Value, String> {
+    let _worker = if dry { None } else {
+        Some(try_acquire_named_lock("history-worker").map_err(|e|e.to_string())?.ok_or("history worker busy")?)
+    };
+    let mut counts = BTreeMap::<&str, usize>::new();
+    if plan.revision_version != 0 {
+        return Ok(json!({"import":"current_format","reconciled":counts}));
+    }
+    let existing = index_existing_imported_pages(&zones::path(v, FOLDER_DEFAULT));
+    let mut checkpoints = HashMap::new();
+    for ((agent,sid,day), files) in &existing {
+        for p in files {
+            if p.is_symlink() { continue; }
+            let text = fs::read_to_string(p).map_err(|e|e.to_string())?;
+            if split_frontmatter(&text).0.contains_key("digest_turns") {
+                checkpoints.insert(sha256_hex(format!("{agent}\0{sid}\0{day}").as_bytes()), p);
+                break;
+            }
+        }
+    }
+    for j in &plan.jobs {
+        let row = read_receipt(v, &j.id)?;
+        let changed = row["generation"] == plan.generation && row["status"] == "changed" && row["needs_review"] != true
+            && row["model_received"].is_null() && row["review_offset"] == 0 && row["review_state"] == "changed";
+        if !changed && !(row.is_null() && checkpoints.contains_key(&j.id)) { continue; }
+        if !st.includes(&j.agent) || j.sources.iter().any(|p| !paths.contains_key(p)) { continue; }
+        let mut progress = ImportProgress {
+            legacy_queue:true, queued_run:true, review_offset:Some(0),
+            exclusions:st.exclude_roots.clone(), ..Default::default()
+        };
+        // An already flagged summary cannot authorize another charge. Avoid
+        // reading the entire transcript just to leave the same review on hold.
+        if let Some(path) = checkpoints.get(&j.id) {
+            let raw = fs::read_to_string(path).map_err(|e|e.to_string())?;
+            if extract_existing_digest_and_supplements(&raw).0.lines().any(review::unverified) {
+                progress.checked_excerpt = Some((path.to_path_buf(), sha256_hex(raw.as_bytes())));
+            }
+        }
+        let state = if progress.checked_excerpt.is_some() { "needs_review" }
+            else { process(v, st, j, paths, &existing, &mut progress, true)? };
+        if state == "needs_review" && progress.checked_excerpt.is_none() {
+            *counts.entry("unverified").or_default() += 1;
+            continue;
+        }
+        *counts.entry(state).or_default() += 1;
+        if dry || !matches!(state, "covered" | "deferred" | "needs_review") { continue; }
+        let _lock = acquire_named_lock("import").map_err(|e|e.to_string())?;
+        let current = read_import_state()?;
+        if !current.allows_model() || !current.applies_to(v) || current.queue_id != plan.generation
+            || !current.includes(&j.agent) || current.exclude_roots != st.exclude_roots {
+            return Err("history authorization changed".into());
+        }
+        let _publish = acquire_named_lock(&format!("publish-{}",j.id)).map_err(|e|e.to_string())?;
+        let Some((path, digest)) = &progress.checked_excerpt else { continue; };
+        if path.is_symlink() || sha256_hex(&fs::read(path).map_err(|e|e.to_string())?) != *digest {
+            return Err("history excerpt changed".into());
+        }
+        if read_receipt(v, &j.id)? != row || active(&j.id)? { return Err("history receipt changed".into()); }
+        record(v, &j.id, &plan.generation, state, &progress)?;
+    }
+    Ok(json!({"import":if dry {"dry-run"} else {"reconciled"}, "reconciled":counts}))
 }
 
 // This operation only records a human-confirmed non-execution. It cannot call a provider,
@@ -370,9 +569,19 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
     }
     let plan: Plan = serde_json::from_slice(&fs::read(manifest(v, &st.queue_id)).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
+    if !matches!(plan.revision_version, 0 | 2) {
+        return Err("unsupported history revision version".into());
+    }
     if plan.batch == 0 || plan.generation != st.queue_id {
         return Err("history authorization changed".into());
     }
+    let paths = queue_sources(&st);
+    if op == "--reconcile-queue" {
+        return reconcile(v, &st, &plan, &paths, dry);
+    }
+    // Recheck on every pass. A missing source is neither a model attempt nor a completed job.
+    let missing = |job: &Job| job.sources.iter().any(|id| !paths.contains_key(id));
+    let mut processed = 0usize;
     if !dry && op != "--queue-status" && !plan.jobs.is_empty() {
         let Some(_worker) = try_acquire_named_lock("history-worker").map_err(|e| e.to_string())? else {
             return Ok(json!({"import":"busy"}));
@@ -381,21 +590,12 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
         // Don't monopolize the import lock. Recheck revocation before every session day.
         let mut due = Vec::new();
         for j in &plan.jobs {
-            let state = status(v, j, &plan.generation)?;
-            if matches!(state.as_str(), "pending" | "failed" | "deferred") {
+            let state = status(v, j, &plan)?;
+            if matches!(state.as_str(), "pending" | "failed" | "deferred") && !missing(j) {
                 due.push((state != "pending", j));
             }
         }
         due.sort_by_key(|(retry, _)| *retry);
-        let paths: HashMap<_, _> = if due.is_empty() {
-            HashMap::new()
-        } else {
-            discover_all_transcript_files()
-                .into_iter()
-                .filter(|(k, _)| st.includes(k))
-                .map(|(_, p)| (source_id(&p), p))
-                .collect()
-        };
         let mut existing = ExistingPages::new();
         for (_, j) in due {
             if attempted >= plan.batch {
@@ -415,7 +615,7 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
             {
                 return Ok(json!({"import":"off","reason":"authorization_changed"}));
             }
-            if !matches!(status(v, j, &plan.generation)?.as_str(), "pending" | "failed" | "deferred") {
+            if !matches!(status(v, j, &plan)?.as_str(), "pending" | "failed" | "deferred") {
                 continue;
             }
             if attempted == 0 {
@@ -425,6 +625,7 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
                 limit: 1,
                 exclusions: current.exclude_roots.clone(),
                 queued_run: true,
+                legacy_queue: plan.revision_version == 0,
                 ..Default::default()
             };
             if j.reprocess {
@@ -435,7 +636,7 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
                 if offset >= j.turns.len() as u64 { return Err("invalid review checkpoint".into()); }
                 stats.review_offset = Some(offset as usize);
             }
-            let result = match process(v, &current, j, &paths, &existing, &mut stats) {
+            let result = match process(v, &current, j, &paths, &existing, &mut stats, false) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("history {} {}: {}", j.agent, &j.id[..12], redact_secrets_always(&e));
@@ -448,8 +649,12 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
                     }
                 }
             };
+            if stats.prior_unknown > 0 || stats.prior_received > 0 {
+                continue;
+            }
             record(v, &j.id, &plan.generation, result, &stats)?;
             attempted += 1;
+            processed += 1;
             if matches!(result, "deferred" | "unknown") {
                 break;
             }
@@ -457,16 +662,19 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
     }
     let mut counts = BTreeMap::<String, BTreeMap<String, usize>>::new();
     let (mut pending, mut failed, mut running) = (0, 0, 0);
+    let (mut waiting_source, mut queue_unknown) = (0, 0);
     for j in &plan.jobs {
-        let state = status(v, j, &plan.generation)?;
+        let state = status(v, j, &plan)?;
         if state == "running" { running += 1; }
         if matches!(state.as_str(), "pending" | "deferred" | "failed") {
             pending += 1;
+            waiting_source += usize::from(missing(j));
         }
+        queue_unknown += usize::from(state == "unknown");
         if state == "unknown" && !unresolved_rows.iter().any(|r| r["job"] == j.id) {
             unresolved_rows.push(unresolved(v, &j.id)?);
         }
-        if matches!(state.as_str(), "failed" | "changed" | "received") {
+        if matches!(state.as_str(), "failed" | "changed" | "received" | "needs_review") {
             failed += 1;
         }
         *counts.entry(j.agent.clone()).or_default().entry(state).or_default() += 1;
@@ -476,7 +684,9 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
         write_verified(&finished(v), st.queue_id.as_bytes())?;
     }
     Ok(
-        json!({"import":if dry {"dry-run"} else if unknown+failed>0 || !unpublished.is_empty() {"partial"} else if running>0 {"running"} else if pending>0 {"queued"} else {"done"},
+        json!({"import":if dry {"dry-run"} else if unknown+failed+waiting_source>0 || !unpublished.is_empty() {"partial"} else if running>0 {"running"} else if pending>0 {"queued"} else {"done"},
+        "batch":plan.batch,"processed":processed,"through":plan.jobs.iter().map(|j| &j.day).max(),
+        "waiting_source":waiting_source,"ready":pending-waiting_source,"queue_unknown":queue_unknown,
         "total":plan.jobs.len(),"pending":pending,"running":running,"unknown":unknown,"unresolved":unresolved_rows,"unpublished":unpublished,"failed":failed,"channels":counts}),
     )
 }
@@ -507,12 +717,17 @@ fn acknowledged_input_is_not_an_ambiguous_send() {
     let token = record(&root, &id, "", "running", &stats).unwrap();
     assert!(uncertain(&root, &id).unwrap());
     let revision = sha256_hex(token.as_bytes());
+    assert!(blocks_submission(&root, &id, &revision, 0, false, "").unwrap());
     stats.received_revision = Some(revision.clone());
     acknowledge(&root, &id, "", &token, &stats).unwrap();
-    assert!(received(&root, &id, &revision).unwrap());
+    assert_eq!(received(&root, &id).unwrap().as_deref(),Some(revision.as_str()));
     assert!(!uncertain(&root, &id).unwrap());
     assert!(confirm_unexecuted(&root, &id, unresolved(&root, &id).unwrap()["revision"].as_str().unwrap(), true).is_err());
     record(&root, &id, "", "empty", &stats).unwrap();
-    assert!(!received(&root, &id, &revision).unwrap());
+    assert_eq!(received(&root, &id).unwrap(),None);
+    assert!(blocks_submission(&root, &id, &revision, 0, false, "").unwrap());
+    assert!(blocks_submission(&root, &id, &revision, 0, true, "").unwrap());
+    assert!(!blocks_submission(&root, &id, &revision, 0, true, "next").unwrap());
+    assert!(blocks_submission(&root, &id, &token, 0, false, "").unwrap());
     fs::remove_dir_all(&root).unwrap();
 }

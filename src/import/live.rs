@@ -18,12 +18,20 @@ struct Job {
     after: i64,
     #[serde(default)]
     observed: Option<(u64, u128)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting: Option<Waiting>,
     #[serde(default)]
     reflection: Reflection,
     #[serde(default)]
     revision: String,
     #[serde(default)]
     prompt_hash: String,
+}
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Waiting {
+    Source,
+    Snapshot,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,6 +134,7 @@ pub(crate) fn enqueue(
         attempt: 0,
         after: 0,
         observed: None,
+        waiting: None,
         reflection: limit(&st, agent),
         revision: String::new(),
     };
@@ -173,7 +182,7 @@ fn read(p: &Path) -> Res<Job> {
     serde_json::from_slice(&fs::read(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
-fn agy_file(j: &Job) -> Option<PathBuf> {
+fn agy_file(j: &Job) -> Res<Option<PathBuf>> {
     let roots = match env::var("LMEMORY_ANTIGRAVITY_BRAIN") {
         Ok(p) if !p.is_empty() => vec![expand_tilde(&p)],
         Ok(_) => vec![],
@@ -182,17 +191,21 @@ fn agy_file(j: &Job) -> Option<PathBuf> {
             home_dir().join(".gemini/antigravity-cli/brain"),
         ],
     };
-    roots.into_iter().find_map(|r| {
+    for r in roots {
         let logs = r.join(&j.sid).join(".system_generated/logs");
-        ["transcript_full.jsonl", "transcript.jsonl"]
-            .iter()
-            .map(|n| logs.join(n))
-            .find(|p| {
-                p.is_file()
-                    && p.canonicalize()
-                        .is_ok_and(|c| r.canonicalize().is_ok_and(|base| c.starts_with(base)))
-            })
-    })
+        for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+            let p = logs.join(name);
+            if !p.try_exists().map_err(|e| e.to_string())? {
+                continue;
+            }
+            let file = p.canonicalize().map_err(|e| e.to_string())?;
+            if !file.is_file() || !file.starts_with(r.canonicalize().map_err(|e| e.to_string())?) {
+                return Err("unsafe transcript".into());
+            }
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
 }
 fn snapshot(j: &Job) -> Res<Option<(RawSession, bool, Option<Vec<RawTurn>>)>> {
     let mut s = match j.agent.as_str() {
@@ -206,8 +219,8 @@ fn snapshot(j: &Job) -> Res<Option<(RawSession, bool, Option<Vec<RawTurn>>)>> {
             return Ok(Some((s, settled, Some(all))));
         }
         "antigravity" => {
-            let file = agy_file(j).ok_or("waiting for transcript")?;
-            let Some(s) = read_agy(&file, true) else {
+            let file = agy_file(j)?.ok_or("waiting for transcript")?;
+            let Some(s) = read_agy(&file, true, ActionFormat::Current) else {
                 return Ok(None);
             };
             s
@@ -248,12 +261,13 @@ fn age(j: &Job) -> i64 {
             .unwrap_or_default()
             / 1_000_000_000
 }
-fn stamp(j: &Job) -> Option<(u64, u128)> {
-    if j.agent == "opencode" || j.event != "prompt" {
-        return None;
+fn stamp(j: &Job) -> Res<Option<(u64, u128)>> {
+    if j.agent == "opencode" {
+        return Ok(None);
     }
     let actual = if j.agent == "antigravity" {
-        agy_file(j)?
+        let Some(file) = agy_file(j)? else { return Ok(None) };
+        file
     } else {
         j.file.clone()
     };
@@ -261,20 +275,28 @@ fn stamp(j: &Job) -> Option<(u64, u128)> {
     let full = actual
         .file_name()
         .is_some_and(|n| n == "transcript_full.jsonl");
-    let meta = fs::metadata(actual).ok()?;
-    Some((
+    let meta = match fs::metadata(actual) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    Ok(Some((
         meta.len().saturating_mul(2) + u64::from(full),
         meta.modified()
-            .ok()?
+            .map_err(|e| e.to_string())?
             .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
+            .map_err(|e| e.to_string())?
             .as_nanos(),
-    ))
+    )))
 }
-fn process(v: &Path, j: &Job, receipt: &Path, reviewing: bool) -> Res<bool> {
+fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> {
     let st = read_import_state()?;
     if j.permission != generation(&st) || !permitted(&st, v, &j.agent, &j.cwd) {
         return Ok(true);
+    }
+    if j.observed.is_none() && matches!(j.agent.as_str(), "codex" | "antigravity") {
+        j.waiting = Some(Waiting::Source);
+        return Ok(false);
     }
     let Some((mut s, settled, recovery)) = snapshot(j)? else {
         return Ok(j.agent == "codex" || j.event == "interrupt" || age(j) > 120);
@@ -388,7 +410,8 @@ fn process(v: &Path, j: &Job, receipt: &Path, reviewing: bool) -> Res<bool> {
             &mut progress,
         )?;
         if progress.preserved != 0 {
-            return Err("older snapshot preserved".into());
+            j.waiting = Some(Waiting::Snapshot);
+            return Ok(false);
         }
         if pages > 0 || last["turns"] != turns {
             let mut con =
@@ -476,9 +499,13 @@ fn process(v: &Path, j: &Job, receipt: &Path, reviewing: bool) -> Res<bool> {
             return Ok(!progress.retry_after_receipt);
         }
         let (_, _, fail, rules, skills) = result?;
+        if progress.preserved != 0 && !fail && !progress.unknown {
+            j.waiting = Some(Waiting::Snapshot);
+            return Ok(false);
+        }
         state["rules"] = json!(rules);
         state["skills"] = json!(skills);
-        state["status"] = json!(if progress.unknown {
+        state["status"] = json!(if progress.unknown || progress.prior_unknown > 0 {
             "unknown"
         } else if fail {
             "retry"
@@ -494,7 +521,7 @@ fn process(v: &Path, j: &Job, receipt: &Path, reviewing: bool) -> Res<bool> {
         }
         state["finished_at"] = json!(Utc::now().to_rfc3339());
         write_verified(&result_path, state.to_string().as_bytes())?;
-        if fail && !progress.unknown {
+        if progress.retryable_failure {
             return Err("reflection deferred".into());
         }
     }
@@ -514,11 +541,14 @@ pub(crate) fn status(v: &Path) -> Value {
         if p.extension().is_some_and(|e| e == "review") {
             *counts.entry("skill_review".into()).or_default() += 1;
         }
-        if p.extension().is_some_and(|ext| ext == "reflect") {
+        if p.extension().is_some_and(|ext| ext == "reflect" || ext == "json") {
             let kind = match read(&p) {
                 Err(_) => "invalid",
+                Ok(Job { waiting: Some(Waiting::Source), .. }) => "waiting_source",
+                Ok(Job { waiting: Some(Waiting::Snapshot), .. }) => "waiting_snapshot",
                 Ok(job) if job.attempt > 0 => "retry",
-                _ => "reflection_pending",
+                _ if p.extension().is_some_and(|ext| ext == "reflect") => "reflection_pending",
+                _ => "pending",
             };
             *counts.entry(kind.into()).or_default() += 1;
         } else if p.extension().is_some_and(|ext| ext == "reflected") {
@@ -535,13 +565,6 @@ pub(crate) fn status(v: &Path) -> Value {
                 None => *counts.entry("invalid".into()).or_default() += 1,
                 _ => (),
             }
-        } else if p.extension().is_some_and(|ext| ext == "json") {
-            let label = match read(&p) {
-                Ok(j) if j.attempt > 0 => "retry",
-                Ok(_) => "pending",
-                Err(_) => "invalid",
-            };
-            *counts.entry(label.into()).or_default() += 1;
         } else if p.extension().is_some_and(|ext| ext == "receipt") {
             if let Some(r) = fs::read(&p)
                 .ok()
@@ -627,14 +650,27 @@ pub(crate) fn drain_stage(v: &Path, only: Option<&str>, reviewing: bool) -> Res<
                     break;
                 }
             };
-            if j.after > Utc::now().timestamp() {
+            let deferred = j.after > Utc::now().timestamp();
+            let waiting = j.waiting.take().is_some();
+            if deferred && !waiting {
                 break;
             }
-            let observed = stamp(&j);
-            if !reviewing && observed.is_some() && j.observed == observed && age(&j) < 86400 {
-                break;
-            }
-            let result = process(v, &j, &p.with_extension("receipt"), reviewing);
+            let result = match stamp(&j) {
+                Ok(observed) => {
+                    if waiting {
+                        if deferred && j.observed == observed {
+                            break;
+                        }
+                    } else if !reviewing && j.event == "prompt" && observed.is_some()
+                        && j.observed == observed && age(&j) < 86400
+                    {
+                        break;
+                    }
+                    j.observed = observed;
+                    process(v, &mut j, &p.with_extension("receipt"), reviewing)
+                }
+                Err(err) => Err(err),
+            };
             let _event = acquire_named_lock("live-events").map_err(|e| e.to_string())?;
             if !p.exists() {
                 break;
@@ -644,19 +680,23 @@ pub(crate) fn drain_stage(v: &Path, only: Option<&str>, reviewing: bool) -> Res<
             }
             match result {
                 Ok(true) => fs::remove_file(&p).map_err(|e| e.to_string())?,
+                Ok(false) if j.waiting.is_some() => {
+                    // A changed source wakes immediately. Recheck unchanged stamps for edits to the excerpt.
+                    j.attempt = 0;
+                    j.after = Utc::now().timestamp() + 86400;
+                    save(&p, &j)?;
+                }
                 Ok(false) => {
                     if !reviewing && (j.event == "interrupt" || age(&j) > 86400) {
                         fs::remove_file(&p).map_err(|e| e.to_string())?;
                         break;
-                    }
-                    if !reviewing {
-                        j.observed = observed;
                     }
                     j.after =
                         Utc::now().timestamp() + if age(&j) > 600 && !reviewing { 30 } else { 1 };
                     save(&p, &j)?;
                 }
                 Err(err) => {
+                    j.observed = None;
                     j.attempt = j.attempt.saturating_add(1);
                     j.after = Utc::now().timestamp() + (1_i64 << j.attempt.min(10));
                     save(&p, &j)?;

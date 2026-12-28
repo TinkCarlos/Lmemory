@@ -637,6 +637,8 @@ pub(crate) fn normalize_llm_item(it: &mut MemoryItem, project: &str) {
 }
 
 /// Unified language-agnostic LLM structured reflection returning durable items + Skill lifecycle actions.
+pub(crate) const INVALID_REFLECTION: &str = "invalid or incomplete LLM reflection response";
+
 pub fn reflect_from_turns_llm(
     vault: &Path,
     agent: &str,
@@ -832,7 +834,7 @@ pub fn reflect_from_turns_llm(
             all_items.truncate(checkpoint.0);
             all_actions.truncate(checkpoint.1);
             (rejected_items, rejected_actions) = (checkpoint.2, checkpoint.3);
-            let err = "invalid or incomplete LLM reflection response".to_string();
+            let err = INVALID_REFLECTION.to_string();
             if covered_turns > 0 {
                 failed_error = Some(err);
                 break;
@@ -1170,6 +1172,9 @@ pub fn extract_guardrails_from_vault(
             && fs::read(vault.join(&c.source_rel)).is_ok_and(|bytes| crate::config::sha256_hex(&bytes) == c.source_hash)
     };
     let (mut cands, reviews): (Vec<_>, Vec<_>) = cands.into_iter().partition(|c| c.category.is_some());
+    let mut blocked = HashSet::new();
+    let mut pending_commit = None;
+    let mut accepted_batches = Vec::new();
     if use_llm && !cands.is_empty() {
         let cli = crate::import::model_selector(cli_opt);
         let mut requests = match crate::nightly::NightlyRequests::load(vault,"guardrails") {
@@ -1177,9 +1182,20 @@ pub fn extract_guardrails_from_vault(
             Err(error)=>return serde_json::json!({"status":"failed","error":error,"write_failed":1,"items":[]}),
         };
         cands.sort_by(|a,b| (&a.agent, &a.project_root, &a.project).cmp(&(&b.agent, &b.project_root, &b.project)));
-        for chunk in cands.chunk_by(|a,b| a.agent == b.agent && a.project_root == b.project_root && a.project == b.project)
+        let request_key = |c: &CandTurn| crate::config::sha256_hex(
+            format!("{}\0{}\0{}\0{}",c.agent,c.session,c.project_root,c.user_text).as_bytes());
+        // Cursors are per file. Keep unresolved files out of otherwise independent batches.
+        for c in &cands {
+            if let Some(id) = requests.pending(&request_key(c)) {
+                blocked.insert(id.to_owned());
+                failed_files.insert(c.source_rel.clone());
+            }
+        }
+        llm_failed_batches += blocked.len();
+        let ready: Vec<_> = cands.iter().filter(|c| !failed_files.contains(&c.source_rel)).collect();
+        for chunk in ready.chunk_by(|a,b| a.agent == b.agent && a.project_root == b.project_root && a.project == b.project)
             .flat_map(|group| group.chunks(12)) {
-            if chunk[0].agent.is_empty() || !chunk.iter().all(&allowed) {
+            if chunk[0].agent.is_empty() || !chunk.iter().copied().all(&allowed) {
                 llm_failed_batches += 1;
                 for c in chunk { failed_files.insert(c.source_rel.clone()); }
                 continue;
@@ -1192,7 +1208,7 @@ pub fn extract_guardrails_from_vault(
                 prompt.push('\n');
             }
             let mut ok = false;
-            let keys:Vec<_>=chunk.iter().map(|c|crate::config::sha256_hex(format!("{}\0{}\0{}\0{}",c.agent,c.session,c.project_root,c.user_text).as_bytes())).collect();
+            let keys: Vec<_> = chunk.iter().copied().map(request_key).collect();
             let batch=match requests.begin(&keys) {
                 Ok(id)=>id,
                 Err(reason)=>{
@@ -1216,10 +1232,9 @@ pub fn extract_guardrails_from_vault(
                         }
                     }
                 }
-                if let Err(reason)=requests.finish(&batch) {
-                    eprintln!("guardrail receipt failed: {reason}");
-                    ok=false;
-                    for c in chunk {llm_map.remove(&c.id);}
+                if ok {
+                    let files = chunk.iter().map(|c| c.source_rel.clone()).collect::<HashSet<_>>();
+                    accepted_batches.push((batch, files));
                 }
             } else if let Err(e)=reply {
                 let reason=requests.error(&batch,&e);
@@ -1230,6 +1245,7 @@ pub fn extract_guardrails_from_vault(
                 for c in chunk { failed_files.insert(c.source_rel.clone()); }
             }
         }
+        pending_commit = Some(requests);
     }
 
     let (mut created, mut merged, mut superseded, mut conflicts) = (0usize, 0usize, 0usize, 0usize);
@@ -1359,11 +1375,22 @@ pub fn extract_guardrails_from_vault(
             .and_then(|bytes| crate::import::write_verified(&cur_path, &bytes)) {
             eprintln!("guardrail cursor write failed: {e}");
             write_failed += 1;
+        } else if let Some(mut requests) = pending_commit {
+            // A valid reply alone does not prove that its rules and cursor were saved.
+            for (batch, files) in accepted_batches {
+                if files.is_disjoint(&failed_files) {
+                    if let Err(e) = requests.finish(&batch) {
+                        eprintln!("guardrail receipt failed: {e}");
+                        write_failed += 1;
+                        break;
+                    }
+                }
+            }
         }
     }
 
     serde_json::json!({
-        "scanned_files": scanned_files, "candidates": cands.len(), "pending_review": review_count, "created": created, "merged": merged,
+        "scanned_files": scanned_files, "candidates": cands.len(), "pending_review": review_count, "blocked_batches":blocked.len(), "created": created, "merged": merged,
         "superseded": superseded, "conflicts": conflicts, "scope_skipped":scope_skipped, "llm_used": llm_used, "llm_failed_batches": llm_failed_batches, "write_failed": write_failed, "items": items_out,
     })
 }

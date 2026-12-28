@@ -78,7 +78,9 @@ def check(engine, transcript, legacy):
         live = locks / f"live-{key}.lock"
 
         def rpc(method, params=None):
-            req = dict(jsonrpc="2.0", id=1, method=method, params=params or {})
+            req = dict(jsonrpc="2.0", id=1, method=method)
+            if params is not None:
+                req["params"] = params
             with socket.socket(socket.AF_UNIX) as s:
                 s.settimeout(20)
                 s.connect(str(sock))
@@ -90,6 +92,21 @@ def check(engine, transcript, legacy):
 
         def drain():
             return rpc("lmemory/drain")["result"]
+
+        def discover():
+            frames = [dict(id="discover", method="server/discover")]
+            frames += [dict(id="init-"+version, method="initialize", params={"protocolVersion":version})
+                       for version in ("unknown", "2025-06-18", "2024-11-05")]
+            frames += [dict(id=i, method=m) for i, m in enumerate(
+                ("tools/list", "resources/list", "resources/templates/list", "ping"))]
+            rows = subprocess.check_output([sys.executable, client], env=env, text=True, timeout=5,
+                input="".join(json.dumps(request)+"\n" for request in frames)).splitlines()
+            replies = [json.loads(row) for row in rows]
+            assert [r["id"] for r in replies] == [f["id"] for f in frames]
+            assert replies[0]["error"]["code"] == -32601
+            assert all("result" in r for r in replies[1:])
+            assert any(t["name"] == "lmemory_ask" for t in replies[4]["result"]["tools"])
+            return replies
 
         def submit():
             subprocess.run(cmd+["capture", "turn", "--agent", "codex"], input=json.dumps(data),
@@ -173,6 +190,7 @@ def check(engine, transcript, legacy):
             print("local receipt verified", result["turns"], flush=True)
 
             db = next((home/"cache").glob("recall-*.sqlite"))
+            idle = discover()
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 with contextlib.closing(sqlite3.connect(db)) as con:
                     con.execute("PRAGMA locking_mode=EXCLUSIVE")
@@ -181,8 +199,14 @@ def check(engine, transcript, legacy):
                         arguments=dict(query="Lmemory",project=meta["cwd"])))
                     wait(lambda: status()["foreground_busy"], 3)
                     assert drain()["foreground_busy"] and not status()["draining"]
+                    assert discover() == idle and not future.done()
+                    queued = rpc("lmemory/recollect")
+                    assert queued["error"]["code"] == -32001 and "not submitted" in queued["error"]["message"]
+                    print("new client discovered tools during active query", flush=True)
                     con.rollback()
                 assert not future.result(timeout=10)["result"]["isError"]
+                assert rpc("lmemory/recollect")["error"]["code"] == -32602
+                assert status()["pid"] == original
                 print("foreground protected",flush=True)
                 grants = list(pool.map(lambda _: drain(), range(8)))
                 assert sum(x["acquired"] for x in grants) == 1, grants

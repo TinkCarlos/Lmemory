@@ -234,6 +234,35 @@ pub struct ParsedTurn {
     pub is_digest_bullet: bool,
 }
 
+// Evidence covers the redacted role text, not the Markdown labels or tool output.
+#[derive(Serialize, serde::Deserialize, PartialEq)]
+pub(crate) struct TurnEvidence {
+    pub timestamp: Option<String>,
+    user_lines: usize,
+    user_sha256: String,
+    assistant_sha256: Option<String>,
+}
+
+impl TurnEvidence {
+    pub fn capture(timestamp: &str, ask: &str, answer: &str) -> Self {
+        use crate::config::sha256_hex;
+        Self {
+            timestamp: chrono::DateTime::parse_from_rfc3339(timestamp).ok().map(|_| timestamp.to_owned()),
+            user_lines: ask.lines().count(),
+            user_sha256: sha256_hex(ask.as_bytes()),
+            assistant_sha256: (!answer.is_empty()).then(|| sha256_hex(answer.as_bytes())),
+        }
+    }
+
+    fn matches(&self, turn: &ParsedTurn) -> bool {
+        *self == Self::capture(self.timestamp.as_deref().unwrap_or(""), &turn.ask_raw, &turn.ans_raw)
+    }
+}
+
+pub(crate) fn turn_evidence(meta: &BTreeMap<String, String>) -> Option<Vec<TurnEvidence>> {
+    serde_json::from_str(meta.get("turn_evidence")?).ok()
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedPassage {
     pub unit_kind: &'static str, // turn | digest | item | section
@@ -254,6 +283,18 @@ pub fn parse_page_turns(meta: &BTreeMap<String, String>, full_text: &str) -> Vec
     let mut turn_counter = 0usize;
 
     if is_excerpt {
+        let evidence = turn_evidence(meta);
+        if meta.contains_key("turn_evidence") || meta.contains_key("turn_start") {
+            let Some(rows) = &evidence else { return out };
+            if rows.is_empty() || !role_lines
+                || meta.get("turn_start").and_then(|n| n.parse::<usize>().ok()).unwrap_or(0) == 0
+                || meta.get("turns").and_then(|n| n.parse().ok()) != Some(rows.len()) {
+                return out;
+            }
+        }
+        let mut source_index = 0;
+        let mut generated_end = None;
+        let mut answer_line = None;
         let (mut in_digest, mut in_capture, mut explicit_roles) = (false, !role_lines, role_lines);
         let (mut cur_ask, mut cur_hm, mut cur_ask_line) = (None::<String>, String::new(), 0usize);
         let (mut cur_ans, mut cur_ans_line, mut in_ans) = (Vec::<String>::new(), 0usize, false);
@@ -282,6 +323,7 @@ pub fn parse_page_turns(meta: &BTreeMap<String, String>, full_text: &str) -> Vec
             if in_fm { if idx0 > 0 && line.trim() == "---" { in_fm = false; } continue; }
             if line.starts_with("## ") {
                 flush(&mut out, &mut turn_counter, &mut cur_ask, &mut cur_hm, cur_ask_line, &mut cur_ans, cur_ans_line);
+                if in_capture && generated_end.is_none() { generated_end = Some(out.len()); }
                 in_ans = false;
                 in_digest = DIGEST_HEAD_RE.is_match(line);
                 in_capture = CAPTURE_HEAD_RE.is_match(line);
@@ -310,26 +352,44 @@ pub fn parse_page_turns(meta: &BTreeMap<String, String>, full_text: &str) -> Vec
                 cur_hm = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
                 cur_ask = Some(caps[2].to_string());
                 cur_ask_line = lno; cur_ans_line = 0; in_ans = false;
+                answer_line = evidence.as_ref().filter(|_| generated_end.is_none()).and_then(|rows| rows.get(source_index))
+                    .and_then(|row| lno.checked_add(row.user_lines));
+                source_index += 1;
                 continue;
             }
             if cur_ask.is_none() { continue; }
-            let ac = if !explicit_roles || line.starts_with("  **") { ANSWER_LINE_RE.captures(line) } else { None };
+            // A quoted answer marker inside a multiline question is still user text.
+            let ac = if answer_line.is_none_or(|n| n == lno) && (!explicit_roles || line.starts_with("  **")) {
+                ANSWER_LINE_RE.captures(line)
+            } else { None };
             if let Some(ac) = ac {
                 in_ans = true;
                 if cur_ans_line == 0 { cur_ans_line = lno; }
-                if !ac[1].trim().is_empty() { cur_ans.push(ac[1].trim().to_string()); }
+                if !ac[1].trim().is_empty() {
+                    cur_ans.push(if answer_line.is_some() { ac[1].to_string() } else { ac[1].trim().to_string() });
+                }
             } else if in_ans {
-                if line.trim().is_empty() { cur_ans.push(String::new()); }
+                if answer_line.is_some() && line.starts_with("  ") { cur_ans.push(line[2..].to_string()); }
+                else if line.trim().is_empty() { cur_ans.push(String::new()); }
                 else if line.starts_with("  ") { cur_ans.push(line[2..].trim_end().to_string()); }
                 else {
                     flush(&mut out, &mut turn_counter, &mut cur_ask, &mut cur_hm, cur_ask_line, &mut cur_ans, cur_ans_line);
                     in_ans = false;
                 }
+            } else if answer_line.is_some_and(|n| lno < n) && line.starts_with("  ") {
+                if let Some(a) = cur_ask.as_mut() { a.push('\n'); a.push_str(&line[2..]); }
             } else if line.starts_with("  ") && !line.trim().is_empty() {
                 if let Some(ref mut a) = cur_ask { a.push('\n'); a.push_str(line.trim()); }
             }
         }
         flush(&mut out, &mut turn_counter, &mut cur_ask, &mut cur_hm, cur_ask_line, &mut cur_ans, cur_ans_line);
+        // A damaged role boundary must never turn a quoted reply into a user rule.
+        if let Some(rows) = evidence {
+            let mut turns = out[..generated_end.unwrap_or(out.len())].iter().filter(|t| !t.is_digest_bullet);
+            if !rows.iter().all(|row| turns.next().is_some_and(|turn| row.matches(turn))) || turns.next().is_some() {
+                return Vec::new();
+            }
+        }
     } else {
         let mut in_fm = lines.first().is_some_and(|l| l.trim() == "---");
         let mut cur_head = first_heading(full_text);

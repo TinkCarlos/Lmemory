@@ -139,7 +139,7 @@ pub fn redact(text: &str) -> String {
 static USER_REQ_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?is)<(?:USER_REQUEST|user_query)>\s*(.*?)\s*</(?:USER_REQUEST|user_query)>").unwrap());
 static META_BLOCKS_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?is)<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|system-reminder|ide_selection|ide_opened_file|pasted_content|artifact-view-context|skill|paseo-system|in-app-browser-context|codex_internal_context|openbot_saved_memories|editor-context|guardian_tool_descriptions|recommended_plugins|manually_attached_skills|external_codex_apps_open_page|image_files|timestamp|dynamic_tools)\b[^>]*>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|system-reminder|ide_selection|ide_opened_file|pasted_content|artifact-view-context|skill|paseo-system|in-app-browser-context|codex_internal_context|openbot_saved_memories|editor-context|guardian_tool_descriptions|recommended_plugins|manually_attached_skills|external_codex_apps_open_page|image_files|timestamp|dynamic_tools)>|<external_codex_apps_[a-z0-9_]+\b[^>]*>.*?</external_codex_apps_[a-z0-9_]+>")
+    Regex::new(r"(?is)<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|system-reminder|ide_selection|ide_opened_file|pasted_content|artifact-view-context|skill|paseo-system|in-app-browser-context|codex_internal_context|openbot_saved_memories|editor-context|guardian_tool_descriptions|recommended_plugins|manually_attached_skills|external_codex_apps_open_page|image_files|timestamp|dynamic_tools)(?:\s[^>]*)?>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|system-reminder|ide_selection|ide_opened_file|pasted_content|artifact-view-context|skill|paseo-system|in-app-browser-context|codex_internal_context|openbot_saved_memories|editor-context|guardian_tool_descriptions|recommended_plugins|manually_attached_skills|external_codex_apps_open_page|image_files|timestamp|dynamic_tools)>|<external_codex_apps_[a-z0-9_]+\b[^>]*>.*?</external_codex_apps_[a-z0-9_]+>")
         .unwrap()
 });
 static T3_WRAP_RE: Lazy<Regex> = Lazy::new(|| {
@@ -229,11 +229,17 @@ pub(crate) fn strip_host_prompt(mut body: &str) -> &str {
 pub(crate) fn strip_transport(text: &str) -> std::borrow::Cow<'_, str> {
     let mut body = text;
     if body.starts_with("Content of urn:pi-bridge:context-digest/")
+        || body.starts_with("[The following is the system prompt of the pi session")
         || body.starts_with("[The pi session's system prompt has changed.")
     {
         if let Some((_, tail)) = body.split_once("[END SYSTEM PROMPT]") {
             body = tail.trim_start();
-            body = body.strip_prefix("---\n").or_else(|| body.strip_prefix("---\r\n")).unwrap_or(body);
+            body = body.strip_prefix("---\n").or_else(|| body.strip_prefix("---\r\n")).unwrap_or(body).trim_start();
+        }
+    }
+    if let Some(rest) = body.strip_prefix("<skill-bridge>") {
+        if let Some((_, tail)) = rest.split_once("</skill-bridge>") {
+            body = tail.trim_start();
         }
     }
     body = strip_host_prompt(body);
@@ -277,8 +283,11 @@ pub fn unwrap_user_text(raw: &str) -> String {
             return req;
         }
     }
-    let human = strip_host_prompt(&s);
-    if human.len() == s.len() { s } else { human.to_owned() }
+    // A Pi envelope can itself be wrapped in an Antigravity USER_REQUEST.
+    match strip_transport(&s) {
+        std::borrow::Cow::Borrowed(body) if body.len() == s.len() => s,
+        body => body.into_owned(),
+    }
 }
 
 pub(crate) fn is_automated_prompt(s: &str) -> bool {

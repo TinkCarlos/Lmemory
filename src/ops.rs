@@ -2438,13 +2438,15 @@ pub(crate) fn run_skills_nightly(vault: &Path, dry_run: bool, force: bool, cli_o
             outcomes.push(outcome(c, &id, reason, true));
         }
         match result {
-            Ok(()) => completed += 1,
+            Ok(()) => {
+                completed += 1;
+                if let Err(e) = requests.finish(&id) { stop = Some(e); }
+            }
             Err(reason) => {
                 batch_errors.push(json!({"batch":id,"reason":reason,"next":crate::nightly::next_action(reason),"dropped":&dropped[before..]}));
                 if matches!(reason, "write_failed" | "cursor_write_failed") { stop = Some("batch_not_sent"); }
             }
         }
-        if let Err(e) = requests.finish(&id) { stop = Some(e); }
     }
     let mut counts = BTreeMap::<&str, usize>::new();
     for row in &outcomes { *counts.entry(row["reason"].as_str().unwrap_or("unknown")).or_default() += 1; }
@@ -3928,6 +3930,10 @@ fn verify_in_temp(archive: &Path, pass: &str) -> Result<Value, String> {
 }
 
 pub fn cli_backup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
+    backup_report(vault_opt, args, |row| println!("{row}"))
+}
+
+pub(crate) fn backup_report(vault_opt: Option<&Path>, args: &[String], emit: impl FnOnce(Value)) -> i32 {
     let (mut vault, mut cmd, mut cmd_set, mut arch, mut to_d, mut init_d, mut into_d, mut latest, mut i) =
         (vault_opt.map(Path::to_path_buf), "run".to_string(), false, String::new(), String::new(), String::new(), String::new(), false, 0);
     while i < args.len() {
@@ -3986,11 +3992,11 @@ pub fn cli_backup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         }
         _ => {
             let draw = if to_d.is_empty() { backup_setting(BACKUP_DIR_KEY) } else { to_d };
-            if draw.trim().is_empty() { println!("{}", json!({"backup": "off", "reason": format!("no backup folder (lmemory backup init --dir <folder>, or {BACKUP_DIR_KEY} in the keys file)")})); return 0; }
+            if draw.trim().is_empty() { emit(json!({"backup": "off", "reason": format!("no backup folder (lmemory backup init --dir <folder>, or {BACKUP_DIR_KEY} in the keys file)")})); return 0; }
             let pass = backup_setting(BACKUP_PASS_KEY);
-            if pass.is_empty() { println!("{}", json!({"backup": "failed", "reason": format!("no {BACKUP_PASS_KEY} (lmemory backup init makes one)")})); return 1; }
-            let Some(v) = vault.or_else(|| vault_path(None)) else { println!("{}", json!({"backup": "failed", "reason": "no memory folder (--vault, LMEMORY_VAULT or OBSIDIAN_VAULT)"})); return 1; };
-            if !v.is_dir() { println!("{}", json!({"backup": "failed", "reason": "memory folder does not exist"})); return 1; }
+            if pass.is_empty() { emit(json!({"backup": "failed", "reason": format!("no {BACKUP_PASS_KEY} (lmemory backup init makes one)")})); return 1; }
+            let Some(v) = vault.or_else(|| vault_path(None)) else { emit(json!({"backup": "failed", "reason": "no memory folder (--vault, LMEMORY_VAULT or OBSIDIAN_VAULT)"})); return 1; };
+            if !v.is_dir() { emit(json!({"backup": "failed", "reason": "memory folder does not exist"})); return 1; }
             let vc = fs::canonicalize(&v).unwrap_or(v);
             let (mut results, mut errors, now) = (Vec::new(), Vec::new(), Local::now().naive_local());
             for tgt in backup_dests(&draw) {
@@ -4024,7 +4030,7 @@ pub fn cli_backup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             save_backup_state(&st);
             let mut obj = serde_json::Map::from_iter([("backup".into(), json!(if errors.is_empty() { "ok" } else if !results.is_empty() { "partial" } else { "failed" })), ("places".into(), json!(&results))]);
             if !errors.is_empty() { obj.insert("errors".into(), json!(&errors)); } else if results.len() == 1 { if let Some(s) = results[0].as_object() { for (k, val) in s { obj.insert(k.clone(), val.clone()); } } }
-            println!("{}", Value::Object(obj));
+            emit(Value::Object(obj));
             if results.is_empty() { 1 } else { 0 }
         }
     }
@@ -4086,6 +4092,10 @@ fn project_tenure_case(vault: &Path, con: &mut rusqlite::Connection, new: &str, 
 }
 
 pub fn cli_checkup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
+    checkup_report(vault_opt, args, |row| println!("{row}"))
+}
+
+pub(crate) fn checkup_report(vault_opt: Option<&Path>, args: &[String], emit: impl FnOnce(Value)) -> i32 {
     let mut dry = false;
     let (mut vault, mut map_opt, mut out_rel, mut days, mut as_json, mut i) = (vault_opt.map(Path::to_path_buf), None, CHECKUP_REL.to_string(), 60u64, false, 0);
     while i < args.len() {
@@ -4229,12 +4239,16 @@ pub fn cli_checkup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     if as_json {
         println!("{}", serde_json::to_string_pretty(&json!({"generated_at": gen_at, "stale_locks": stale_locks, "stale_triggers": stale_triggers, "tenure_pairs": tenure_tot, "tenure_ok": tenure_ok, "tenure_bad": tenure_bad, "rule_pages": rules.len(), "unused_rule_pages": unused, "stale_cards": stale_cards, "unverified_cards": unverified_cards, "window_days":days,"project_tenure":project_tenure,"timing":timing,"dry_run":dry})).unwrap_or_default());
     } else {
-        println!("{}", json!({"generated_at": gen_at, "stale_locks": stale_locks.len(), "stale_triggers": stale_triggers.len(), "tenure_pairs": tenure_tot, "tenure_ok": tenure_ok, "tenure_bad": tenure_bad.len(), "rule_pages": rules.len(), "unused_rule_pages": unused.len(), "stale_cards": stale_cards, "unverified_cards": unverified_cards, "window_days":days,"project_tenure":project_tenure,"timing":timing,"dry_run":dry}));
+        emit(json!({"generated_at": gen_at, "stale_locks": stale_locks.len(), "stale_triggers": stale_triggers.len(), "tenure_pairs": tenure_tot, "tenure_ok": tenure_ok, "tenure_bad": tenure_bad.len(), "rule_pages": rules.len(), "unused_rule_pages": unused.len(), "stale_cards": stale_cards, "unverified_cards": unverified_cards, "window_days":days,"project_tenure":project_tenure,"timing":timing,"dry_run":dry}));
     }
     0
 }
 
 pub fn cli_cocite(vault_opt: Option<&Path>, args: &[String]) -> i32 {
+    cocite_report(vault_opt, args, |row| println!("{row}"))
+}
+
+pub(crate) fn cocite_report(vault_opt: Option<&Path>, args: &[String], emit: impl FnOnce(Value)) -> i32 {
     let (mut vault, mut dry, mut i) = (vault_opt.map(Path::to_path_buf), false, 0);
     while i < args.len() { match args[i].as_str() { "--vault" if i + 1 < args.len() => { vault = Some(expand_tilde(&args[i + 1])); i += 2; } "--dry-run" => { dry = true; i += 1; } _ => i += 1 } }
     let Some(v) = vault.or_else(|| vault_path(None)) else { eprintln!("set LMEMORY_VAULT or pass --vault"); return 2; };
@@ -4261,12 +4275,12 @@ pub fn cli_cocite(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     }
     let pairs: usize = groups.iter().map(|g| g.len() * (g.len() - 1) / 2).sum();
     if dry {
-        println!("{}", json!({"cocite": "dry-run", "lookups": lookups, "groups": groups.len(), "pairs": pairs, "writes": if groups.is_empty() { Vec::<String>::new() } else { vec![sdir.join(format!("cocite-{vh}.jsonl")).display().to_string()] }}));
+        emit(json!({"cocite": "dry-run", "lookups": lookups, "groups": groups.len(), "pairs": pairs, "writes": if groups.is_empty() { Vec::<String>::new() } else { vec![sdir.join(format!("cocite-{vh}.jsonl")).display().to_string()] }}));
         return 0;
     }
     for g in &groups { associate::reinforce_cocite(&v, g, 1.0); }
     let _ = atomic_write(&cursor_p, json!({"offset": offset.min(data.len()) + end_rel}).to_string().as_bytes());
-    println!("{}", json!({"cocite": "done", "lookups": lookups, "groups": groups.len(), "pairs": pairs}));
+    emit(json!({"cocite": "done", "lookups": lookups, "groups": groups.len(), "pairs": pairs}));
     0
 }
 

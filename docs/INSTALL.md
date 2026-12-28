@@ -159,7 +159,11 @@ lmemory import --dry-run --all --agents pi,codex,antigravity,claude-code,cursor,
 lmemory import --queue-status
 ```
 
+When Codex compresses a queued transcript in place, the importer can use the adjacent `.jsonl.zst` if the original `.jsonl` is absent. Finding a file still requires the original authorization and revision checks before submission. Import reports count earlier replies awaiting publication under `prior_received`. These replies do not consume new request slots.
+
 Preview existing notes with `lmemory import --review-history --dry-run`. Run `lmemory import --review-history` to review generated excerpts, evidence and project scope locally without calling a model. The vault's state directory holds originals in `review-originals/` and audit records in `rule-review/history/`. Unverified summaries keep their text with `needs_review` and leave active facts and digest retrieval. Confirmed misclassified automatic rules become `retired`.
+
+For per-item diagnostics use `LMEMORY_PROGRESS=1 lmemory import --review-history --dry-run`. Each `[progress]` line on stderr identifies the original page by SHA-256 and the claim by line number. It includes the reason for review and, for a unique match, the starting line of the source message. Diagnostics omit message text. A literal fragment or multiple technical identifiers on one line can help locate evidence but never approve a claim. Exact statements still require consistent speaker, recorded time, turn, coverage, entity, scope and prior value.
 
 To review previously covered turns with a model, add `--reprocess` to the full queue preview above and specify the authorized channels. Removing `--dry-run` saves ongoing permissions and creates a new queue. Review checkpoints are independent of ordinary coverage and preserve prior summaries and unresolved requests. Continue with `--resume` or `--worker`. Per-channel counts distinguish `running`, `complete` (new output), `empty` (no new output) and `covered` (processed elsewhere for an ordinary queue).
 

@@ -3,7 +3,7 @@
 use super::*;
 use crate::config::{acquire_vault_lock, cas_write_file, sha256_hex};
 use crate::extract::{bind_item, MemoryItem, RawTurnRef};
-use crate::markdown::{in_force, ASK_LINE_RE, ITEM_META_RE};
+use crate::markdown::{in_force, ParsedTurn, ASK_LINE_RE, ITEM_META_RE};
 use crate::ops::{managed_vault_path, set_frontmatter_fields};
 use serde_json::json;
 
@@ -61,7 +61,74 @@ struct Review {
     protected_ordinals: usize,
 }
 
-fn bind_legacy(line: &str, turns: &[RawTurnRef<'_>], project: &str, agent: &str, report: &mut Review) -> String {
+// Check recorded coordinates only after the whole excerpt yielded a unique match.
+fn conflict(item: &Value, turn: usize, role: &str, hm: &str, coverage: usize) -> Option<&'static str> {
+    if item.get("turn_idx").is_some_and(|n| n.as_u64() != Some(turn as u64)) {
+        Some("turn_conflict")
+    } else if item.get("source_role").is_some_and(|r| r != role)
+        || (role == "assistant" && item["kind"] != "fact") {
+        Some("role_conflict")
+    } else if item.get("ts").is_some_and(|ts| ts != "" && ts != hm) {
+        Some("time_conflict")
+    } else if role == "assistant" && item["scope"] == "global" {
+        Some("scope_conflict")
+    } else if turn > coverage {
+        Some("outside_coverage")
+    } else {
+        None
+    }
+}
+
+// Diagnostic matches can locate a passage, but never authorize a binding.
+fn review_hint(item: &Value, turns: &[ParsedTurn], coverage: usize) -> Value {
+    use crate::tokenize::{extract_anchors, identifier_position};
+    let value = item["val"].as_str().unwrap_or("").trim();
+    let needle = value.trim_end_matches(['。', '.', '！', '!']);
+    if needle.is_empty() || needle.contains("<redacted>") || crate::redact::contains_raw_secret(value) {
+        return json!({"reason":"protected"});
+    }
+    let tokens = extract_anchors(value);
+    // A filename and its stem are one clue. Counts and dates alone cannot locate evidence.
+    let anchors: Vec<_> = tokens.iter().filter(|a| a.bytes().any(|b| b.is_ascii_alphabetic())
+        && !tokens.iter().any(|b| b.len() > a.len() && b.contains(a.as_str()))).collect();
+    let mut explicit = None;
+    let mut technical = None;
+    let mut ambiguous = false;
+    for (i, turn) in turns.iter().enumerate() {
+        for (role, text, line) in [
+            ("user", turn.ask_raw.as_str(), turn.ask_line),
+            ("assistant", turn.ans_raw.as_str(), turn.ans_line),
+        ] {
+            if text.contains(needle) {
+                if explicit.is_some() || text.matches(needle).nth(1).is_some() {
+                    return json!({"reason":"ambiguous"});
+                }
+                let list = text.lines().any(|l| ["- ", "* ", "+ "].iter()
+                    .any(|prefix| l.strip_prefix(prefix) == Some(value)));
+                explicit = Some((i, role, line, text, if list { "list_line" } else { "literal" }));
+            } else if anchors.len() >= 2 && explicit.is_none() && !ambiguous {
+                for row in text.lines().filter(|s| anchors.iter().all(|a| identifier_position(s, a).is_some())) {
+                    if technical.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    technical = Some((i, role, line, row, "identifiers"));
+                }
+            }
+        }
+    }
+    let Some((i, role, line, text, kind)) = explicit.or(technical.filter(|_| !ambiguous)) else {
+        return json!({"reason":"no_unique_match"});
+    };
+    let reason = conflict(item, i + 1, role, &turns[i].hm, coverage).unwrap_or_else(|| {
+        if item["entity"].as_str().is_some_and(|e| !e.is_empty() && !text.contains(e)) { "entity_missing" }
+        else if item["old"].as_str().is_some_and(|o| !o.is_empty() && !text.contains(o)) { "old_value_missing" }
+        else { "needs_context" }
+    });
+    json!({"reason":reason, "match":kind, "turn":i+1, "role":role, "source_line":line})
+}
+
+fn bind_legacy(line: &str, turns: &[RawTurnRef<'_>], project: &str, agent: &str, coverage: usize, report: &mut Review) -> String {
     let Some(caps) = ITEM_META_RE.captures(line) else {
         return line.into();
     };
@@ -79,6 +146,7 @@ fn bind_legacy(line: &str, turns: &[RawTurnRef<'_>], project: &str, agent: &str,
     }
     let mut claim = MemoryItem {
         value: value.to_string(),
+        entity: item["entity"].as_str().unwrap_or_default().into(),
         kind: item["kind"].as_str().unwrap_or_default().into(),
         old_value: item["old"].as_str().unwrap_or_default().into(),
         scope: item["scope"].as_str().unwrap_or_default().into(),
@@ -88,6 +156,8 @@ fn bind_legacy(line: &str, turns: &[RawTurnRef<'_>], project: &str, agent: &str,
         claim.kind.as_str(),
         "decision" | "preference" | "fact" | "correction"
     ) && bind_item(&mut claim, turns, 0, turns.len(), project, agent)
+        && conflict(&item, claim.turn_idx, &claim.source_role, &claim.ts, coverage).is_none()
+        && claim.entity == item["entity"].as_str().unwrap_or_default()
         && claim.old_value == item["old"].as_str().unwrap_or_default()
         && claim.scope == item["scope"].as_str().unwrap_or("project")
     {
@@ -110,6 +180,7 @@ fn clean_page(
     raw: &str,
     meta: &BTreeMap<String, String>,
     referenced: bool,
+    trace: bool,
     report: &mut Review,
 ) -> String {
     let mut lines: Vec<String> = raw.split('\n').map(String::from).collect();
@@ -158,6 +229,8 @@ fn clean_page(
     let mut changed = false;
     positions.push(end);
     for (idx, pair) in positions.windows(2).enumerate().rev() {
+        // Only the importer can replace a role whose source text has been fingerprinted.
+        if meta.contains_key("turn_evidence") { break; }
         let (first, limit) = (pair[0], pair[1]);
         let Some(cap) = ASK_LINE_RE.captures(&lines[first]) else {
             continue;
@@ -220,7 +293,6 @@ fn clean_page(
             ],
         );
     }
-    let mut edited = lines.join("\n");
     let mut attrs = Vec::new();
     if removed > 0 {
         attrs.push(("turns", (total - removed).to_string()));
@@ -240,14 +312,14 @@ fn clean_page(
             &format!(" · {} {phrase}", total - removed),
         );
     }
-    let mut turns: Vec<_> = parse_page_turns(
-        meta,
-        edited.split("\n## 补录原对话").next().unwrap_or(&edited),
-    )
-    .into_iter()
-    .filter(|t| !t.is_digest_bullet)
-    .collect();
-    if multipart {
+    // The section after the generated excerpt can contain manual Q/A in any language.
+    let generated_end = lines[start+1..].iter().position(|l| l.starts_with("## "))
+        .map_or(lines.len(), |offset| start + 1 + offset);
+    let mut turns: Vec<_> = parse_page_turns(meta, &lines[..generated_end].join("\n"))
+        .into_iter()
+        .filter(|t| !t.is_digest_bullet)
+        .collect();
+    if multipart || turns.len() != total - removed {
         // A digest on part one may refer to later parts. Rebind only on a full review.
         turns.clear();
     }
@@ -262,7 +334,8 @@ fn clean_page(
         .collect();
     let mut digest = false;
     let mut pending = false;
-    for line in &mut lines[..start] {
+    let page = trace.then(|| sha256_hex(raw.as_bytes()));
+    for (idx, line) in lines[..start].iter_mut().enumerate() {
         if line.starts_with("## ") {
             digest = line.starts_with("## 定了什么")
                 || line.starts_with("## What was decided")
@@ -273,9 +346,19 @@ fn clean_page(
                 &evidence,
                 meta.get("project").map_or("", String::as_str),
                 meta.get("agent").map_or("", String::as_str),
+                coverage.saturating_sub(removed_covered),
                 report,
             );
             pending |= unverified(line);
+            if let Some(page) = &page {
+                if let Some(item) = metadata(line).filter(|m| m["evidence_status"] == "needs_review") {
+                    let hint = if multipart { json!({"reason":"multipart"}) }
+                        else if turns.is_empty() { json!({"reason":"turns_mismatch"}) }
+                        else if changed { json!({"reason":"source_edited"}) }
+                        else { review_hint(&item, &turns, coverage) };
+                    emit_progress(&json!({"page_sha256":page,"claim_line":idx+1,"hint":hint}).to_string());
+                }
+            }
         }
     }
     if let Some(first) = turns.first().filter(|_| changed || pending) {
@@ -305,7 +388,7 @@ fn clean_page(
             attrs.push(("how", format!("\"{label} · {title}\"")));
         }
     }
-    edited = lines.join("\n");
+    let edited = lines.join("\n");
     if attrs.is_empty() {
         edited
     } else {
@@ -315,6 +398,7 @@ fn clean_page(
 
 fn excerpts(vault: &Path, policy: &ImportState, dry: bool) -> Result<Review, String> {
     let mut report = Review::default();
+    let trace = dry && env::var("LMEMORY_PROGRESS").as_deref() == Ok("1");
     let mut cited = HashSet::new();
     let rules = managed_vault_path(vault, &zones::guardrails_rel(vault))?;
     if rules.try_exists().map_err(|e| e.to_string())? {
@@ -375,6 +459,7 @@ fn excerpts(vault: &Path, policy: &ImportState, dry: bool) -> Result<Review, Str
             || matches_exclusion(field("project_root"), &policy.exclude_roots)
             || crate::capture::session_opt_out_status(field("agent"), field("session"))?
             || crate::redact::is_outbound_secret_page(&path.to_string_lossy(), &meta)
+            || !evidence_intact(raw, None, false)
         {
             report.protected += 1;
             continue;
@@ -387,7 +472,7 @@ fn excerpts(vault: &Path, policy: &ImportState, dry: bool) -> Result<Review, Str
             .replace('\\', "/");
         let referenced = cited.contains(&rel) || cited.contains(rel.trim_end_matches(".md"));
         managed_vault_path(vault, &rel)?;
-        let updated = clean_page(raw, &meta, referenced, &mut report);
+        let updated = clean_page(raw, &meta, referenced, trace, &mut report);
         if updated == raw {
             continue;
         }

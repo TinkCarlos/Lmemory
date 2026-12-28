@@ -4,6 +4,14 @@
 
 Nothing yet.
 
+## 2.5.5 — 2026-12-28
+
+- Shared MCP clients can reconnect and discover tools while another request is running. Restarts wait for active work to finish.
+- Captured excerpts retain multiline questions and replies, with per-speaker checksums and turn numbers across pages. A conflicting source leaves the original excerpt intact.
+- History import recognizes Codex transcripts compressed in place and checks the original authorization and input version. Missing sources and uncertain requests stay on hold.
+- Nightly maintenance keeps request receipts through validation and writeback. Run `lmemory nightly --status` to inspect outstanding batches without starting maintenance. Run `lmemory import --queue-status` for the separate session queue.
+- Offline history review can report the location and reason for each unverified claim without including message text in its diagnostics.
+
 ## 2.5.4 — 2026-12-23
 
 - MCP `resources/read` now accepts line ranges longer than 200 lines. Each page contains up to 200 lines and 32 KiB of text. Follow `next_cursor` until the requested end line or the end of the file.

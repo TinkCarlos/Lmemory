@@ -100,7 +100,7 @@ fn action(t: &mut RawTurn, name: &str, args: &Value) {
     } else {
         args.to_string()
     };
-    push_turn_action(&mut t.actions, summarize_tool_action(name, &payload));
+    push_turn_action(&mut t.actions, summarize_tool_action(name, &payload, ActionFormat::Current), ActionFormat::Current);
 }
 
 pub(super) fn read_opencode(path: &Path, only: Option<&str>) -> Result<Vec<RawSession>, String> {

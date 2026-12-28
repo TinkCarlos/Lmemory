@@ -286,7 +286,7 @@ pub fn run_status_route(vault: &Path) -> String {
     let live=crate::import::live::status(vault);
     if live["last_capture"].as_object().is_some_and(|x|!x.is_empty()) || live["queue"].as_object().is_some_and(|x|!x.is_empty()) {
         lines.push(format!("live_capture: {live}"));
-        if ["retry","invalid","unknown","received","skill_review"].iter().any(|k|live["queue"][*k].as_u64().unwrap_or(0)>0) {
+        if ["retry","waiting_source","waiting_snapshot","invalid","unknown","received","skill_review"].iter().any(|k|live["queue"][*k].as_u64().unwrap_or(0)>0) {
             lines.push("host_action: Review live capture status. Do not replay unknown model requests.".into());
         }
     }
@@ -325,6 +325,11 @@ pub fn run_status_route(vault: &Path) -> String {
         if timing["state"] == "unknown" {
             lines.push("host_action: Nightly upkeep outcome unverified. Check the health record and nightly report.".into());
         }
+    }
+    let receipts = crate::nightly::open_receipts(vault);
+    if receipts.as_object().is_some_and(|steps| !steps.is_empty()) {
+        lines.push(format!("nightly_open_receipts: {receipts}"));
+        lines.push("host_action: Check nightly receipts before retrying. Do not resend unresolved requests.".into());
     }
     lines.push(format!("backup: {}", crate::ops::backup_status_summary()));
     lines.join("\n")

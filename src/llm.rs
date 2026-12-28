@@ -462,6 +462,19 @@ fn recent_failure(circuits: &BTreeMap<String, Value>, kind: &str) -> bool {
         .and_then(Value::as_f64).is_some_and(|t| (0.0..CIRCUIT_WINDOW_SECS).contains(&(now - t)))
 }
 
+// A successful call clears the circuit record. After cooldown an uncertain
+// channel can still be tried, but it should not lead each new daily run.
+fn unconfirmed_cli(circuits: &BTreeMap<String, Value>, path: &Path) -> bool {
+    let kind = cli_kind_and_probe(&path.to_string_lossy()).0;
+    circuits.get(&kind).and_then(|v| v["last_error"].as_str()).is_some_and(outcome_unknown)
+}
+
+fn auto_candidates(circuits: &BTreeMap<String, Value>) -> Vec<PathBuf> {
+    let mut candidates = detect_candidates();
+    candidates.sort_by_key(|p| unconfirmed_cli(circuits, p));
+    candidates
+}
+
 // Keep the API boundary fixed. A working CLI replaces only a recently failed
 // source in the first slot, and the source stays available as a fallback.
 fn preferred_clis(
@@ -492,9 +505,9 @@ fn model_lanes<'a>(
             lanes.push(Lane::Cli(PathBuf::from(path)));
         }
     } else if pin.is_none() && enabled {
-        let source = source_cli(agent);
-        let mut candidates = detect_candidates();
         let circuits = load_circuit_json();
+        let mut candidates = auto_candidates(&circuits);
+        let source = source_cli(agent).filter(|p| !specs.is_empty() || !unconfirmed_cli(&circuits, p));
         if let Some(scope) = reuse_for {
             let cached = CACHED_AUTO_CLI.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cli) = cached.as_ref().filter(|cli| cli.vault == scope
@@ -502,6 +515,7 @@ fn model_lanes<'a>(
                 && candidates.contains(&cli.path)
                 && is_executable_file(&cli.path)
                 && authorized_cli(&cli.path.to_string_lossy(), false, keys)
+                && !unconfirmed_cli(&circuits, &cli.path)
                 && !recent_failure(&circuits, &cli_kind_and_probe(&cli.path.to_string_lossy()).0))
             {
                 working = Some(cli.path.clone());
@@ -585,7 +599,8 @@ pub(crate) fn preview_model_lane(vault: &Path, cli_override: Option<&str>) -> (b
             if name.starts_with("api:") { return (false, "none".into()); }
             pinned_cli(name, true, &keys).map(PathBuf::from)
         } else {
-            detect_candidates().into_iter().find(|p| is_executable_file(p) && authorized_cli(&p.to_string_lossy(), false, &keys))
+            auto_candidates(&load_circuit_json()).into_iter().find(|p| is_executable_file(p)
+                && authorized_cli(&p.to_string_lossy(), false, &keys) && circuit_open_until(&p.to_string_lossy()) == 0.0)
         };
         if let Some(cli) = candidate {
             return (true, format!("cli {} (not probed)", cli_kind_and_probe(&cli.to_string_lossy()).0));

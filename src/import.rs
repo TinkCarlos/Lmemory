@@ -1,5 +1,5 @@
 use crate::config::{acquire_named_lock, atomic_write, expand_tilde, home_dir, project_root, state_dir};
-use crate::markdown::{parse_page_turns, split_frontmatter};
+use crate::markdown::{parse_page_turns, split_frontmatter, turn_evidence, TurnEvidence};
 use crate::redact::{is_automated_prompt, is_machine_noise, redact, redact_secrets_always, unwrap_user_text};
 use crate::zones;
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone, Utc};
@@ -267,10 +267,15 @@ fn find_zstd_bin() -> Option<&'static str> {
     ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"].into_iter().find(|p| Path::new(p).is_file()).or(Some("zstd"))
 }
 
-fn push_turn_action(actions: &mut Vec<String>, summary: Option<String>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionFormat { Current, Legacy }
+
+fn push_turn_action(actions: &mut Vec<String>, summary: Option<String>, format: ActionFormat) {
     let Some(s) = summary.map(|x| x.trim().to_string()).filter(|x| !x.is_empty()) else { return; };
     if actions.iter().any(|existing| existing == &s) { return; }
-    if actions.len() >= MAX_ACTIONS_PER_TURN {
+    if actions.len() >= MAX_ACTIONS_PER_TURN && format == ActionFormat::Legacy {
+        actions.remove(8);
+    } else if actions.len() >= MAX_ACTIONS_PER_TURN {
         // Reserve the middle of long workflows for connections, verification and cleanup.
         let priority = |x:&str| ["port-forward", "ssh ", "dbeaver", "read only", "read-only", "rollback", "cleanup", "只读", "回读", "验收", "关闭"]
             .iter().any(|term| x.to_lowercase().contains(term));
@@ -340,7 +345,7 @@ fn summarize_ego_browser_cmd(cmd: &str) -> String {
     format!("browser[ego-browser]: {}", redact_secrets_always(&body))
 }
 
-fn extract_shell_commands(raw_args: &str) -> Vec<String> {
+fn extract_shell_commands(raw_args: &str, format: ActionFormat) -> Vec<String> {
     if let Ok(v) = serde_json::from_str::<Value>(raw_args) {
         for k in ["cmd", "CommandLine", "command", "script"] {
             if let Some(s) = v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -354,7 +359,7 @@ fn extract_shell_commands(raw_args: &str) -> Vec<String> {
     static TERMINAL: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:timeout\s+\d+[smh]?\s+)?(?:kubectl|ssh|docker|psql|mysql|git|curl|lsof|nc|cargo|npm|pnpm)\s").unwrap());
     for cap in INPUT.captures_iter(raw_args) {
         let s = cap[1].trim();
-        if TERMINAL.is_match(s) && !crate::redact::contains_raw_secret(s) {
+        if format == ActionFormat::Current && TERMINAL.is_match(s) && !crate::redact::contains_raw_secret(s) {
             out.push(s.to_string());
         }
     }
@@ -372,7 +377,7 @@ fn extract_shell_commands(raw_args: &str) -> Vec<String> {
     out
 }
 
-pub(crate) fn summarize_tool_action(tool_name: &str, raw_args: &str) -> Option<String> {
+fn summarize_tool_action(tool_name: &str, raw_args: &str, format: ActionFormat) -> Option<String> {
     let tool = tool_name.trim().to_lowercase();
     if tool.is_empty()
         || tool.contains("lmemory_")
@@ -447,7 +452,7 @@ pub(crate) fn summarize_tool_action(tool_name: &str, raw_args: &str) -> Option<S
     }
 
     if matches!(tool.as_str(), "exec" | "exec_command" | "run_command" | "bash" | "shell_command" | "codemode") {
-        let cmds = extract_shell_commands(raw_args);
+        let cmds = extract_shell_commands(raw_args, format);
         let mut kept = Vec::new();
         for c in cmds {
             if c.contains("ego-browser") && c.contains("nodejs") {
@@ -511,17 +516,17 @@ pub(crate) fn eligible_codex_file(path: &Path, sid: &str, root: &str) -> Result<
         && meta["payload"]["cwd"].as_str().is_some_and(|s| Path::new(s).is_absolute() && project_root(s) == root))
 }
 
-fn read_codex_checked(path:&Path)->Result<Option<RawSession>,String> {
+fn read_codex_checked(path:&Path, format:ActionFormat)->Result<Option<RawSession>,String> {
     let mut failed=false;
-    let result=read_codex_input(path,false,&mut failed);
+    let result=read_codex_input(path,false,&mut failed,format);
     if failed {Err("cannot read Codex transcript or decompress archive".into())} else {Ok(result.map(|x|x.0))}
 }
 
 fn read_codex_turns(path: &Path, completed_only: bool) -> Option<(RawSession,bool,Vec<RawTurn>)> {
-    read_codex_input(path,completed_only,&mut false)
+    read_codex_input(path,completed_only,&mut false,ActionFormat::Current)
 }
 
-fn read_codex_input(path: &Path, completed_only: bool, failed:&mut bool) -> Option<(RawSession,bool,Vec<RawTurn>)> {
+fn read_codex_input(path: &Path, completed_only: bool, failed:&mut bool, format:ActionFormat) -> Option<(RawSession,bool,Vec<RawTurn>)> {
     if path.components().any(|c| c.as_os_str() == "subagents") { return None; }
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let is_zst = fname.ends_with(".jsonl.zst");
@@ -582,6 +587,7 @@ fn read_codex_input(path: &Path, completed_only: bool, failed:&mut bool) -> Opti
         if typ != "response_item" { continue; }
         let item_type = pl.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if matches!(item_type,"function_call_output"|"custom_tool_call_output"|"mcp_tool_call_output") {
+            if format == ActionFormat::Legacy { continue; }
             if let (Some(t),Some(action)) = (cur.as_mut(),calls.remove(pl.get("call_id").and_then(Value::as_str).unwrap_or(""))) {
                 // Record explicit results only. Tool stdout can carry passwords and unrelated content.
                 let output=pl.get("output").and_then(Value::as_str).unwrap_or("");
@@ -599,12 +605,12 @@ fn read_codex_input(path: &Path, completed_only: bool, failed:&mut bool) -> Opti
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 }).unwrap_or_default();
-                let summary=summarize_tool_action(tname, &raw_args);
+                let summary=summarize_tool_action(tname, &raw_args, format);
                 if let (Some(id),Some(a))=(pl.get("call_id").and_then(Value::as_str),summary.as_ref()) {
                     if calls.len()>=64 {calls.clear();}
                     calls.insert(id.into(),a.clone());
                 }
-                push_turn_action(&mut t.actions, summary);
+                push_turn_action(&mut t.actions, summary, format);
             }
             continue;
         }
@@ -647,7 +653,14 @@ fn read_codex_input(path: &Path, completed_only: bool, failed:&mut bool) -> Opti
         } else if role == "assistant" {
             if let (Some(ref mut t), Some(c)) = (&mut cur, pl.get("content")) {
                 let ph = pl.get("phase").and_then(|x| x.as_str());
-                if let Some(cl) = extract_content_texts(c, &["output_text", "text"]).iter().rev().map(|s| EXT_TOOL_CALL_RE.replace_all(s, "").trim().to_string()).find(|s| !s.is_empty()) {
+                let parts = extract_content_texts(c, &["output_text", "text"]);
+                let cl = if format == ActionFormat::Legacy {
+                    parts.iter().rev().map(|s| EXT_TOOL_CALL_RE.replace_all(s, "").trim().to_string())
+                        .find(|s| !s.is_empty()).unwrap_or_default()
+                } else {
+                    EXT_TOOL_CALL_RE.replace_all(&parts.join("\n"), "").trim().to_string()
+                };
+                if !cl.is_empty() {
                     if continuing_goal {
                         if ph == Some("final_answer") && !t.answer.ends_with(&cl) {
                             t.answer.push_str("\n\n");
@@ -699,9 +712,9 @@ pub fn agy_recorded_workspace(transcript: &Path, sid: &str) -> Option<String> {
 }
 
 fn read_antigravity_transcript(path: &Path) -> Option<RawSession> {
-    read_agy(path,false)
+    read_agy(path,false,ActionFormat::Current)
 }
-fn read_agy(path:&Path,final_only:bool)->Option<RawSession>{
+fn read_agy(path:&Path,final_only:bool,format:ActionFormat)->Option<RawSession>{
     let ap = if path.file_name().and_then(|s| s.to_str()) == Some("transcript.jsonl") && path.with_file_name("transcript_full.jsonl").is_file() { path.with_file_name("transcript_full.jsonl") } else { path.to_path_buf() };
     let sid = ap.parent()?.parent()?.parent()?.file_name()?.to_str()?.to_string();
     if sid.is_empty() { return None; }
@@ -723,14 +736,11 @@ fn read_agy(path:&Path,final_only:bool)->Option<RawSession>{
                 if cwd.is_empty() { if let Some(pos) = rc.find("Command Working Directory:") { if let Some(ln) = rc[pos..].lines().next() { cwd = ln.trim_start_matches("Command Working Directory:").trim().into(); } } }
                 let unw = unwrap_user_text(rc);
                 if has_no_capture_marker(&unw) { nocap = true; }
-                if is_automated_prompt(&unw) {
-                    if let Some(p) = cur.take() { turns.push(p); }
-                    continue;
-                }
-                if is_machine_noise(&unw) || unw.trim().is_empty() { continue; }
+                // Even an empty bridge update ends the previous user's reply.
                 if final_only {if let Some(t)=cur.as_mut(){t.answer=last_reply.take().unwrap_or_default();}}
                 last_reply = None;
                 if let Some(p) = cur.take() { if !p.ask.is_empty() { turns.push(p); } }
+                if is_machine_noise(&unw) { continue; }
                 let ts = d.get("created_at").or_else(|| d.get("timestamp")).and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let (day, hm) = parse_ts_local(&ts, fb_day);
                 cur = Some(RawTurn { ts, day, hm, ask: unw, answer: String::new(), actions: Vec::new() });
@@ -743,7 +753,7 @@ fn read_agy(path:&Path,final_only:bool)->Option<RawSession>{
                             Value::String(s) => s.clone(),
                             other => other.to_string(),
                         }).unwrap_or_default();
-                        push_turn_action(&mut t.actions, summarize_tool_action(tname, &raw_args));
+                        push_turn_action(&mut t.actions, summarize_tool_action(tname, &raw_args, format), format);
                     }
                 }
                 if final_only && ["tool_calls","toolCalls"].iter().any(|k| d[*k].as_array().is_some_and(|v|!v.is_empty())) {last_reply=None;}
@@ -772,7 +782,7 @@ fn read_agy(path:&Path,final_only:bool)->Option<RawSession>{
     Some(RawSession { agent: "antigravity".into(), project_hint: String::new(), session_id: sid, cwd, custom_title: String::new(), turns, nocapture: nocap })
 }
 
-fn read_claude_transcript(path: &Path) -> Option<RawSession> {
+fn read_claude_transcript(path: &Path, format: ActionFormat) -> Option<RawSession> {
     if path.components().any(|c| c.as_os_str() == "subagents") { return None; }
     let fb_day = file_fallback_day(path);
     let mut sid = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
@@ -809,11 +819,14 @@ fn read_claude_transcript(path: &Path) -> Option<RawSession> {
                                 Value::String(s) => s.clone(),
                                 other => other.to_string(),
                             }).unwrap_or_default();
-                            push_turn_action(&mut t.actions, summarize_tool_action(tname, &raw_args));
+                            push_turn_action(&mut t.actions, summarize_tool_action(tname, &raw_args, format), format);
                         }
                     }
                 }
-                if let Some(l) = extract_content_texts(c, &["text"]).last() { t.answer = l.trim().into(); }
+                let parts = extract_content_texts(c, &["text"]);
+                if let Some(last) = parts.last() {
+                    t.answer = if format == ActionFormat::Legacy { last.trim().into() } else { parts.join("\n").trim().into() };
+                }
             }
         }
     }
@@ -897,7 +910,7 @@ fn is_valid_uuid(s: &str) -> bool {
     b.len() == 36 && [8, 13, 18, 23].into_iter().all(|i| b[i] == b'-') && b.iter().enumerate().all(|(i, c)| [8, 13, 18, 23].contains(&i) || c.is_ascii_hexdigit())
 }
 
-fn read_pi_transcript(path: &Path) -> Option<RawSession> {
+fn read_pi_transcript(path: &Path, format: ActionFormat) -> Option<RawSession> {
     if is_pi_symlink(path) || path.parent().is_some_and(is_pi_symlink) { return None; }
     let fb_day = file_fallback_day(path);
     let mut lines = BufReader::new(fs::File::open(path).ok()?).lines();
@@ -957,7 +970,7 @@ fn read_pi_transcript(path: &Path) -> Option<RawSession> {
                                 Value::String(s) => s.clone(),
                                 other => other.to_string(),
                             }).unwrap_or_default();
-                            push_turn_action(&mut t.actions, summarize_tool_action(tname, &raw_args));
+                            push_turn_action(&mut t.actions, summarize_tool_action(tname, &raw_args, format), format);
                         }
                     }
                 }
@@ -977,6 +990,16 @@ fn turn_fingerprint(t: &RawTurn) -> String {
     h.update((if t.ts.is_empty() { &t.hm } else { &t.ts }).as_bytes()); h.update(b"|");
     h.update(t.ask.chars().take(120).collect::<String>().as_bytes());
     hex::encode(h.finalize())[..12].into()
+}
+
+// Existing manifests use the short fingerprint. Use the full question for deduplication.
+fn turn_identity(t: &RawTurn) -> String {
+    let at = if t.ts.is_empty() { &t.hm } else { &t.ts };
+    crate::config::sha256_hex(format!("{at}\0{}", t.ask).as_bytes())
+}
+
+fn captured_text(text: &str) -> String {
+    redact(text.trim()).replace("\r\n", "\n")
 }
 
 fn extract_existing_digest_and_supplements(raw: &str) -> (String, usize, String, String, bool) {
@@ -1027,11 +1050,17 @@ struct ImportProgress {
     completed: usize,
     eligible: usize,
     unknown: bool,
+    prior_unknown: usize,
+    prior_received: usize,
+    retryable_failure: bool,
     deferred: bool,
     // Set only between a validated model response and its publication checkpoint.
     received_revision: Option<String>,
     retry_after_receipt: bool,
     queued_run: bool,
+    legacy_queue: bool,
+    authorized_turns: Option<Vec<RawTurn>>,
+    checked_excerpt: Option<(PathBuf, String)>,
     review_offset: Option<usize>,
     candidates: usize,
     new_items: usize,
@@ -1067,7 +1096,7 @@ fn slice_needs_distill(sess: &RawSession, day: NaiveDate, dturns: &[RawTurn], ex
         .max().unwrap_or(0) < dturns.len())
 }
 
-fn render_excerpt_page(en: bool, agent: &str, sid: &str, day: NaiveDate, project: &str, proj_root: &str, title: &str, turns: &[RawTurn], first_fp: &str, digest_body: &str, digest_covers: usize, sup_by: &str, p_idx: usize, tot_p: usize) -> String {
+fn render_excerpt_page(en: bool, agent: &str, sid: &str, day: NaiveDate, project: &str, proj_root: &str, title: &str, turns: &[RawTurn], first_fp: &str, digest_body: &str, digest_covers: usize, sup_by: &str, p_idx: usize, tot_p: usize, turn_start: Option<usize>) -> String {
     let day_s = day.format("%Y-%m-%d").to_string();
     let full_t = if tot_p > 1 { format!("{title} (part {p_idx}/{tot_p})") } else { title.into() };
     let how = digest_body.lines().map(str::trim).find(|l| l.starts_with("- ") && !review::unverified(l)).map(|l| clean_trunc(l.trim_start_matches("- ").trim(), 80))
@@ -1089,15 +1118,23 @@ fn render_excerpt_page(en: bool, agent: &str, sid: &str, day: NaiveDate, project
     if !proj_root.is_empty() && turns.iter().any(|t|!t.actions.is_empty()) {fm.push("project_evidence: true".into());fm.push("scope: project".into());}
     if digest_covers > 0 { fm.push(format!("digest_turns: {digest_covers}")); }
     if !sup_by.is_empty() { fm.push(format!("superseded_by: \"{}\"", sup_by.replace('"', "'"))); }
-    fm.extend([format!("how: \"{}\"", how.replace('"', "'")), "---".into()]);
+    fm.push(format!("how: \"{}\"", how.replace('"', "'")));
     let mut body = vec![format!("# {full_t}"), String::new()];
     if !digest_body.is_empty() {
         body.extend([if en { "## What was decided / what changed" } else { "## 定了什么、改了什么（模型提炼）" }.into(), String::new(), digest_body.into(), String::new()]);
     }
     let pl = if project.is_empty() { "general" } else { project };
     body.extend([if en { format!("## Excerpt ({day_s} · {pl} · {agent} · {} turns)", turns.len()) } else { format!("## 摘录（{day_s} · {pl} · {agent} · {} 轮）", turns.len()) }, String::new()]);
+    let mut evidence = Vec::with_capacity(turns.len());
     for t in turns {
-        let (ac, anc) = (format_role_lines(&redact(t.ask.trim())), format_role_lines(&redact(t.answer.trim())));
+        let (ask, answer) = (captured_text(&t.ask), captured_text(&t.answer));
+        let (ac, anc) = if turn_start.is_some() {
+            evidence.push(TurnEvidence::capture(&t.ts, &ask, &answer));
+            (ask.replace('\n', "\n  "), answer.replace('\n', "\n  "))
+        } else {
+            // Reproduce the previous writer only when verifying its existing pages.
+            (format_role_lines(&ask), format_role_lines(&answer))
+        };
         if en { body.push(format!("- **Q** ({}): {ac}", t.hm)); if !anc.trim().is_empty() { body.push(format!("  **A**: {anc}")); } }
         else { body.push(format!("- **问**（{}）：{ac}", t.hm)); if !anc.trim().is_empty() { body.push(format!("  **答**：{anc}")); } }
         // Unindented lines keep evidence out of the user's question and assistant answer.
@@ -1108,6 +1145,11 @@ fn render_excerpt_page(en: bool, agent: &str, sid: &str, day: NaiveDate, project
         }
         body.push(String::new());
     }
+    if let Some(first) = turn_start {
+        fm.push(format!("turn_start: {first}"));
+        fm.push(format!("turn_evidence: {}", serde_json::json!(evidence)));
+    }
+    fm.push("---".into());
     format!("{}\n\n{}\n", fm.join("\n"), body.join("\n").trim_end())
 }
 
@@ -1121,16 +1163,48 @@ pub(crate) fn short_sid_tag(agent: &str, sid: &str) -> String {
 
 fn input_is_shorter(raw: &str, by_time: &HashMap<&str, Vec<&RawTurn>>, count: usize) -> bool {
     let (meta, _) = split_frontmatter(raw);
+    // The indexed comparison in evidence_intact already checks these roles in order.
+    if meta.contains_key("turn_evidence") { return false; }
     let rec: usize = meta.get("turns").and_then(|s| s.parse().ok()).unwrap_or(0);
     if rec > count { return true; }
     // Manually restored questions are not expected in the host transcript.
     let generated = raw.split_once("\n## 补录原对话").map_or(raw, |(prefix, _)| prefix);
+    let norm = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     rec > 0 && parse_page_turns(&meta, generated).into_iter().filter(|t| !t.is_digest_bullet && !t.hm.is_empty()).any(|et| {
         !by_time.get(et.hm.as_str()).is_some_and(|cands| cands.iter().any(|nt| {
-            let na = nt.ask.split_whitespace().collect::<Vec<_>>().join(" ");
-            na == et.ask_raw.split_whitespace().collect::<Vec<_>>().join(" ") || na.contains(et.ask_raw.chars().take(48).collect::<String>().as_str())
+            norm(&captured_text(&nt.ask)) == norm(&et.ask_raw)
+                && norm(&captured_text(&nt.answer)).starts_with(&norm(&et.ans_raw))
         }))
     })
+}
+
+// An inserted turn must not silently move an earlier citation to another speaker.
+fn evidence_intact(raw: &str, incoming: Option<&[RawTurn]>, allow_append: bool) -> bool {
+    let (meta, _) = split_frontmatter(raw);
+    if !meta.contains_key("turn_evidence") && !meta.contains_key("turn_start") { return true; }
+    let Some(first) = meta.get("turn_start").and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)) else { return false };
+    let Some(rows) = turn_evidence(&meta) else { return false };
+    if rows.is_empty() || meta.get("turns").and_then(|n| n.parse().ok()) != Some(rows.len()) { return false; }
+    let generated = raw.split_once("\n## 补录原对话").map_or(raw, |(s,_)| s);
+    let parsed = parse_page_turns(&meta, generated);
+    let mut turns = parsed.iter().filter(|t| !t.is_digest_bullet);
+    for (idx, row) in rows.iter().enumerate() {
+        let Some(turn) = turns.next() else {return false};
+        if let Some(ts) = &row.timestamp {
+            let Ok(date) = DateTime::parse_from_rfc3339(ts) else {return false};
+            let local = date.with_timezone(&Local);
+            if local.format("%H:%M").to_string() != turn.hm
+                || meta.get("date") != Some(&local.date_naive().to_string()) {return false;}
+        }
+        if let Some(all) = incoming {
+            let Some(next) = first.checked_add(idx).and_then(|pos| all.get(pos)) else {return false};
+            let answer = captured_text(&next.answer);
+            if turn.hm != next.hm || row.timestamp.as_ref().is_some_and(|at| *at != next.ts)
+                || captured_text(&next.ask) != turn.ask_raw
+                || !(answer == turn.ans_raw || allow_append && answer.starts_with(&turn.ans_raw)) {return false;}
+        }
+    }
+    turns.next().is_none()
 }
 
 fn publish_excerpt_parts(folder: &Path, paths: &[PathBuf], bodies: &[String]) -> Result<(), String> {
@@ -1164,8 +1238,14 @@ fn append_only_excerpt(before:&str, latest:&str, en:bool)->bool {
     let Some((_,current))=latest.split_once(heading) else {return false};
     let Some((_,old))=old.split_once(marker) else {return false};
     let Some((_,current))=current.split_once(marker) else {return false};
-    let a=fields(before);
+    let mut a=fields(before);
     let mut b=fields(latest);
+    if a.contains_key("turn_evidence") {
+        let (Some(prior),Some(next))=(turn_evidence(&a),turn_evidence(&b)) else {return false};
+        if !next.starts_with(&prior) || !evidence_intact(latest, None, false) {return false;}
+        a.remove("turn_evidence");
+        b.remove("turn_evidence");
+    }
     if !a.contains_key("project_evidence") && b.get("project_evidence").is_some_and(|s|s=="true")
         && b.get("scope").is_some_and(|s|s=="project") && a.get("project_root").is_some_and(|r|!r.is_empty()) {
         b.remove("project_evidence");
@@ -1191,6 +1271,10 @@ fn append_checkpoint(latest:&str, rendered:&str,en:bool)->Result<String,String>{
     Ok(crate::ops::set_frontmatter_fields(&format!("{prefix}\n# {title}\n{extra}{heading}{tail}"),&changes))
 }
 
+fn excerpt_chars(t: &RawTurn) -> usize {
+    t.ask.chars().count() + t.answer.chars().count() + t.actions.iter().map(|a|a.chars().count()+16).sum::<usize>() + 40
+}
+
 fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSession, day: NaiveDate, dturns: &[RawTurn], existing: &ExistingPages, mode: DistillMode, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool, budget: &mut ImportProgress) -> Result<(usize, bool, bool, usize, usize), String> {
     budget.received_revision = None;
     if dturns.is_empty() { return Ok((0, false, false, 0, 0)); }
@@ -1204,7 +1288,7 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     let mut inactive = false;
     let (mut db, mut dc, mut supps, mut sup_by, mut prot) = (String::new(), 0, Vec::new(), String::new(), false);
     let title = if sess.custom_title.is_empty() { &dturns[0].ask } else { &sess.custom_title };
-    let title_slug = safe_title_slug(title, 40);
+    let title_slug = safe_title_slug(&redact(title), 40);
     let mut private_excerpt = crate::redact::is_outbound_secret_page(title, &BTreeMap::new());
     let mut by_t: HashMap<&str, Vec<&RawTurn>> = HashMap::new();
     let (mut proj, mut proot) = if sess.cwd.is_empty() { (String::new(), String::new()) } else { crate::ops::resolve_proj_pair(Some(&sess.cwd), None) };
@@ -1259,14 +1343,7 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     }
     if inactive { return Ok((0, false, false, 0, 0)); }
     for (p, raw) in &prior_contents {
-        let answer_would_shrink = budget.recovery.is_some() && parse_page_turns(&split_frontmatter(raw).0,
-            raw.split_once("\n## 补录原对话").map_or(raw.as_str(), |(text,_)| text))
-            .iter().filter(|t| !t.is_digest_bullet).any(|t| {
-                let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-                !by_t.get(t.hm.as_str()).is_some_and(|rows| rows.iter().any(|row|
-                    norm(&row.ask) == norm(&t.ask_raw) && norm(&row.answer).starts_with(&norm(&t.ans_raw))))
-            });
-        if answer_would_shrink || input_is_shorter(raw, &by_t, dturns.len()) {
+        if !evidence_intact(raw, Some(dturns), true) || input_is_shorter(raw, &by_t, dturns.len()) {
             if !dry_run && sess.agent == "cursor" {
                 let meta = split_frontmatter(raw).0;
                 let mut changes = Vec::new();
@@ -1285,6 +1362,10 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
             return Ok((0, false, false, 0, 0));
         }
     }
+    // A legacy manifest authorizes its original actions only. The excerpt still
+    // uses the current evidence, including tool results recorded since then.
+    let authorized = budget.authorized_turns.take();
+    let model_turns = authorized.as_deref().unwrap_or(dturns);
     let original_digest = (db.clone(), dc);
     // A review has its own cursor. Keep the old summary and live cursor through failures.
     let start = budget.review_offset.unwrap_or(dc);
@@ -1292,12 +1373,12 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     let mut request = None;
     let (mut dist_fail, mut ext_guards, mut ext_skills) = (false, Vec::new(), Vec::new());
     let mut uncertain_turns = Vec::new();
-    let total_actions: usize = dturns.iter().map(|t| t.actions.len()).sum();
+    let total_actions: usize = model_turns.iter().map(|t| t.actions.len()).sum();
     let min_turns = if mode == DistillMode::LlmOnly && total_actions < 2 && dturns.len()==1
         && !crate::extract::has_durable_evidence(&dturns[0].ask) { 2 } else { 1 };
     if (mode != DistillMode::Off || budget.planning) && !private_excerpt && dturns.len() >= min_turns && start < dturns.len() {
         let mut bullets: Vec<String> = db.lines().map(String::from).collect();
-        let all_refs: Vec<_> = dturns.iter().map(|t| crate::extract::RawTurnRef { hm: &t.hm, ask: &t.ask, answer: &t.answer, actions: &t.actions }).collect();
+        let all_refs: Vec<_> = model_turns.iter().map(|t| crate::extract::RawTurnRef { hm: &t.hm, ask: &t.ask, answer: &t.answer, actions: &t.actions }).collect();
         let skip_sop = crate::extract::is_scheduled_sop_template_session(&all_refs);
         if !skip_sop { budget.eligible += 1; }
         if !skip_sop && !dry_run && mode != DistillMode::Off {
@@ -1312,10 +1393,20 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
             }
         };
         let can_call = !local_evidence && !skip_sop && budget.sessions < budget.limit && matches!(mode, DistillMode::LlmOnly | DistillMode::LlmOrLocal);
-        if can_call && queue::uncertain(vault,&queue::key(sess,day))? {
+        let id = queue::key(sess,day);
+        let revision = queue::revision(sess, model_turns);
+        let review = budget.queued_run && !budget.legacy_queue && budget.review_offset.is_some();
+        let unpublished = if can_call { queue::received(vault, &id)? } else { None };
+        if unpublished.is_some() {
+            // Keep capturing locally, but a paid reply awaiting publication
+            // must consume neither a preview slot nor a new request.
+            budget.prior_received += 1;
+            if !dry_run { budget.received_revision = unpublished; }
+            dist_fail = true;
+        } else if can_call && queue::blocks_submission(vault, &id, &revision, start, review, &policy_at_start.queue_id)? {
             // Keep saving new local evidence, without sending the unresolved prefix again.
             dist_fail=true;
-            budget.unknown=true;
+            budget.prior_unknown += 1;
             if !dry_run && mode==DistillMode::LlmOrLocal {collect_local(&mut ext_guards,dc);}
         } else if can_call && !budget.unknown && !budget.deferred {
             budget.sessions += 1;
@@ -1331,30 +1422,43 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
                 } else {
                     bullets.iter().filter(|b| !review::unverified(b)).cloned().collect()
                 };
-                let id=queue::key(sess,day);
                 let generation=read_import_state()?.queue_id;
                 let lease = acquire_named_lock(&format!("history-{id}")).map_err(|e| e.to_string())?;
-                if live::restricted(vault,sess) || queue::uncertain(vault,&id)? {return Err("restricted or unresolved model request".into());}
-                let revision = queue::revision(sess, dturns);
-                if queue::received(vault, &id, &revision)? {
-                    budget.received_revision = Some(revision);
+                if live::restricted(vault,sess) || generation != policy_at_start.queue_id
+                    || queue::blocks_submission(vault, &id, &revision, start, review, &generation)? {
+                    return Err("restricted or unresolved model request".into());
+                }
+                if let Some(received) = queue::received(vault, &id)? {
+                    budget.prior_received += 1;
+                    budget.received_revision = Some(received);
                     // Skip this day, not the rest of a multi-day live session.
                     return Ok((0, false, true, 0, 0));
+                }
+                if let Some((path, digest)) = &budget.checked_excerpt {
+                    let _publish = acquire_named_lock(&format!("publish-{id}")).map_err(|e| e.to_string())?;
+                    if path.is_symlink() || crate::config::sha256_hex(&fs::read(path).map_err(|e|e.to_string())?) != *digest {
+                        return Err("history excerpt changed before submission".into());
+                    }
                 }
                 let token = queue::record(vault,&id,&generation,"running",budget)?;
                 budget.unknown=false;
                 budget.deferred=false;
                 let existing_guardrails = crate::ops::active_guardrails_context_for_prompt(vault, &proot, 20);
-                match crate::extract::reflect_from_turns_llm(vault, &sess.agent, &proj, &all_refs[start..], &ctx_bullets, &existing_guardrails, &proot, cli_opt, model_opt) {
+                let response = crate::extract::reflect_from_turns_llm(vault, &sess.agent, &proj, &all_refs[start..], &ctx_bullets, &existing_guardrails, &proot, cli_opt, model_opt);
+                // A malformed model reply may already have been billed. Preserve the
+                // barrier without advancing the checkpoint past its failed segment.
+                let error = match &response {
+                    Ok(r) => r.failed_error.as_deref(),
+                    Err(e) => Some(e.as_str()),
+                };
+                if error.is_none() || error == Some(crate::extract::INVALID_REFLECTION) {
+                    budget.received_revision = Some(revision);
+                    queue::acknowledge(vault, &id, &generation, &token, budget)?;
+                }
+                match response {
                     Ok(res) => {
                         budget.rejected_items += res.rejected_items;
                         budget.rejected_actions += res.rejected_actions;
-                        // A concurrent capture can replace the last reply while the model runs.
-                        // Acknowledge delivery before any fallible local writes, under the job lock.
-                        if res.failed_error.is_none() {
-                            budget.received_revision = Some(revision);
-                            queue::acknowledge(vault, &id, &generation, &token, budget)?;
-                        }
                         uncertain_turns.extend(res.review_turns.iter().map(|n| start + *n - 1));
                         uncertain_turns.sort_unstable();
                         uncertain_turns.dedup();
@@ -1394,7 +1498,7 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     let first_fp = turn_fingerprint(&dturns[0]);
     let (mut chunks, mut chunk_start, mut cur_c) = (Vec::new(), 0usize, 0usize);
     for (i, t) in dturns.iter().enumerate() {
-        let est = t.ask.chars().count() + t.answer.chars().count() + t.actions.iter().map(|a|a.chars().count()+16).sum::<usize>() + 40;
+        let est = excerpt_chars(t);
         if i > chunk_start && cur_c + est > PAGE_MAX_CHARS { chunks.push(&dturns[chunk_start..i]); chunk_start = i; cur_c = 0; }
         cur_c += est;
     }
@@ -1450,8 +1554,9 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     }
     let render = |idx: usize, ck: &[RawTurn], digest: &str, coverage: usize| {
         let pno = idx + 1;
+        let first = 1 + chunks[..idx].iter().map(|part| part.len()).sum::<usize>();
         let mut pt = render_excerpt_page(en, &sess.agent, if sess.agent == "codex" { &sid_tag } else { &sess.session_id }, day, &proj, &proot, &title_slug, ck,
-            if pno == 1 { &first_fp } else { "" }, if pno == 1 { digest } else { "" }, if pno == 1 { coverage } else { 0 }, &sup_by, pno, tot_p);
+            if pno == 1 { &first_fp } else { "" }, if pno == 1 { digest } else { "" }, if pno == 1 { coverage } else { 0 }, &sup_by, pno, tot_p, Some(first));
         if let Some(fields) = &lifecycle { pt = crate::ops::set_frontmatter_fields(&pt, fields); }
         if local_evidence {pt.insert_str(4,"local_only: true\n");}
         if prot { pt.insert_str(4, "secret: true\n"); }
@@ -1460,7 +1565,8 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     };
     // Keep the previous checkpoint until all derived writes have succeeded.
     let mut bodies: Vec<_> = chunks.iter().enumerate().map(|(i, ck)| render(i, ck, &original_digest.0, original_digest.1)).collect();
-    let mut rebased=false;
+    // Old jobs can add a checkpoint, never repaginate or replace newer evidence.
+    let mut rebased=budget.legacy_queue;
     for (path, old) in &prior_contents {
         let now=fs::read_to_string(path).map_err(|e|e.to_string())?;
         if now!=*old {
@@ -1481,6 +1587,9 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     }
     let changed = !rebased && wpaths.iter().zip(&bodies).any(|(p, b)| prior_contents.get(p) != Some(b));
     if changed {
+        if !bodies.iter().all(|body| evidence_intact(body, Some(dturns), false)) {
+            return Err("rendered excerpt does not match its source evidence".into());
+        }
         publish_excerpt_parts(folder, &wpaths, &bodies)?;
         for (path, expected) in wpaths.iter().zip(&bodies) {
             if fs::read_to_string(path).as_ref().ok() != Some(expected) {
@@ -1562,6 +1671,7 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
         }
         let rendered=render(0,chunks[0],&db,dc);
         let checkpoint=if rebased {append_checkpoint(&bodies[0],&rendered,en)?} else {rendered};
+        if !evidence_intact(&checkpoint, None, false) {return Err("invalid excerpt evidence before checkpoint".into());}
         write_verified(&wpaths[0],checkpoint.as_bytes())?;
         published = published.max(1);
     }
@@ -1569,10 +1679,11 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     if budget.queued_run && budget.review_offset.is_some() { budget.review_offset = Some(reviewed); }
     let dist_now = reviewed > start && (db != original_digest.0 || gw + sk_mut + promoted_n > 0);
     if let Some((id,generation,_lease)) = request.filter(|_|!budget.queued_run) {
-        let status=if budget.unknown {"unknown"} else if budget.deferred {"deferred"} else if dist_fail {"failed"}
+        let status=if budget.unknown {"unknown"} else if budget.deferred {"deferred"}
+            else if dist_fail && budget.received_revision.is_some() {"received"} else if dist_fail {"failed"}
             else if dist_now {"complete"} else {"empty"};
         queue::record(vault,&id,&generation,status,budget)?;
-        budget.received_revision = None;
+        if status != "received" { budget.received_revision = None; }
     }
     if published>0 && !dry_run && !sess.nocapture && !is_excluded_eval_session(sess) {
         crate::assist::after_import(vault, &proot, &wpaths);
@@ -1585,7 +1696,7 @@ fn index_existing_imported_pages(folder: &Path) -> ExistingPages {
     let mut map=ExistingPages::new();
     for p in fs::read_dir(folder).ok().into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md")) {
         if let Ok(raw) = fs::read_to_string(&p) {
-            let m = split_frontmatter(&raw.chars().take(2500).collect::<String>()).0;
+            let m = split_frontmatter(&raw).0;
             if review::machine_archive(&m) {
                 // A real request later that day gets a new page. Keep the archived page intact.
                 continue;
@@ -1624,9 +1735,9 @@ fn read_transcript_for_hint(file: &Path, agent_hint: Option<&str>) -> Option<Raw
     } else if agent_hint == Some("cursor") || ps.contains("/.cursor/") {
         read_cursor_transcript(file)
     } else if agent_hint == Some("pi") || ps.contains("/.pi/") {
-        read_pi_transcript(file)
+        read_pi_transcript(file,ActionFormat::Current)
     } else {
-        read_claude_transcript(file)
+        read_claude_transcript(file,ActionFormat::Current)
     }
 }
 
@@ -1707,8 +1818,8 @@ fn import_parsed_session(vault: &Path, sess: RawSession, cwd_hint: Option<&str>,
                     recorded.insert(key(&t.hm, &t.ask_raw, &t.ans_raw));
                 }
             }
-            let complete: HashSet<_> = rows.iter().map(turn_fingerprint).collect();
-            rows.extend(all.iter().filter(|t| t.day == *day && !complete.contains(&turn_fingerprint(t))
+            let complete: HashSet<_> = rows.iter().map(turn_identity).collect();
+            rows.extend(all.iter().filter(|t| t.day == *day && !complete.contains(&turn_identity(t))
                 && recorded.remove(&key(&t.hm, &t.ask, &t.answer))).cloned());
             rows.sort_by(|a,b| a.ts.cmp(&b.ts));
         }
@@ -1718,12 +1829,13 @@ fn import_parsed_session(vault: &Path, sess: RawSession, cwd_hint: Option<&str>,
     let mut retryable_failure = false;
     let mut days = by_day.into_iter().peekable();
     while let Some((day, dt)) = days.next() {
+        let blocked = budget.prior_unknown;
         budget.retry_after_receipt = retryable_failure || days.peek().is_some();
         let (pw, dn, df, gw, sk) = write_session_day_pages(vault, &folder, en, &sess, day, &dt, &existing, mode, cli_opt, model_opt, dry_run, budget)?;
         if budget.received_revision.is_some() {
             unpublished = budget.received_revision.take();
         } else {
-            retryable_failure |= df;
+            retryable_failure |= df && budget.prior_unknown == blocked && !budget.unknown;
         }
         pages_tot += pw; dist_any |= dn; dist_fail_any |= df; gw_tot += gw; sk_tot += sk;
     }
@@ -1731,6 +1843,7 @@ fn import_parsed_session(vault: &Path, sess: RawSession, cwd_hint: Option<&str>,
         let mut con = crate::index::connect(&crate::index::cache_path(vault)).map_err(|e| e.to_string())?;
         crate::index::refresh_with_embed(vault, &mut con, false, sync_embed).map_err(|e| e.to_string())?;
     }
+    budget.retryable_failure |= retryable_failure;
     if unpublished.is_some() && !budget.unknown && !retryable_failure {
         budget.received_revision = unpublished;
         return Err("model response already received, publication not confirmed".into());
@@ -1751,7 +1864,7 @@ fn normalize_turns(agent: &str, mut all_t: Vec<RawTurn>) -> Vec<RawTurn> {
     all_t.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.hm.cmp(&b.hm)));
     let (mut dt, mut ibk): (Vec<RawTurn>, HashMap<String, usize>) = (Vec::new(), HashMap::new());
     for t in all_t {
-        let dk = turn_fingerprint(&t);
+        let dk = turn_identity(&t);
         if let Some(&pos) = ibk.get(&dk) {
             if t.answer.chars().count() >= dt[pos].answer.chars().count() {
                 if !t.actions.is_empty() {
@@ -1795,17 +1908,17 @@ struct ChannelReport {
     failed: usize,
 }
 
-fn read_source(agent: &str, path: &Path) -> Result<Vec<RawSession>, String> {
+fn read_source(agent: &str, path: &Path, format: ActionFormat) -> Result<Vec<RawSession>, String> {
     if matches!(agent, "opencode" | "gemini-cli") {
         return sources::read(agent, path);
     }
     fs::File::open(path).map_err(|e| e.to_string())?;
     let source = match agent {
-        "codex" => read_codex_checked(path)?,
-        "antigravity" => read_antigravity_transcript(path),
+        "codex" => read_codex_checked(path,format)?,
+        "antigravity" => read_agy(path,false,format),
         "cursor" => read_cursor_transcript(path),
-        "pi" => read_pi_transcript(path),
-        "claude-code" => read_claude_transcript(path),
+        "pi" => read_pi_transcript(path,format),
+        "claude-code" => read_claude_transcript(path,format),
         _ => return Err("unsupported history agent".into()),
     };
     Ok(source.into_iter().collect())
@@ -1859,6 +1972,7 @@ pub fn cli_import(vault_opt: Option<&Path>, args: &[String]) -> i32 {
   --reprocess             With --queue, review eligible turns again even if previously covered
   --review-history        Audit and repair local imported evidence without calling a model
   --queue-status          Inspect counts and unresolved requests
+  --reconcile-queue       Check legacy queued inputs locally without model calls
   --resume | --worker     Process one batch or continue across batches
   --dry-run               Preview without writing or calling a model");
         return 0;
@@ -1964,7 +2078,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
             "--if-not-revoked" => { if_not_revoked = true; i += 1; }
             "--queue" => { enqueue = true; i += 1; }
             "--reprocess" => { reprocess = true; i += 1; }
-            "--worker" | "--resume" | "--queue-status" => {
+            "--worker" | "--resume" | "--queue-status" | "--reconcile-queue" => {
                 if queue_op.replace(args[i].as_str()).is_some() { eprintln!("conflicting queue actions"); return 2; }
                 i += 1;
             }
@@ -2089,6 +2203,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
         *summary = serde_json::json!({"import": if dry { "dry-run" } else if failed + dist_err > 0 { "partial" } else { "done" },
             "files": exp_f.len(), "updated": updated, "skipped": skipped, "failed_sessions": failed,
             "distilled": dist_ok, "distill_failed": dist_err, "guardrails": gw_tot, "skills": sk_tot,
+            "prior_received":budget.prior_received,"prior_unknown":budget.prior_unknown,"preserved_incomplete":budget.preserved,
             "estimated_sessions": budget.sessions, "chars": budget.chars, "chars_basis": "transcript_only"});
         return i32::from(failed + dist_err > 0);
     }
@@ -2106,7 +2221,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
     let mut inputs:HashMap<(String,String),Vec<String>>=HashMap::new();
     let mut raw_s=Vec::new();
     let mut fail_s=0usize;
-    let parsed:Vec<_>=cands.par_iter().map(|(k,p)| read_source(k,p)).collect();
+    let parsed:Vec<_>=cands.par_iter().map(|(k,p)| read_source(k,p,ActionFormat::Current)).collect();
     for ((agent,path),result) in cands.iter().zip(parsed) {
         let report=channels.entry(agent.to_string()).or_default();
         report.files+=1;
@@ -2165,8 +2280,8 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
     let (mut seen_tk, mut deduped): (HashMap<_, HashSet<String>>, _) = (HashMap::new(), Vec::new());
     for (sess, day, dt) in mslices {
         if matches!(sess.agent.as_str(), "codex" | "cursor" | "opencode" | "gemini-cli") { deduped.push((sess, day, dt)); continue; }
-        let ss = seen_tk.entry((sess.agent.clone(), sess.cwd.clone(), day, turn_fingerprint(&dt[0]))).or_default();
-        let ut: Vec<_> = dt.into_iter().filter(|t| ss.insert(turn_fingerprint(t))).collect();
+        let ss = seen_tk.entry((sess.agent.clone(), sess.cwd.clone(), day, turn_identity(&dt[0]))).or_default();
+        let ut: Vec<_> = dt.into_iter().filter(|t| ss.insert(turn_identity(t))).collect();
         if !ut.is_empty() { deduped.push((sess, day, ut)); }
     }
     let (mut pw_tot, mut turns_tot, mut dist_ok, mut dist_err, mut guard_c) = (0, 0, 0, 0, 0);
@@ -2220,7 +2335,8 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
     *summary=serde_json::json!({"import":outcome,"from":from_d.to_string(),"through":thru_d.to_string(),
         "sessions":deduped.len(),"pages":pw_tot,"preserved_incomplete":budget.preserved,"failed_sessions":fail_s,
         "turns":turns_tot,"agents":ag_cnt,"channels":channels,"kept_out":budget.kept_out,"removed_kept_out":budget.removed_kept_out,"distilled":dist_ok,"distill_failed":dist_err,
-        "pending":pending,"completed":budget.completed,"guardrails":guard_c,"skills":skills,"conflicts":budget.conflicts,
+        "pending":pending,"completed":budget.completed,"prior_unknown":budget.prior_unknown,"prior_received":budget.prior_received,
+        "guardrails":guard_c,"skills":skills,"conflicts":budget.conflicts,
         "reprocess":reprocess,"new_items":budget.new_items,"review_candidates":budget.candidates,
         "rejected_items":budget.rejected_items,"rejected_actions":budget.rejected_actions,
         "estimated_sessions":if enqueue {pending} else {budget.sessions},"chars":budget.chars,"chars_basis":"transcript_only"});
@@ -2228,7 +2344,10 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
     if (night || intra) && !budget.deferred && !budget.unknown && !local_o && !st.queue_id.is_empty() && st.allows_model() {
         let mut result=Value::Null;
         let rc=queue::command(&v,"--resume",dry,&mut result);
-        if rc!=0 { summary["import"]=Value::String("partial".into()); }
+        if rc!=0 {
+            summary["current_import"]=Value::String(outcome.into());
+            summary["import"]=Value::String("partial".into());
+        }
         summary["history_queue"]=result;
         if rc!=0 { return rc; }
     }
@@ -2237,6 +2356,10 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
 }
 
 pub fn cli_import_claude_mem(vault_opt: Option<&Path>, args: &[String]) -> i32 {
+    import_claude_mem_report(vault_opt, args, |row| println!("{row}"))
+}
+
+pub(crate) fn import_claude_mem_report(vault_opt: Option<&Path>, args: &[String], emit: impl FnOnce(Value)) -> i32 {
     let mut vault = vault_opt.map(Path::to_path_buf);
     let mut db_p = env::var("LMEMORY_CLAUDE_MEM_DB").ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)).unwrap_or_else(|| home_dir().join(".claude-mem/claude-mem.db"));
     let (mut dry, mut cons, mut rev, mut night, mut i) = (false, false, false, false, 0);
@@ -2257,13 +2380,13 @@ pub fn cli_import_claude_mem(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         }
     }
     if rev {
-        println!("{}", serde_json::json!({"claude_mem": if dry { "dry-run" } else { "revoked" }})); return 0;
+        emit(serde_json::json!({"claude_mem": if dry { "dry-run" } else { "revoked" }})); return 0;
     }
     if night && (!fs::read_to_string(&st_p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some_and(|v| v["consent"].as_bool() == Some(true)) || !db_p.is_file()) {
-        println!("{}", serde_json::json!({"claude_mem": "off"})); return 0;
+        emit(serde_json::json!({"claude_mem": "off"})); return 0;
     }
     let Some(v) = vault.or_else(|| crate::config::vault_path(None)) else { return 2; };
-    if !db_p.is_file() { println!("{}", serde_json::json!({"claude_mem": "missing", "db": db_p.display().to_string()})); return 0; }
+    if !db_p.is_file() { emit(serde_json::json!({"claude_mem": "missing", "db": db_p.display().to_string()})); return 0; }
     let read = || -> rusqlite::Result<BTreeMap<String, Vec<String>>> {
         let con = Connection::open_with_flags(&db_p, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut st = con.prepare("SELECT project, coalesce(title,''), coalesce(narrative,''), created_at FROM observations WHERE type IN ('decision','change','feature','bugfix','refactor') ORDER BY id DESC LIMIT 120")?;
@@ -2291,7 +2414,7 @@ pub fn cli_import_claude_mem(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if let Err(e) = write_verified(&path, body.as_bytes()) { eprintln!("claude-mem write failed: {e}"); return 1; }
         }
     }
-    println!("{}", serde_json::json!({"claude_mem": if dry { "dry-run" } else { "done" }, "observations": count, "projects":by_p.len()})); 0
+    emit(serde_json::json!({"claude_mem": if dry { "dry-run" } else { "done" }, "observations": count, "projects":by_p.len()})); 0
 }
 
 pub fn cli_pi_backfill(vault_opt: Option<&Path>, args: &[String]) -> i32 {
@@ -2324,7 +2447,7 @@ mod tests {
             serde_json::json!({"type":"message","id":"u2","parentId":"a1_ok","timestamp":"2026-08-06T14:07:00.000Z","message":{"role":"user","content":[{"type":"text","text":"未完成的追问"}]}}),
         ];
         fs::write(&fpath, rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
-        let sess = read_pi_transcript(&fpath).expect("should parse pi session");
+        let sess = read_pi_transcript(&fpath,ActionFormat::Current).expect("should parse pi session");
         assert_eq!((sess.agent.as_str(), sess.session_id.as_str(), sess.cwd.as_str(), sess.turns.len()), ("pi", sid, "/work/demo", 1));
         assert_eq!((sess.turns[0].ask.as_str(), sess.turns[0].answer.as_str()), ("第一步怎么做", "这是最终回答"));
 
@@ -2335,7 +2458,7 @@ mod tests {
             serde_json::json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-08-06T14:06:10.000Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}),
         ];
         fs::write(&tmp_f, tmp_rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
-        assert!(read_pi_transcript(&tmp_f).is_none());
+        assert!(read_pi_transcript(&tmp_f,ActionFormat::Current).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2957,7 +3080,7 @@ mod tests {
         assert!(sess.turns[0].actions[0].contains("gui[DBeaver]: 查看 DBeaver 连接"));
         assert!(sess.turns[0].actions[1].contains("browser[ego-browser]:") && sess.turns[0].actions[1].contains("gamemp.weixin.qq.com") && sess.turns[0].actions[1].contains("text=\"渠道分析\""), "actions[1]={}", sess.turns[0].actions[1]);
         assert!(sess.turns[0].actions[2].contains("password=<redacted>") && !sess.turns[0].actions[2].contains("RawSecret999"));
-        assert!(summarize_tool_action("exec", r#"tools.exec_command({cmd:"rg -n foo src; git rev-parse --short HEAD"})"#).is_none());
+        assert!(summarize_tool_action("exec", r#"tools.exec_command({cmd:"rg -n foo src; git rev-parse --short HEAD"})"#,ActionFormat::Current).is_none());
         assert!(slice_needs_distill(&sess, sess.turns[0].day, &sess.turns, &HashMap::new(), false));
 
         // Verify Pi toolCall (on stopReason=toolUse) & Antigravity tool_calls extraction
@@ -2969,7 +3092,7 @@ mod tests {
             serde_json::json!({"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-07T10:01:10Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"完成"}]}}),
         ];
         fs::write(&f_pi, pi_rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
-        let pi_sess = read_pi_transcript(&f_pi).expect("should parse pi tools");
+        let pi_sess = read_pi_transcript(&f_pi,ActionFormat::Current).expect("should parse pi tools");
         assert!(pi_sess.turns[0].actions.iter().any(|a| a.contains("browser[browser_navigate]") && a.contains("example.com/admin")));
 
         // Verify reflection injects Actions:, sanitizes raw password in skill output, preserves <DB_PASSWORD> and global desktop paths

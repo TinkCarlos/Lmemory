@@ -831,7 +831,7 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
     let may_write = cfg.allow_write && user_opt.is_none_or(|u| u.role != "read");
     match method {
         "lmemory/recollect" if !cfg.is_http && env_flag_on("LMEMORY_SHARED_WORKER", false) => {
-            let params = &obj["params"];
+            let params = obj.get("params").unwrap_or(&Value::Null);
             if let (Some(v), Some(text), Some(cwd)) = (vault_opt, params["text"].as_str(), params["cwd"].as_str()) {
                 if params["profile"] == prompt_profile(v) {
                     let ctx = RecallProjectCtx::from_arg(cwd);

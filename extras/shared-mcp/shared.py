@@ -35,11 +35,16 @@ def serve():
             engine, "mcp", "--vault", HOME / ".pi/agent/lmemory",
             env={**os.environ, "LMEMORY_SHARED_WORKER":"1"},
             cwd="/", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=LIMIT)
+        discovery = {}
+        resume_at = 0
+        drain_done = asyncio.Event()
+        drain_done.set()
 
         def is_control(request):
             return isinstance(request, dict) and request.get("method") in ("lmemory/bridgeStatus", "lmemory/drain")
 
-        async def process(request, packet, reader):
+        async def process(request, packet, reader=None):
+            nonlocal resume_at
             # Only one worker owns the embedding engine. A queue timeout does not
             # interrupt the active request or submit another client's write.
             target = request[-1] if isinstance(request, list) and request else request
@@ -52,13 +57,37 @@ def serve():
                     "service":os.getpid(), "foreground_busy":True, "busy":True,
                     "draining":False, "acquired":False, "drain_version":1}})
             started = time.monotonic()
+            # Discovery must not queue behind a slow tool. Calls still submit
+            # [initialize, tools/call] atomically, including the client's identity.
+            metadata = isinstance(request, dict) and isinstance(method, str) and method in discovery
+            if metadata and (lock.locked() or foreground > 1):
+                await drain_done.wait()
+                if (time.monotonic() >= resume_at and (method != "initialize" or protocols)
+                        and worker.returncode is None and not worker.stdin.is_closing()):
+                    response = dict(discovery[method], id=request["id"])
+                    if method == "initialize":
+                        params = request.get("params")
+                        version = params.get("protocolVersion") if isinstance(params, dict) else None
+                        if version in protocols:
+                            response["result"] = dict(response["result"], protocolVersion=version)
+                    return line(response)
             if control:
                 await lock.acquire()
             else:
-                await asyncio.wait_for(lock.acquire(), 1 if method == "lmemory/recollect" else 15)
+                try:
+                    await asyncio.wait_for(lock.acquire(), 1 if method == "lmemory/recollect" else 15)
+                except asyncio.TimeoutError:
+                    def busy(item):
+                        return {"jsonrpc":"2.0", "id":item["id"], "error":{"code":-32001,
+                            "message":"Lmemory queue timeout; request not submitted"}}
+                    return line([busy(item) for item in request if isinstance(item, dict) and "id" in item]
+                                if isinstance(request, list) else busy(request))
             try:
-                if reader.at_eof() or worker.stdin.is_closing():
+                if (reader is not None and reader.at_eof()) or worker.stdin.is_closing():
                     return None
+                if method == "lmemory/drain" and control:
+                    drain_done.clear()
+                    resume_at = float("inf")
                 submitted = time.monotonic()
                 try:
                     worker.stdin.write(packet)
@@ -80,13 +109,23 @@ def serve():
                     if (data.get("id") != target["id"] or state.get("drain_version") != 1
                             or state.get("pid") != worker.pid):
                         raise ValueError("worker lacks safe restart support")
+                    # The worker rounds its remaining lease down to whole milliseconds.
+                    resume_at = time.monotonic() + (state["remaining_ms"] + 1) / 1000 if state["draining"] else 0
                     state.update(service=os.getpid(), sha256=digest, foreground_busy=False)
                     return line(data)
+                if metadata and method in ("initialize", "tools/list"):
+                    data = json.loads(reply)
+                    if "result" in data and data.get("id") == target["id"]:
+                        if method == "initialize":
+                            data["result"]["protocolVersion"] = discovery[method]["result"]["protocolVersion"]
+                        discovery[method] = data
                 elapsed = time.monotonic() - submitted
                 if submitted - started > 1 or elapsed > 5:
                     print(f"shared queue={submitted-started:.2f}s execution={elapsed:.2f}s", file=sys.stderr)
                 return reply
             finally:
+                if control:
+                    drain_done.set()
                 lock.release()
 
         async def handle(reader, writer):
@@ -112,6 +151,17 @@ def serve():
             finally:
                 writer.close()
 
+        # Only keep this worker's public metadata. Never cache tool results or page contents.
+        status = {"id":0, "method":"lmemory/bridgeStatus"}
+        protocols = json.loads(await process(status, line(status)))["result"].get("protocols", [])
+        methods = ("server/discover", "initialize", "tools/list", "resources/list", "resources/templates/list", "ping")
+        probes = [{"id":method, "method":method} for method in methods]
+        replies = json.loads(await process(probes, line(probes)))
+        if ([reply["id"] for reply in replies] != list(methods)
+                or any("result" not in reply and not (reply["id"] == "server/discover"
+                       and reply.get("error", {}).get("code") == -32601) for reply in replies)):
+            raise ValueError("unexpected discovery response")
+        discovery.update((reply["id"], reply) for reply in replies)
         async with await asyncio.start_unix_server(handle, SOCK, limit=LIMIT):
             os.chmod(SOCK, 0o600)
             code = await worker.wait()
@@ -181,9 +231,8 @@ def client():
                     params["_meta"].pop("lmemory/delta", None)
                 # Restore this client's identity/capabilities atomically with every call.
                 replies = exchange([init, req])
-                if len(replies) == 2 and replies[1].get("error", {}).get("code") == -32002:
-                    return replies[1]
-                if len(replies) != 2 or "result" not in replies[0]:
+                if len(replies) != 2 or ("result" not in replies[0]
+                        and replies[1].get("error", {}).get("code") not in (-32001, -32002)):
                     raise ValueError("initialize failed")
                 result = replies[1]
             else:

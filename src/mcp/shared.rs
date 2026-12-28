@@ -71,7 +71,7 @@ impl Worker {
         }
         let remaining = self.until.saturating_duration_since(now).as_millis();
         Some(json!({"id":frame["id"],"result":{
-            "drain_version":1,"pid":std::process::id(),
+            "drain_version":1,"pid":std::process::id(),"protocols":PROTOCOLS,
             "capture_busy":capture.is_err(),"reflection_busy":review.is_err(),
             "busy":capture.is_err() || review.is_err() || (method==Some("lmemory/drain") && !acquired),
             "draining":now<self.until,"acquired":acquired,"remaining_ms":remaining
