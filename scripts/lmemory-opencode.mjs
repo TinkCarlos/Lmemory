@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const bin = process.env.LMEMORY_RUST_BIN || join(homedir(), ".local/bin/lmemory");
+const bin = process.env.LMEMORY_RUST_BIN || join(homedir(), ".local", "bin", process.platform === "win32" ? "lmemory.exe" : "lmemory");
 const vault = process.env.LMEMORY_VAULT;
 const warn = e => console.warn("[lmemory] capture unavailable", e.code || e.name);
 function capture(kind, session_id, cwd, prompt = "") {

@@ -6,14 +6,19 @@ services:
     image: lmemory:local
     restart: unless-stopped
     ports: ["8787:8787"]
-    entrypoint: ["python", "/app/skill/lmemory/scripts/mcp_server.py", "--http", "0.0.0.0:8787"]
+    entrypoint: ["/usr/local/bin/lmemory", "mcp", "--http", "0.0.0.0:8787"]
     command: ["--bank", "team=/vault/team", "--bank-token", "team=/run/secrets/team_token",
               "--bank", "ops=/vault/ops", "--bank-token", "ops=/run/secrets/ops_token"]
     volumes: ["./vaults:/vault:ro"]
     secrets: [team_token, ops_token]
     read_only: true
-    tmpfs: ["/home/lmemory/.cache", "/home/lmemory/.local"]
-  pull:  # keeps each vault current; the server never writes to them
+    # Rootless engines may mount home subdirectories as 0755 owned by the host.
+    tmpfs: ["/tmp:mode=1777,nosuid,nodev,noexec"]
+    environment:
+      LMEMORY_CACHE_DIR: /tmp/lmemory/cache
+      LMEMORY_STATE_DIR: /tmp/lmemory/state
+  pull:  # explicitly opt into Git synchronization with --profile git-sync
+    profiles: [git-sync]
     image: alpine/git:v2.47.2
     restart: unless-stopped
     entrypoint: ["sh", "-c", "while true; do for v in /vault/*/; do git -C \"$$v\" pull --ff-only --quiet || true; done; sleep 300; done"]

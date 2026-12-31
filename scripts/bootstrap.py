@@ -40,9 +40,14 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
-import host_config as host
-
 ROOT = Path(__file__).resolve().parents[1]
+# File-based callers do not prepend the scripts directory as Python's CLI does.
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import host_config as host
+finally:
+    sys.path.pop(0)
+
 WINDOWS = os.name == "nt"
 MSG = {
     "zh": {

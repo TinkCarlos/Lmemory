@@ -142,7 +142,7 @@ fn submit_bound(
     }
     let (turns, origin) = import::live::authorize(v, &root, &w.session, bound)?;
     let evidence = compact_norm(&w.result);
-    let verified = turns.last().is_some_and(|t| {
+    let verified = turns.last().is_some_and(|anchor| {
         let failed = [
             "未通过",
             "未完成",
@@ -160,11 +160,8 @@ fn submit_bound(
         if (w.outcome == "failed") != failed {
             return false;
         }
-        if !failed
-            && t.actions
-                .iter()
-                .any(|a| a.contains("[exit=") && !a.contains("[exit=0]"))
-        {
+        let is_ok_action = |a: &str| !a.split("[exit=").skip(1).any(|rest| !rest.starts_with("0]"));
+        if !failed && anchor.actions.iter().any(|a| !is_ok_action(a)) {
             return false;
         }
         if !failed
@@ -176,14 +173,36 @@ fn submit_bound(
                 "not verified",
             ]
             .iter()
-            .any(|k| t.answer.to_lowercase().contains(k))
+            .any(|k| anchor.answer.to_lowercase().contains(k))
         {
             return false;
         }
-        let action_words = t
-            .actions
+        if evidence.chars().count() < 5 || !compact_norm(&anchor.answer).contains(&evidence) {
+            return false;
+        }
+        // An anchor turn may run a CLI omitted by is_high_signal_shell_cmd (e.g. `lmemory capture recent`)
+        // while earlier turns of the same authorized session hold the high-signal steps.
+        if turns.iter().all(|t| t.actions.is_empty()) {
+            return false;
+        }
+        let ok_actions: Vec<&str> = turns
             .iter()
-            .filter(|a| !a.contains("[exit=") || a.contains("[exit=0]"))
+            .flat_map(|t| t.actions.iter().map(String::as_str))
+            .filter(|a| is_ok_action(a))
+            .collect();
+        if !failed && ok_actions.is_empty() {
+            return false;
+        }
+        let mut corpus_actions: Vec<&str> = ok_actions;
+        if failed {
+            for a in &anchor.actions {
+                if !is_ok_action(a) {
+                    corpus_actions.push(a.as_str());
+                }
+            }
+        }
+        let action_words = corpus_actions
+            .iter()
             .map(|s| s.replace(['/', '.', ':'], " "))
             .collect::<Vec<_>>()
             .join(" ");
@@ -192,18 +211,19 @@ fn submit_bound(
         if t1.intersection(&t2).count() + g1.intersection(&g2).count() < 2 {
             return false;
         }
-        if evidence.chars().count() < 5
-            || t.actions.is_empty()
-            || !compact_norm(&t.answer).contains(&evidence)
-        {
-            return false;
-        }
-        let actions = t.actions.join(" ");
+        let actions = corpus_actions.join(" ");
+        let answers = turns
+            .iter()
+            .enumerate()
+            .filter(|(idx, t)| *idx + 1 == turns.len() || t.actions.iter().any(|a| is_ok_action(a)))
+            .map(|(_, t)| t.answer.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         let (words, grams) = corr_words(&format!(
             "{} {} {}",
             actions,
             actions.replace(['/', '.', ':'], " "),
-            t.answer
+            answers
         ));
         let matches = |text: &str| {
             let (t, g) = corr_words(text);
@@ -370,4 +390,235 @@ pub(crate) fn finish(v: &Path, session: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reflect_multiturn_session_promotes_and_enforces_anchor_boundaries() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-reflect-multiturn-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, state, cache, brain) = (
+            base.join("vault"),
+            base.join("state"),
+            base.join("cache"),
+            base.join("brain"),
+        );
+        let proj = env::current_dir().unwrap();
+        let sid = "b32751d7-2738-46df-9099-7db6041254fe";
+        let logs = brain.join(sid).join(".system_generated/logs");
+        for d in [
+            vault.join("02 经验与方法/技能"),
+            vault.join("05 时间日志/会话摘录"),
+            state.clone(),
+            cache.clone(),
+            logs.clone(),
+        ] {
+            fs::create_dir_all(&d).unwrap();
+        }
+        _env.set("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned());
+        _env.set("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned());
+        _env.set("LMEMORY_ANTIGRAVITY_BRAIN", brain.to_string_lossy().into_owned());
+        _env.set("LMEMORY_NO_QUERY_LOG", "");
+        _env.set("LMEMORY_NO_CAPTURE", "");
+        _env.set("ZEROGROK_CHILD_RUN", "");
+        _env.set("LMEMORY_IN_DISTILL", "");
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "0");
+        _env.set("LMEMORY_EMBED", "0");
+        import::save_import_state(&import::ImportState {
+            consent: true,
+            distill: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let tf = logs.join("transcript_full.jsonl");
+        let proj_str = proj.to_string_lossy().into_owned();
+        let anchor_ask = "运行 doctor 和 capture recent 核验收敛状态";
+        let write_turns = |rows: &[Value]| {
+            fs::write(
+                &tf,
+                rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+            )
+            .unwrap();
+        };
+        let base_rows = vec![
+            // Turn 1: pure chat (no tool calls) claiming a fake step
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-29T06:10:00Z","content":format!("<USER_REQUEST>\n讨论部署计划\n</USER_REQUEST>\nCommand Working Directory: {proj_str}")}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"也许可以执行 fake_deploy_step --magic 来处理。"}),
+            // Turn 2: real atomic replace + drain restart actions
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-29T06:20:00Z","content":"<USER_REQUEST>\n备份并原子替换二进制，排空重启共享 MCP\n</USER_REQUEST>"}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"cp target/release/lmemory /tmp/new && chmod 700 /tmp/new && mv -f /tmp/new ~/.local/bin/lmemory && python3 extras/shared-mcp/install.py restart"}}]}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"已完成原子替换并经 install.py restart 重启共享 MCP；阶段结果：atomic_replace_done。"}),
+            // Turn 3 (anchor): runs doctor + capture recent, quotes verified result
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-29T06:30:00Z","content":format!("<USER_REQUEST>\n{anchor_ask}\n</USER_REQUEST>")}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"lmemory doctor && lmemory capture recent"}}]}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"已执行 lmemory doctor 与 lmemory capture recent，验收完成：共享服务：本地共享套接字运行正常"}),
+            // Turn 4 (future turn AFTER anchor): must never be visible to Turn 3
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-29T06:40:00Z","content":"<USER_REQUEST>\n后续无关操作\n</USER_REQUEST>"}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"future_only_cmd --do-not-leak"}}]}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"future_only_cmd 已执行"}),
+        ];
+        write_turns(&base_rows);
+
+        // Seed live .source bound to Turn 3
+        let session = format!("antigravity:{sid}");
+        let enq_id = import::live::enqueue(
+            &vault,
+            "antigravity",
+            sid,
+            &tf.to_string_lossy(),
+            &proj_str,
+            "prompt",
+            anchor_ask,
+        )
+        .unwrap()
+        .expect("enqueue source");
+        let live_dir = crate::config::vault_state_dir(&vault).join("live");
+        let bound: Value = serde_json::from_slice(
+            &fs::read(live_dir.join(format!("{enq_id}.source"))).unwrap(),
+        )
+        .unwrap();
+
+        let make_args = |steps: Vec<&str>, result: &str| -> serde_json::Map<String, Value> {
+            json!({
+                "project": proj_str,
+                "session": session,
+                "name": "原子替换 Lmemory 并重启共享 MCP",
+                "trigger": "更新本机 Lmemory 二进制并重启共享 MCP",
+                "steps": steps,
+                "verification": "lmemory doctor && lmemory capture recent",
+                "result": result,
+                "outcome": "verified",
+                "pitfalls": ["禁止原地覆盖运行中的二进制"]
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+
+        // Negative 1: result quote only in Turn 2 (not anchor Turn 3) -> needs_evidence
+        let r_neg_quote = submit_bound(
+            &vault,
+            &make_args(
+                vec!["使用 chmod 700 与 mv -f 原子替换 lmemory", "运行 lmemory doctor 和 capture recent"],
+                "atomic_replace_done",
+            ),
+            Some(&bound),
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&r_neg_quote).unwrap()["status"], "needs_evidence");
+
+        // Negative 2: step referencing Turn 4 (future turn after anchor) -> needs_evidence
+        let r_neg_future = submit_bound(
+            &vault,
+            &make_args(
+                vec!["使用 chmod 700 与 mv -f 原子替换 lmemory", "执行 future_only_cmd --do-not-leak"],
+                "共享服务：本地共享套接字运行正常",
+            ),
+            Some(&bound),
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&r_neg_future).unwrap()["status"], "needs_evidence");
+
+        // Negative 3: step referencing Turn 1 (pure chat with 0 tool actions) -> needs_evidence
+        let r_neg_chat = submit_bound(
+            &vault,
+            &make_args(
+                vec!["执行 fake_deploy_step --magic", "运行 lmemory doctor 和 capture recent"],
+                "共享服务：本地共享套接字运行正常",
+            ),
+            Some(&bound),
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&r_neg_chat).unwrap()["status"], "needs_evidence");
+
+        // Positive: multi-turn workflow spanning Turn 2 & Turn 3 promotes via finish()
+        let pos_args = make_args(
+            vec![
+                "使用 chmod 700 与 mv -f 原子替换 ~/.local/bin/lmemory",
+                "运行 python3 extras/shared-mcp/install.py restart 重启共享 MCP",
+                "运行 lmemory doctor 与 lmemory capture recent 验证",
+            ],
+            "共享服务：本地共享套接字运行正常",
+        );
+        let cand_res: Value = serde_json::from_str(
+            &submit_bound(&vault, &pos_args, Some(&bound)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cand_res["readback"], "verified", "got {cand_res}");
+        let skill_files: Vec<_> = fs::read_dir(vault.join("02 经验与方法/技能"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(skill_files.len(), 1);
+        let evos = recent_evolutions(&vault, 5, None);
+        assert!(evos.iter().any(|e| e.kind == "skill" && e.title == "原子替换 Lmemory 并重启共享 MCP"));
+
+        // Verify finish() removes a matching .candidate file after promotion
+        let cand_path = live_dir.join(format!(
+            "{}-deadbeef.candidate",
+            sha256_hex(session.as_bytes())
+        ));
+        fs::write(&cand_path, json!({"args": pos_args, "source": bound}).to_string()).unwrap();
+        finish(&vault, &session).unwrap();
+        assert!(!cand_path.exists());
+        assert!(!cand_path.with_extension("review").exists());
+
+        // Negative 4: repeated generic prompt matching source.prompt_hash -> empty turns -> needs_evidence
+        let mut dup_rows = base_rows.clone();
+        dup_rows.push(json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-29T06:50:00Z","content":format!("<USER_REQUEST>\n{anchor_ask}\n</USER_REQUEST>")}));
+        dup_rows.push(json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"python3 check.py"}}]}));
+        dup_rows.push(json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"共享服务：本地共享套接字运行正常"}));
+        write_turns(&dup_rows);
+        let r_dup: Value = serde_json::from_str(&submit_bound(&vault, &pos_args, Some(&bound)).unwrap()).unwrap();
+        assert_eq!(r_dup["status"], "needs_evidence");
+
+        // Negative 5: real Codex transcript with [exit=1] rejects outcome=verified
+        let codex_dir = base.join("codex-sessions");
+        fs::create_dir_all(&codex_dir).unwrap();
+        _env.set("LMEMORY_CODEX_SESSIONS", codex_dir.to_string_lossy().into_owned());
+        let csid = "11111111-2222-3333-4444-555555555555";
+        let cfile = codex_dir.join(format!("rollout-2026-12-29T07-00-00-{csid}.jsonl"));
+        let c_ask = "执行共享服务重启验证脚本";
+        let codex_rows = [
+            json!({"type":"session_meta","payload":{"id":csid,"cwd":proj_str,"source":"vscode"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":c_ask}]}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"python3 extras/shared-mcp/install.py restart\"}"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"Process exited with code 1\nOutput:\nrestart failed"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"尝试重启：验证失败，exit 1"}]}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}),
+        ];
+        fs::write(&cfile, codex_rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        let c_id = import::live::enqueue(&vault, "codex", csid, &cfile.to_string_lossy(), &proj_str, "prompt", c_ask).unwrap().expect("enqueue codex");
+        let c_bound: Value = serde_json::from_slice(&fs::read(live_dir.join(format!("{c_id}.source"))).unwrap()).unwrap();
+        let c_verified_args = json!({
+            "project": proj_str,
+            "session": format!("codex:{csid}"),
+            "name": "原子替换 Lmemory 并重启共享 MCP",
+            "trigger": "更新本机 Lmemory 二进制并重启共享 MCP",
+            "steps": vec!["运行 python3 extras/shared-mcp/install.py restart", "确认验证重启失败"],
+            "verification": "python3 extras/shared-mcp/install.py restart",
+            "result": "尝试重启：验证失败",
+            "outcome": "verified",
+        }).as_object().unwrap().clone();
+        let r_c_verified: Value = serde_json::from_str(&submit_bound(&vault, &c_verified_args, Some(&c_bound)).unwrap()).unwrap();
+        assert_eq!(r_c_verified["status"], "needs_evidence");
+
+        // Positive failed-outcome check: all-failed [exit=1] anchor with outcome=failed records needs_review (not dead branch)
+        let mut c_failed_args = c_verified_args;
+        c_failed_args.insert("outcome".into(), json!("failed"));
+        let r_c_failed: Value = serde_json::from_str(&submit_bound(&vault, &c_failed_args, Some(&c_bound)).unwrap()).unwrap();
+        assert_eq!(r_c_failed["readback"], "needs_review", "got {r_c_failed}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

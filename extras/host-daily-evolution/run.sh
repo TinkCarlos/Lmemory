@@ -24,7 +24,7 @@ for arg in "$@"; do
 done
 
 if [ "${LMEMORY_FORCE_PYTHON:-0}" != 1 ]; then
-  for _rb in "${LMEMORY_RUST_BIN:-}" "$ROOT/target/release/lmemory" "$HOME/.local/share/lmemory/bin/lmemory" "$HOME/.local/bin/lmemory"; do
+  for _rb in "${LMEMORY_RUST_BIN:-}" "$HOME/.local/share/lmemory/bin/lmemory" "$HOME/.local/bin/lmemory" "$ROOT/target/release/lmemory"; do
     if [ -n "$_rb" ] && [ -x "$_rb" ] && [ "$(dd if="$_rb" bs=1 count=2 2>/dev/null || true)" != "#!" ]; then
       if [ "$due_only" = 1 ] && ! "$_rb" --help 2>&1 | grep -q 'daily-evolution .*--if-due'; then
         continue

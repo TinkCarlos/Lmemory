@@ -63,7 +63,9 @@ fn check_path(base: &Path, path: &Path, create: bool) -> Result<()> {
         };
         p.push(part);
         if create && p != path && !p.try_exists().map_err(|_| INVALID)? {
-            let mut builder = fs::DirBuilder::new();
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            let mut builder=builder;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;

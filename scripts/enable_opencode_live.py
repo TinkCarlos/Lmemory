@@ -18,7 +18,7 @@ def main():
     if dest.is_symlink() or (dest.exists() and not dest.read_text().startswith("// OpenCode 2.x. Only the event envelope")):
         raise SystemExit("unmanaged plugin already present")
     script = Path(__file__).with_name("lmemory-opencode.mjs").read_text()
-    script = script.replace('process.env.LMEMORY_RUST_BIN || join(homedir(), ".local/bin/lmemory")',json.dumps(str(args.engine.absolute())))
+    script = script.replace('process.env.LMEMORY_RUST_BIN || join(homedir(), ".local", "bin", process.platform === "win32" ? "lmemory.exe" : "lmemory")',json.dumps(str(args.engine.absolute())))
     script = script.replace("const vault = process.env.LMEMORY_VAULT;", "const vault = "+json.dumps(str(args.vault.resolve()))+";")
     subprocess.run([args.engine, "--vault", args.vault, "capture", "enable-opencode-local"], check=True)
     with tempfile.NamedTemporaryFile("w", dir=folder, delete=False) as tmp:

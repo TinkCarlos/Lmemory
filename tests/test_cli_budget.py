@@ -9,7 +9,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "skill/lmemory/scripts"
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_concurrent_processes_spend_the_last_cli_slot_once(tmp_path):
@@ -19,17 +19,13 @@ def test_concurrent_processes_spend_the_last_cli_slot_once(tmp_path):
         "LMEMORY_KEYS_ENV": str(tmp_path / "keys.env"),
         "LMEMORY_HOST_CLI": "1",
         "LMEMORY_HOST_CLI_MAX": "1",
-        "PYTHONPATH": str(SCRIPTS),
+        "LMEMORY_BUDGET_TEST_EXECUTABLE": sys.executable,
     }
-    command = [sys.executable, "-c", """
-import sys
-import llm
-
-try:
-    llm.run_host_cli(None, sys.executable, [sys.executable, "--version"], 0, capture_output=True, check=True)
-except llm.HostCapReached:
-    sys.exit(10)
-"""]
+    built = subprocess.run(["cargo", "test", "--locked", "--bin", "lmemory", "--no-run",
+                            "--message-format=json"], cwd=ROOT, check=True, capture_output=True, text=True)
+    binary, = [msg["executable"] for msg in map(json.loads, built.stdout.splitlines())
+               if msg.get("executable") and msg["target"]["name"] == "lmemory" and msg["profile"]["test"]]
+    command = [binary, "--exact", "llm::tests::cli_budget_probe"]
     with ThreadPoolExecutor(max_workers=4) as pool:
         codes = list(pool.map(lambda _: subprocess.run(command, env=env, timeout=30).returncode, range(4)))
 

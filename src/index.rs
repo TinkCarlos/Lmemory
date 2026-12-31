@@ -89,7 +89,7 @@ pub(crate) fn warm_vectors(con: &Connection, stamp: &mut Option<(i64, u64)>) -> 
     *stamp = None;
     con.execute_batch("DROP TABLE IF EXISTS temp.hot_vectors")?;
     if !embed::embed_enabled() { return Ok(()); }
-    let bytes: i64 = con.query_row("SELECT coalesce(sum(length(vec)+64),0) FROM embeddings", [], |r| r.get(0))?;
+    let bytes: i64 = con.query_row("SELECT coalesce(sum(length(vec)+64),0) FROM embeddings WHERE unit_kind<>'ask'", [], |r| r.get(0))?;
     if bytes > 0 && bytes <= 64 * 1024 * 1024 {
         con.execute_batch(&format!("CREATE TEMP TABLE hot_vectors AS {VECTOR_ROWS}"))?;
     }
@@ -378,7 +378,13 @@ fn opt_out_revision() -> std::io::Result<String> {
         }
     }
     names.sort();
-    Ok(crate::config::sha256_hex(names.join("\n").as_bytes()))
+    let mut revision=names.join("\n");
+    match fs::read(state_dir().join("import.json")){
+        Ok(policy)=>revision.push_str(&crate::config::sha256_hex(&policy)),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e),
+    }
+    Ok(crate::config::sha256_hex(revision.as_bytes()))
 }
 
 struct PageInputs {
@@ -402,8 +408,7 @@ fn parse_one_file(
     let project_root = meta.get("project_root").cloned().unwrap_or_default();
     let scope = crate::markdown::page_scope(&canon_rel, &meta);
     let session_id = meta.get("session").cloned().unwrap_or_default();
-    let opted_out = !session_id.is_empty() && crate::capture::session_opt_out_status(
-        meta.get("agent").map_or("", String::as_str), &session_id).map_err(std::io::Error::other)?;
+    let opted_out = crate::import::privacy::hidden_page(vault,&meta,&raw_text);
     let inputs = PageInputs {
         rel: sf.rel.clone(), signature, opted_out,
         valid_from: meta.get("valid_from").cloned().unwrap_or_default(),
@@ -447,13 +452,14 @@ fn parse_one_file(
         *canon == canon_rel && *old_kb == kb_kind && *old_scope == scope
         && *triggers == fts_triggers && *old_how == how)
     { return Ok((inputs, None)); }
-    let fts_body = if secret { String::new() } else { fts_token_stream(&redact(body)) };
+    let restricted=crate::markdown::restricted_excerpt(&meta);
+    let fts_body = if secret || restricted { String::new() } else { fts_token_stream(&redact(body)) };
 
     let mut all_terms: HashMap<String, bool> = HashMap::new();
     for t in tokens(&format!("{stem} {title_raw} {}", trigger_parts.join(" "))) {
         all_terms.insert(t, true);
     }
-    if !secret {
+    if !secret && !restricted {
         for t in tokens(body) { all_terms.entry(t).or_insert(false); }
     }
     let unique_terms: Vec<(String, bool)> = all_terms.into_iter().collect();
@@ -669,7 +675,7 @@ fn remote_passages(vault: &Path, rel: &str) -> HashSet<String> {
 }
 
 /// Incrementally embed any passage rows missing an up-to-date vector for the active embedding model.
-fn sync_missing_embeddings(vault: &Path, con: &mut Connection, rebuild: bool, files_mutated: bool) {
+fn sync_missing_embeddings(vault: &Path, con: &mut Connection, rebuild: bool, files_mutated: bool, maintenance: bool) {
     let model = embed::model_tag();
     if model.is_empty() { return; }
     let embed_dirty = con
@@ -679,12 +685,21 @@ fn sync_missing_embeddings(vault: &Path, con: &mut Connection, rebuild: bool, fi
         == Some("1");
     let explicit_budget = env::var("LMEMORY_EMBED_BUDGET").ok().and_then(|s| s.trim().parse::<usize>().ok());
     let align = embed::align_questions();
-    let profile = if align { format!("{model}+{}", embed::QUESTION_MODEL) } else { model.clone() };
+    let asks = !align && model == embed::DEFAULT_MODEL_ID && !embed::remote_embedding_configured();
+    let backfill = rebuild || maintenance || explicit_budget.is_some();
+    let mut profile = if align { format!("{model}+{}", embed::QUESTION_MODEL) }
+        else if asks { ask_profile() } else { model.clone() };
     if !rebuild && !files_mutated && !embed_dirty && explicit_budget.is_none() {
-        let complete = con.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k='vector_profile' AND v=?1)",
-            [&profile], |r| r.get::<_,bool>(0)).unwrap_or(false);
+        let complete = con.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k='vector_profile'
+            AND (v=?1 OR (?2 AND v=?3)))", params![profile, asks && !backfill, model],
+            |r| r.get::<_,bool>(0)).unwrap_or(false);
         if complete { return; }
     }
+    let version = |db: &Connection| db.query_row("PRAGMA main.data_version", [], |r| r.get::<_, i64>(0));
+    let scanned = match version(con) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("lmemory: cannot check embedding snapshot: {e}"); return; }
+    };
     let Ok(mut stmt) = con.prepare(
         "SELECT p.passage_id, p.rid, p.heading, p.text_raw, e.content_hash, e.model, dm.rel
          FROM passages p
@@ -717,19 +732,29 @@ fn sync_missing_embeddings(vault: &Path, con: &mut Connection, rebuild: bool, fi
         if let Err(e) = leads { eprintln!("lmemory: answer leads: {e}"); return; }
     }
     let mut questions = Vec::new();
-    if align {
+    if align || asks {
+        let (kind, tag) = if align { ("question", embed::QUESTION_MODEL) } else { ("ask", model.as_str()) };
         let missing = (|| -> rusqlite::Result<()> {
             let mut q = con.prepare("SELECT t.turn_id,t.rid,t.ask_raw
                 FROM turns t JOIN docs_meta dm ON dm.rid=t.rid
-                LEFT JOIN embeddings e ON e.unit_kind='question' AND e.unit_id=t.turn_id AND e.rid=t.rid AND e.model=?1
+                LEFT JOIN embeddings e ON e.unit_kind=?2 AND e.unit_id=t.turn_id AND e.rid=t.rid AND e.model=?1
                 WHERE dm.doc_type='session-excerpt' AND dm.tier<>'dead' AND dm.kb_kind=''
-                  AND t.is_digest=0 AND t.is_refusal=0 AND length(t.ask_raw)>=4 AND e.unit_id IS NULL ORDER BY t.turn_id")?;
-            let mut rows = q.query([embed::QUESTION_MODEL])?;
+                  AND t.is_digest=0 AND t.is_refusal=0 AND length(t.ask_raw)>=4 AND e.unit_id IS NULL
+                  AND (?2='question' OR (dm.project_root<>'' AND dm.status='imported' AND dm.tier='log'
+                       AND length(t.ask_raw)<=256 AND t.ans_raw<>'')) ORDER BY t.turn_id")?;
+            let mut rows = q.query([tag,kind])?;
             while let Some(r) = rows.next()? {
                 let ask: String = r.get(2)?;
                 let human = crate::redact::strip_transport(&ask);
                 if human.trim().chars().count() < 4 || crate::redact::is_automated_prompt(human.trim()) { continue; }
-                questions.push(("question",r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,sha1_hex16(&ask),ask));
+                if asks && (human != ask || crate::redact::contains_raw_secret(&ask)) { continue; }
+                // Leave bulk upgrades to maintenance. Interactive requests still update small deltas.
+                if asks && !backfill && questions.len() == 32 {
+                    questions.clear();
+                    profile.clone_from(&model);
+                    break;
+                }
+                questions.push((kind,r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,sha1_hex16(&ask),ask));
             }
             Ok(())
         })();
@@ -758,18 +783,24 @@ fn sync_missing_embeddings(vault: &Path, con: &mut Connection, rebuild: bool, fi
     pending.extend(heads);
     let question_start = pending.len();
     pending.extend(questions);
-    let mark_complete = |con: &Connection| {
-        clear_embed_dirty_if_complete(con, &model);
-        if let Err(e) = con.execute(
+    let publish = |con: &mut Connection| -> rusqlite::Result<()> {
+        // Another importer can add questions while local inference is running.
+        // Only publish completeness for the source snapshot we actually scanned.
+        let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if version(&tx)? != scanned { return Ok(()); }
+        clear_embed_dirty_if_complete(&tx, &model);
+        tx.execute(
             "INSERT OR REPLACE INTO meta(k,v) SELECT 'vector_profile',?1
              WHERE NOT EXISTS(SELECT 1 FROM meta WHERE k='embed_dirty')
                AND NOT EXISTS(SELECT 1 FROM passages p JOIN docs_meta dm USING(rid)
                  LEFT JOIN embeddings e ON e.unit_id=p.passage_id AND e.unit_kind='passage'
                  WHERE dm.tier<>'dead' AND p.is_refusal=0 AND (p.unit_kind<>'answer' OR ?2)
                  AND (e.unit_id IS NULL OR e.model<>?3 OR e.rid<>p.rid))",
-            params![profile,!embed::remote_embedding_configured(),model]) {
-            eprintln!("lmemory: cannot record vector profile: {e}");
-        }
+            params![profile,!embed::remote_embedding_configured(),model])?;
+        tx.commit()
+    };
+    let mark_complete = |con: &mut Connection| {
+        if let Err(e) = publish(con) { eprintln!("lmemory: cannot record vector profile: {e}"); }
     };
     if pending.is_empty() {
         mark_complete(con);
@@ -777,7 +808,7 @@ fn sync_missing_embeddings(vault: &Path, con: &mut Connection, rebuild: bool, fi
     }
 
     let budget = explicit_budget.unwrap_or_else(|| {
-        if rebuild || pending.len() <= 256 { 0 }
+        if rebuild || pending.len() <= 256 || (maintenance && asks && question_start <= 256) { 0 }
         else if question_start <= 256 { question_start.max(128) } else { 128 }
     });
     let truncated = !remote && budget > 0 && pending.len() > budget;
@@ -823,6 +854,8 @@ fn sync_missing_embeddings(vault: &Path, con: &mut Connection, rebuild: bool, fi
         let (tag, vectors) = if chunk[0].0 == "question" {
             (embed::QUESTION_MODEL, embed::question_vectors(&texts)
                 .map(|batch| batch.iter().map(|v| embed::quantize_i8(v)).collect()))
+        } else if chunk[0].0 == "ask" {
+            (model.as_str(), embed::embed_local_asks(&texts))
         } else { (model.as_str(), embed::embed_passages(&texts)) };
         let Some(vecs) = vectors else {
             completed_all = false;
@@ -848,7 +881,7 @@ fn sync_missing_embeddings(vault: &Path, con: &mut Connection, rebuild: bool, fi
                         CASE WHEN heading='' THEN text_raw ELSE heading || ': ' || text_raw END=?7))
                      OR (?8='lead' AND EXISTS(SELECT 1 FROM turns WHERE turn_id=?1 AND rid=?2 AND is_refusal=0
                          AND is_digest=0 AND substr(ans_raw,1,144)=?7))
-                     OR (?8='question' AND EXISTS(SELECT 1 FROM turns WHERE turn_id=?1 AND rid=?2 AND is_refusal=0
+                     OR (?8 IN ('question','ask') AND EXISTS(SELECT 1 FROM turns WHERE turn_id=?1 AND rid=?2 AND is_refusal=0
                          AND is_digest=0 AND ask_raw=?7))",
                 ) {
                     Ok(mut ins) => {
@@ -888,6 +921,18 @@ pub fn refresh(vault: &Path, con: &mut Connection, force_rebuild: bool) -> rusql
 }
 
 pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: bool, sync_embed: bool) -> rusqlite::Result<RefreshStats> {
+    refresh_inner(vault, con, force_rebuild, sync_embed, false)
+}
+
+pub(crate) fn ask_profile() -> String {
+    format!("{}+ask", embed::DEFAULT_MODEL_ID)
+}
+
+pub(crate) fn refresh_maintenance(vault: &Path, con: &mut Connection, rebuild: bool) -> rusqlite::Result<RefreshStats> {
+    refresh_inner(vault, con, rebuild, true, true)
+}
+
+fn refresh_inner(vault: &Path, con: &mut Connection, force_rebuild: bool, sync_embed: bool, maintenance: bool) -> rusqlite::Result<RefreshStats> {
     let opt_outs = opt_out_revision().map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     if force_rebuild {
         con.execute_batch("DELETE FROM meta WHERE k='schema';")?;
@@ -897,7 +942,7 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
     let opt_outs_changed = !con.query_row(
         "SELECT EXISTS(SELECT 1 FROM meta WHERE k='session_opt_outs' AND v=?1)", [&opt_outs], |r| r.get::<_,bool>(0))?;
     let session_pages = if opt_outs_changed {
-        con.prepare("SELECT rel FROM docs_meta WHERE session_id <> ''")?
+        con.prepare("SELECT rel FROM docs_meta WHERE session_id <> '' OR doc_type='guardrail'")?
             .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?
     } else { HashSet::new() };
     let scanned = scan_vault_files(vault);
@@ -1013,7 +1058,7 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
                     WHERE p.rid=?1 AND e.unit_kind='passage'
                     UNION ALL SELECT t.rid,t.ask_raw,substr(t.ans_raw,1,144),e.model,e.content_hash,e.dim,e.vec,e.unit_kind
                     FROM turns t JOIN embeddings e ON e.unit_id=t.turn_id AND e.rid=t.rid
-                    WHERE t.rid=?1 AND e.unit_kind IN ('lead','question')", [old_rid])?;
+                    WHERE t.rid=?1 AND e.unit_kind IN ('lead','question','ask')", [old_rid])?;
                 delete_doc_by_rid(&tx, old_rid, &pd.rel)?;
                 changed += 1;
                 old_rid
@@ -1090,8 +1135,8 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
                 JOIN docs_meta dm ON dm.rid=p.rid WHERE e.unit_kind='passage' AND p.is_refusal=0 AND dm.tier<>'dead'
                 UNION ALL SELECT e.unit_kind,t.turn_id,t.rid,e.model,e.content_hash,e.dim,e.vec
                 FROM turns t JOIN saved_vectors e ON t.rid=e.rid AND t.ask_raw=e.heading
-                    AND (e.unit_kind='question' OR substr(t.ans_raw,1,144)=e.text_raw)
-                JOIN docs_meta dm ON dm.rid=t.rid WHERE dm.doc_type='session-excerpt' AND e.unit_kind IN ('lead','question')
+                    AND (e.unit_kind IN ('question','ask') OR substr(t.ans_raw,1,144)=e.text_raw)
+                JOIN docs_meta dm ON dm.rid=t.rid WHERE dm.doc_type='session-excerpt' AND e.unit_kind IN ('lead','question','ask')
                   AND t.is_refusal=0 AND t.is_digest=0 AND dm.tier<>'dead' AND dm.kb_kind='';
                 DROP TABLE temp.saved_vectors;")?;
         }
@@ -1113,7 +1158,7 @@ pub fn refresh_with_embed(vault: &Path, con: &mut Connection, force_rebuild: boo
 
     let files_mutated = added + changed + removed > 0;
     if sync_embed {
-        sync_missing_embeddings(vault, con, force_rebuild, files_mutated);
+        sync_missing_embeddings(vault, con, force_rebuild, files_mutated, maintenance);
     }
     let _ = sync_cocite_jsonl(vault, con);
 

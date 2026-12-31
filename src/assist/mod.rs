@@ -75,7 +75,8 @@ fn can_learn(scope: &Scope) -> bool {
         && !import::excluded_project(scope.root)
 }
 pub(crate) fn after_import(vault: &Path, root: &str, paths: &[PathBuf]) {
-    if !(enabled_for(vault, root) || observing()) || config::no_query_log() || !crate::capture::consented() {
+    if config::no_query_log() || !crate::capture::consented()
+        || !(enabled_for(vault, root) || observing() || history(vault,root).is_some_and(|o|o.reminders && o.read)) {
         return;
     }
     let Ok(scope) = Scope::new(vault, root) else {
@@ -567,8 +568,111 @@ pub(crate) fn preview(vault: &Path, ctx: Option<&RecallProjectCtx>, q: &str, rec
         .unwrap_or_else(|_| Preview::skip("unavailable_state"))
 }
 
+#[derive(serde::Serialize,serde::Deserialize,Clone,PartialEq,Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct History {
+    pub read: bool,
+    pub send: bool,
+    pub backfill: bool,
+    pub reminders: bool,
+    pub revision: u64,
+    key: String,
+    permission: String,
+}
+
+pub(crate) fn history(vault:&Path,root:&str)->Option<History>{
+    if config::no_query_log() || config::strict_mode(vault) {return None;}
+    let scope=Scope::new(vault,root).ok()?;
+    let setting:History=scope.load("history.json",4096).ok()??;
+    let st=import::read_import_state().ok()?;
+    (setting.key==scope.key && setting.permission==import::live::generation(&st) && st.consent && st.applies_to(vault)).then_some(setting)
+}
+
+// The existing task view is the local handoff card. Materialize its text only for
+// an explicit, unambiguous resume, after opening the current approved excerpt.
+pub(crate) fn handoff(v:&Path, root:&str, query:&str, opt:&History)->Option<String> {
+    let q=query.trim().to_lowercase();
+    if intent(&q)!=Some(Intent::Resume) || learning::veto(&q) || learning::temporary(&q)
+        || !opt.reminders || !opt.read || !opt.send {return None;}
+    let scope=Scope::new(v,root).ok()?;
+    let view=scope.view().ok()?;
+    let control=scope.control().ok()?;
+    let subject=terms(&q);
+    let mut seen=BTreeSet::new();
+    let mut choices=view.sources.iter().filter(|s|{
+        eligible(&s.day) && seen.insert(&s.task) && !s.silent && !s.stage.terminal()
+            && !control.dismissed.contains(&suggestion_id(&scope,&format!("task/{}",s.task)))
+            && (subject.is_empty() || !subject.is_disjoint(&s.topics))
+    });
+    let s=choices.next()?;
+    if choices.next().is_some(){return None;}
+    let raw=current(&scope,s)?;
+    let (meta,_)=markdown::split_frontmatter(&raw);
+    let agent=meta.get("agent")?;
+    let sid=meta.get("session")?;
+    if meta.get("local_only").is_some_and(|value|value=="true")
+        || !crate::capture::context::long(v,agent,sid,root) {return None;}
+    let turns=markdown::parse_page_turns(&meta,&raw);
+    let first=turns.iter().find(|t|t.ask_line==s.start && !t.is_digest_bullet)?;
+    let last=turns.iter().find(|t|t.ask_line==s.line && !t.is_digest_bullet)?;
+    use import::live::history::quote;
+    let mut card=String::from("交接参考（历史记录，先复核现场与授权）");
+    match quote(&first.ask_raw,112) {
+        Some(goal)=>card.push_str(&format!("\n目标 {goal}")),
+        None=>card.push_str(&format!("\n目标和约束见摘录 L{} 的原始请求，已省略受限内容",s.start)),
+    }
+    if first.ask_line!=last.ask_line {
+        if let Some(note)=quote(&last.ask_raw,88){card.push_str(&format!("\n最近要求 {note}"));}
+    }
+    let mut actions=0;
+    let mut success=0;
+    for line in raw.lines().skip(s.start.checked_sub(1)?).take_while(|l|!l.starts_with("## ")) {
+        if line.starts_with("- **Tool**: cmd: ") {
+            actions+=1;
+            if line.ends_with(" [exit=0]"){success+=1;}
+        }
+    }
+    if actions>0 {card.push_str(&format!("\n记录命令 {actions}，退出码 0 有 {success} 条，效果待核"));}
+    let checks=s.checks.iter().take(2).map(|step|step.name()).collect::<Vec<_>>().join("、");
+    card.push_str(&format!("\n{} {} · {agent} {} {} L{}–{}",s.stage.label(),checks,
+        sid.get(..8)?,s.day,s.start,s.line));
+    if card.len()>500 || history(v,root).as_ref()!=Some(opt) || current(&scope,s).is_none() {return None;}
+    Some(card)
+}
+
+fn history_settings(scope:&Scope,opts:&std::collections::BTreeMap<&str,&str>)->Result<Value>{
+    let mut current=history(scope.vault,scope.root).unwrap_or_default();
+    if opts.len()>1 {
+        let _policy=import::privacy::policy_lock()?;
+        let _vault=config::acquire_vault_lock(scope.vault).map_err(|_|"vault lock failed")?;
+        let st=import::read_import_state()?;
+        if !st.applies_to(scope.vault)||!can_learn(scope){return Err("existing capture grant required".into());}
+        current=history(scope.vault,scope.root).unwrap_or_default();
+        for (name,value) in opts {
+            if *name=="--project"{continue;}
+            let on=match *value{"on"=>true,"off"=>false,_=>return Err("use on or off".into())};
+            match *name {
+                "--read"=>current.read=on,
+                "--send"=>current.send=on,
+                "--backfill"=>current.backfill=on,
+                "--reminders"=>current.reminders=on,
+                _=>return Err("invalid history option".into()),
+            }
+        }
+        if !current.read {current.send=false;}
+        if current.backfill&&!st.allows_model(){return Err("background model processing has not been approved".into());}
+        current.key=scope.key.clone();
+        current.permission=import::live::generation(&st);
+        current.revision=current.revision.checked_add(1).ok_or("invalid opt-in revision")?;
+        scope.initialize()?;
+        scope.save("history.json",&current)?;
+        if history(scope.vault,scope.root).as_ref()!=Some(&current){return Err("history setting readback failed".into());}
+    }
+    Ok(json!({"read":current.read,"send":current.send,"backfill":current.backfill,"reminders":current.reminders,"revision":current.revision}))
+}
+
 fn command(vault: &Path, args: &[String]) -> Result<Value> {
-    let usage="assist <refresh|enable|disable|status|effects|compare|dismiss|rollback|evaluate|approve> --project ROOT [--id ID | --version VERSION | --report FILE --report-sha256 HASH --scorer HASH --protocol HASH] [--revision N]";
+    let usage="assist <history|refresh|enable|disable|status|effects|compare|dismiss|rollback|evaluate|approve> --project ROOT [--id ID | --version VERSION | --report FILE --report-sha256 HASH --scorer HASH --protocol HASH] [--revision N]";
     let action = args.first().map(String::as_str).ok_or(usage)?;
     let mut opts = std::collections::BTreeMap::new();
     for pair in args[1..].chunks(2) {
@@ -588,6 +692,7 @@ fn command(vault: &Path, args: &[String]) -> Result<Value> {
                     | "--earliest"
                     | "--receipt"
                     | "--query"
+                    | "--read" | "--send" | "--backfill" | "--reminders"
             )
             || opts.insert(pair[0].as_str(), pair[1].as_str()).is_some()
         {
@@ -601,6 +706,8 @@ fn command(vault: &Path, args: &[String]) -> Result<Value> {
     }
     let root = config::project_root(root);
     let scope = Scope::new(vault, &root)?;
+    if action=="history" {return history_settings(&scope,&opts);}
+    if opts.keys().any(|s|matches!(*s,"--read"|"--send"|"--backfill"|"--reminders")){return Err(usage.into());}
     let unavailable = "assist item unavailable";
     if action == "refresh" {
         if !(enabled_for(vault, &root) || observing()) || config::no_query_log() {

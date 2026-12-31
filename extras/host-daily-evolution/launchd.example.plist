@@ -6,7 +6,8 @@
   <string>local.dsh-lmemory.daily-evolution</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__RUN_SH__</string>
+    <string>__ENGINE__</string>
+    <string>daily-evolution</string>
     <string>--if-due</string>
   </array>
   <key>RunAtLoad</key>
@@ -26,8 +27,6 @@
   <dict>
     <key>OBSIDIAN_VAULT</key>
     <string>__VAULT__</string>
-    <key>LMEMORY_ROUTER</key>
-    <string>__ROUTER__</string>
     <key>LMEMORY_WRITER</key>
     <string>__WRITER__</string>
     <key>LMEMORY_KEYS_ENV</key>

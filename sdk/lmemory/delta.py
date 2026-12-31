@@ -303,6 +303,11 @@ class DeltaSession:
                 meta["lmemory/earlier"] = list(self._history)[1:]
             if day or self._day:
                 meta["lmemory/day"] = day or self._day
+        elif (conversation_id and project and self._history and not reset and not self._day
+              and 3 <= len(query) <= 192 and not (_DAY.search(query) or _CLOCK.search(query)
+              or _RELATIVE.search(query) or re.search(r"\d{1,2}月", query))):
+            # Correlate one adjacent request on this stream only. No topic or date inheritance.
+            meta["lmemory/adjacent"] = self._history[0]
         args = {"route": route, "query": query}
         if project is not None:
             args["project"] = project
@@ -322,7 +327,8 @@ class DeltaSession:
                 if reset or previous_query is not None:
                     self._recent_questions.clear()
                 self._recent_questions.appendleft(key)
-                if not meta or previous_query is not None:
+                # A single neighbour must not extend the next turn's history across a topic change.
+                if "lmemory/after" not in meta or previous_query is not None:
                     self._history.clear()
                 # The topic can outlive the three request digests, but cannot supply a fourth one.
                 if names or not continuation or previous_query is not None:

@@ -1,3 +1,4 @@
+pub(crate) mod project;
 use crate::associate::{self, AssocHit, ConflictInfo};
 use crate::config::expand_tilde;
 use crate::embed;
@@ -280,6 +281,13 @@ pub struct RecallResult {
     #[serde(skip)]
     pub(crate) whole_question: bool,
     #[serde(skip)]
+    pub(crate) project_report: Option<(String, usize)>,
+    #[serde(skip)]
+    pub(crate) focus: Option<project::Focus>,
+    // Independent of the top hit. An off-project result can itself rank first.
+    #[serde(skip)]
+    pub(crate) other_project_logs: Option<HashSet<String>>,
+    #[serde(skip)]
     pub(crate) deferred_link: bool,
     #[serde(skip)]
     pub(crate) recheck_cards: Vec<String>,
@@ -316,6 +324,8 @@ pub struct RecallProjectCtx {
     pub project_name: String,
     pub(crate) history: Vec<String>,
     pub(crate) context_day: Option<String>,
+    pub(crate) topic: Vec<String>,
+    pub(crate) adjacent: Option<project::Prior>,
 }
 
 impl RecallProjectCtx {
@@ -369,6 +379,7 @@ struct TurnMatch {
     is_digest: bool,
     is_exact_ask: bool,
     aligned_question: bool,
+    project_question: bool,
     turn_score: f64,
 }
 
@@ -545,6 +556,19 @@ fn repeated_clause(text: &str) -> bool {
     first.chars().count() >= 3 && parts.next() == Some(first) && parts.all(|s| s == first)
 }
 
+// Re-normalise after int8 rounding. Closely related questions can be only a few points apart.
+fn question_cosine(vector: &[f32], bytes: &[u8]) -> Option<f32> {
+    if bytes.len() != vector.len() { return None; }
+    let mut dot = 0.0;
+    let mut norm = 0.0_f32;
+    for (&q, &byte) in vector.iter().zip(bytes) {
+        let v = (byte as i8) as f32;
+        dot += q*v;
+        norm += v*v;
+    }
+    (norm > 0.0).then(|| dot/norm.sqrt())
+}
+
 fn question_view(con: &Connection, question: &str, project: Option<&RecallProjectCtx>, pair: bool, blocked: &HashSet<i64>) -> QuestionMatches {
     let Some(mut vector) = embed::question_query(question) else { return QuestionMatches::default() };
     let intent = embed::intent_enabled();
@@ -569,16 +593,8 @@ fn question_view(con: &Connection, question: &str, project: Option<&RecallProjec
     while let Ok(Some(row)) = rows.next() {
         let (Ok(id),Ok(turn),Ok(rusqlite::types::ValueRef::Blob(bytes))) =
             (row.get::<_,i64>(0),row.get::<_,usize>(1),row.get_ref(2)) else { continue };
-        if blocked.contains(&id) || bytes.len()!=vector.len() { continue; }
-        // Re-normalise after int8 rounding. Closely related questions can be only a few points apart.
-        let mut dot = 0.0;
-        let mut norm = 0.0_f32;
-        for (&q, &byte) in vector.iter().zip(bytes) {
-            let v = (byte as i8) as f32;
-            dot += q*v;
-            norm += v*v;
-        }
-        if norm > 0.0 { scores.push((dot/norm.sqrt(),(id,turn))); }
+        if blocked.contains(&id) { continue; }
+        if let Some(sim) = question_cosine(&vector, bytes) { scores.push((sim,(id,turn))); }
     }
     scores.sort_unstable_by(|a,b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut result = QuestionMatches::default();
@@ -721,27 +737,40 @@ type Terms = Rc<HashSet<Box<str>>>;
 
 #[derive(Default)]
 struct TermCache {
-    entries: HashMap<(bool, [u8; 32]), Terms>,
+    entries: HashMap<[u8; 32], Terms>,
+    order: std::collections::VecDeque<([u8; 32], usize)>,
     bytes: usize,
+}
+
+impl TermCache {
+    fn insert(&mut self, key: [u8; 32], terms: Terms, budget: usize) {
+        let cost = 192 + terms.capacity() * 24 + terms.iter().map(|s| s.len() + 16).sum::<usize>();
+        if cost > budget.min(8 * 1024 * 1024) { return; }
+        while self.bytes + cost > budget {
+            let Some((old, size)) = self.order.pop_front() else { return; };
+            self.entries.remove(&old);
+            self.bytes -= size;
+        }
+        self.bytes += cost;
+        self.order.push_back((key,cost));
+        self.entries.insert(key, terms);
+    }
 }
 
 fn term_set(text: &str, indexed: bool) -> Terms {
     use sha2::{Digest, Sha256};
-    thread_local! { static CACHE: std::cell::RefCell<TermCache> = Default::default(); }
-    let key = (indexed, Sha256::digest(text.as_bytes()).into());
-    CACHE.with_borrow_mut(|cache| {
+    // A large scan of pre-tokenised turns must not evict all expensive raw pages.
+    thread_local! { static CACHE: std::cell::RefCell<[TermCache; 2]> = Default::default(); }
+    let key: [u8;32] = Sha256::digest(text.as_bytes()).into();
+    CACHE.with_borrow_mut(|caches| {
+        let cache = &mut caches[usize::from(indexed)];
         if let Some(set) = cache.entries.get(&key) { return set.clone(); }
         let set: Terms = Rc::new(if indexed {
             text.split_ascii_whitespace().map(Box::from).collect()
         } else {
             tokens(text).into_iter().map(String::into_boxed_str).collect()
         });
-        let cost = 128 + set.capacity() * 24 + set.iter().map(|s| s.len() + 16).sum::<usize>();
-        if cost <= 1024 * 1024 {
-            if cache.bytes + cost > 96 * 1024 * 1024 { return set; }
-            cache.bytes += cost;
-            cache.entries.insert(key, set.clone());
-        }
+        cache.insert(key, set.clone(), (if indexed { 64 } else { 32 }) * 1024 * 1024);
         set
     })
 }
@@ -796,12 +825,19 @@ fn score_turn_candidate(
             sc += 0.25 * (ask_line.min(4000) as f64 / 4000.0);
         }
     }
-    TurnMatch { turn_idx, minute, ask_raw, ans_raw, ask_line, ans_line, is_refusal: is_ref, is_digest: is_dig, is_exact_ask, aligned_question: false, turn_score: sc }
+    TurnMatch { turn_idx, minute, ask_raw, ans_raw, ask_line, ans_line, is_refusal: is_ref, is_digest: is_dig, is_exact_ask, aligned_question: false, project_question: false, turn_score: sc }
 }
 
 fn is_explicit_turn_override_ask(ask: &str) -> bool {
     let trimmed = ask.trim();
     if trimmed.is_empty() || !EXPLICIT_TURN_OVERRIDE_RE.is_match(trimmed) {
+        return false;
+    }
+    // Asking whether an alternative is possible does not supersede the current answer.
+    static PROPOSAL: Lazy<Regex> = Lazy::new(|| Regex::new(
+        r"(?i)^(?:请问[，,\s]*)?(?:(?:我(?:们)?|现在)?(?:能不能|可不可以|能否|是否可以|可以|能)(?:直接)?(?:改成|改为|改用|换成|换用)|(?:can|could) (?:i|we) (?:change|switch|replace)\b)"
+    ).unwrap());
+    if PROPOSAL.is_match(trimmed) && (is_question_text(trimmed) || trimmed.ends_with('么')) {
         return false;
     }
     let has_arrow_or_replace = trimmed.contains('→')
@@ -871,7 +907,7 @@ fn find_intra_session_override(con: &Connection, rid: i64, base: &TurnMatch, qa:
         if topic_match || (adjacent && !base_toks.is_disjoint(&cur_toks)) {
             best = Some(TurnMatch {
                 turn_idx: tidx, minute: None, ask_raw: ask_r, ans_raw: ans_r, ask_line: al, ans_line: ansl,
-                is_refusal: is_ref, is_digest: is_dig, is_exact_ask: false, aligned_question: false, turn_score: base.turn_score + 40.0,
+                is_refusal: is_ref, is_digest: is_dig, is_exact_ask: false, aligned_question: false, project_question: false, turn_score: base.turn_score + 40.0,
             });
         }
     }
@@ -935,6 +971,11 @@ fn revalidate_hit_on_disk(
         return DiskCheck::Dropped;
     }
     let full = vault.join(rel);
+    if matches!(doc_type,"session-excerpt"|"guardrail"|"") {
+        let Ok(bytes)=crate::mcp::read_regular_md_bounded(&full) else{return DiskCheck::Dropped};
+        let text=String::from_utf8_lossy(&bytes);
+        if crate::import::privacy::hidden_page(vault,&split_frontmatter(&text).0,&text){return DiskCheck::Dropped;}
+    }
     let Ok(md) = fs::metadata(&full) else { return DiskCheck::Dropped; };
     if !md.is_file() || md.len() > 2_097_152 { return DiskCheck::Dropped; }
     let cur_mtime = md.modified().ok()
@@ -952,10 +993,13 @@ fn revalidate_hit_on_disk(
     // File changed on disk during cache cooldown: re-read and re-check policy against live Markdown.
     let Ok(raw) = fs::read_to_string(&full) else { return DiskCheck::Dropped; };
     let (meta, body) = split_frontmatter(&raw);
-    if is_secret_page(canon_rel, &meta) { return DiskCheck::Dropped; }
+    if is_secret_page(canon_rel, &meta) || crate::import::privacy::hidden_page(vault,&meta,&raw) { return DiskCheck::Dropped; }
     if !allow_dead && !in_force(&meta, today) { return DiskCheck::Dropped; }
     let live_type = meta.get("type").map(String::as_str).unwrap_or(doc_type);
     let live_status = meta.get("status").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    if crate::route::project_bound_resource(canon_rel,&meta)
+        && !project_ctx.is_some_and(|ctx|ctx.matches_rule(meta.get("project").map_or("",String::as_str),
+            meta.get("project_root").map_or("",String::as_str))) {return DiskCheck::Dropped;}
     if live_type == "guardrail" {
         if !allow_dead && live_status != "active" { return DiskCheck::Dropped; }
         let live_scope = page_scope(canon_rel, &meta);
@@ -1044,9 +1088,10 @@ fn build_snippets_for_hit(
         }
     };
     let (meta, _) = split_frontmatter(raw_text);
-    if is_secret_page(canon_rel, &meta) { return Vec::new(); }
+    if is_secret_page(canon_rel, &meta) || crate::import::privacy::hidden_page(vault,&meta,raw_text) {return Vec::new();}
+    let restricted=crate::markdown::restricted_excerpt(&meta);
     let skipped = corrected_lines(raw_text,&qa.cleaned);
-    if let Some(how) = how.filter(|s| quotes_corrected(raw_text,&skipped,s)) { how.clear(); }
+    if let Some(how) = how.filter(|s| restricted || quotes_corrected(raw_text,&skipped,s)) { how.clear(); }
     if lines_budget == 0 { return Vec::new(); }
     let unchanged = |start: usize, end: usize| !skipped.iter().any(|n| (start..=end).contains(n));
     let vlang = zones::lang(vault);
@@ -1056,7 +1101,10 @@ fn build_snippets_for_hit(
     if live_override.is_none() && doc_type == "session-excerpt" {
         if let Some(t) = best_turn.filter(|t| !t.ans_raw.trim().is_empty() && (skipped.is_empty()
             || unchanged(t.ask_line, t.ans_line + t.ans_raw.lines().count().saturating_sub(1)))) {
-            let override_turn = (!t.is_digest && !t.is_refusal && !wants_prior_answer(&qa.cleaned))
+            if restricted && !crate::markdown::parse_page_turns(&meta,raw_text).iter().any(|row|
+                !row.is_digest_bullet && row.ask_line==t.ask_line && row.ans_line==t.ans_line &&
+                row.ask_raw==t.ask_raw && row.ans_raw==t.ans_raw){return Vec::new();}
+            let override_turn = (!restricted && !t.is_digest && !t.is_refusal && !wants_prior_answer(&qa.cleaned))
                 .then(|| find_intra_session_override(con, rid, t, qa)).flatten();
             let primary = override_turn.as_ref().unwrap_or(t);
             let mut out = Vec::new();
@@ -1065,7 +1113,10 @@ fn build_snippets_for_hit(
                 out.push(SnippetLine { line: primary.ask_line.max(1), end_line: None, text: format!("{ask_label}{ask_snip}") });
             }
             // A complete mid-sized reply costs less than a clipped lead followed by a duplicate source read.
-            let cap = if !is_rank1 || primary.is_exact_ask || override_turn.is_some() { ans_cap }
+            let complete_project_reply = is_rank1 && primary.project_question
+                && primary.ans_raw.chars().count() <= ans_cap
+                && !crate::redact::contains_raw_secret(&primary.ans_raw);
+            let cap = if !is_rank1 || primary.is_exact_ask || override_turn.is_some() || complete_project_reply { ans_cap }
                 else if embed::budget_rerank() && primary.ans_raw.chars().count() <= 2000 { 2000 }
                 else { 1000 };
             let lead_answer = !primary.is_exact_ask && !bare_symbol(&qa.cleaned) && qa.anchors.is_empty() && qa.upper_identifiers.is_empty()
@@ -1118,6 +1169,7 @@ fn build_snippets_for_hit(
         }
     }
 
+    if restricted {return Vec::new();}
     if doc_type == "guardrail" {
         let mut rules = raw_text.lines().enumerate().filter(|(i, line)| {
             !skipped.contains(&(i+1)) && ["- 正确规则：", "- 现在：", "- Rule:", "- Now:"].iter().any(|prefix| line.starts_with(prefix))
@@ -1153,7 +1205,7 @@ fn build_snippets_for_hit(
     scored.into_iter().take(lines_budget).map(|(_, _, ln, txt)| SnippetLine { line: ln, end_line: None, text: single_line_clean(&txt, cap) }).collect()
 }
 
-fn extract_query_date_cues(query: &str) -> (Vec<(Option<u16>, u8, u8)>, Vec<(u8, u8, u8)>) {
+pub(crate) fn extract_query_date_cues(query: &str) -> (Vec<(Option<u16>, u8, u8)>, Vec<(u8, u8, u8)>) {
     let (mut exact, mut periods) = (Vec::new(), Vec::new());
     for caps in EXPLICIT_ISO_DATE_RE.captures_iter(query).chain(EXPLICIT_ZH_MD_RE.captures_iter(query)) {
         // A versioned identifier ending in -MM-D is not an explicit date.
@@ -1182,7 +1234,7 @@ fn parse_doc_ymd(date: &str) -> Option<(u16, u8, u8)> {
     (date.len() == 10).then(|| Some((date.get(0..4)?.parse().ok()?, date.get(5..7)?.parse().ok()?, date.get(8..10)?.parse().ok()?))).flatten()
 }
 
-fn doc_matches_exact_query_day(date: &str, exact_days: &[(Option<u16>, u8, u8)]) -> bool {
+pub(crate) fn doc_matches_exact_query_day(date: &str, exact_days: &[(Option<u16>, u8, u8)]) -> bool {
     parse_doc_ymd(date).is_some_and(|(dy, dm, dd)| exact_days.iter().any(|&(qy, qm, qd)| qm == dm && qd == dd && qy.map_or(true, |y| y == dy)))
 }
 
@@ -1261,12 +1313,15 @@ fn try_historical_quoted_recall(
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
             r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?,
             r.get::<_, String>(8)?, r.get::<_, String>(9)?, r.get::<_, i64>(10)? as usize, r.get::<_,String>(11)?,r.get::<_,String>(12)?))
-    }).ok()?.filter_map(Result::ok).filter(|r| {
-        if !doc_matches_exact_query_day(&r.5, &days) || evidence_key(&r.11) != evidence_key(quoted) { return false; }
-        let Ok(raw) = fs::read_to_string(vault.join(&r.0)) else { return false; };
+    }).ok()?.filter_map(Result::ok).filter_map(|mut r|{
+        if !doc_matches_exact_query_day(&r.5,&days) || evidence_key(&r.11)!=evidence_key(quoted){return None;}
+        let (path,_,_)=crate::mcp::resolve_safe_vault_md(vault,&r.0).ok()?;
+        let raw=String::from_utf8(crate::mcp::read_regular_md_bounded(&path).ok()?).ok()?;
         let (meta,_) = split_frontmatter(&raw);
         let field = |key: &str| meta.get(key).map_or("", String::as_str);
-        field("type") == "session-excerpt" && field("date") == r.5 && field("project") == r.8
+        if crate::markdown::restricted_excerpt(&meta){r.7.clear();}
+        (!crate::import::privacy::hidden(vault,&meta)
+            && field("type") == "session-excerpt" && field("date") == r.5 && field("project") == r.8
             && field("project_root") == r.12 && field("status") == r.3
             && (field("project_evidence")!="true" || project_ctx.is_some_and(|c|c.matches_rule(&r.8,&r.12)))
             && !project_ctx.is_some_and(|ctx| !ctx.project_root.is_empty() && !r.12.is_empty()
@@ -1276,7 +1331,7 @@ fn try_historical_quoted_recall(
             && crate::markdown::parse_page_turns(&meta,&raw).iter().any(|t| !t.is_digest_bullet && !t.is_refusal
                 && t.ans_line == r.10 && t.hm == r.1 && t.ask_raw == r.11 && t.ans_raw == r.9)
             && (r.8.is_empty() || r.8 == "general" || projects.iter().all(|p| *p == r.8.to_lowercase()))
-            && (scope_rel.is_empty() || r.0 == scope_rel || r.0.starts_with(&format!("{scope_rel}/")))
+            && (scope_rel.is_empty() || r.0 == scope_rel || r.0.starts_with(&format!("{scope_rel}/")))).then_some(r)
     }).collect();
     if rows.is_empty() {
         // A quoted field in a paraphrase is not a verbatim historical question. Stay within the named project/day.
@@ -1329,7 +1384,8 @@ fn try_historical_quoted_recall(
 fn identifier_line(vault: &Path, rel: &str, id: &str, preferred: usize, query: &str) -> Option<SnippetLine> {
     let raw = fs::read_to_string(vault.join(rel)).ok()?;
     let (meta, body) = split_frontmatter(&raw);
-    if is_secret_page(&zones::canon(vault, rel), &meta) { return None; }
+    if is_secret_page(&zones::canon(vault, rel), &meta) || crate::import::privacy::hidden_page(vault,&meta,&raw)
+        || crate::markdown::restricted_excerpt(&meta) { return None; }
     let offset = raw.lines().count() - body.lines().count();
     let skipped = corrected_lines(&raw,query);
     let (line, content, pos) = body.lines().enumerate()
@@ -1410,6 +1466,9 @@ fn complete_linked_question(
     vault: &Path, con: &mut Connection, first: &str, second: &str,
     project: Option<&RecallProjectCtx>, capacity: usize, result: &mut RecallResult,
 ) {
+    // A second subject may need a source outside the first answer's project.
+    result.focus = None;
+    let full_query = format!("{first} {second}");
     let left = analyze_query(first);
     let right = analyze_query(second);
     if left.content_tokens.len() < 2 || right.content_tokens.len() < 2 { return; }
@@ -1472,6 +1531,18 @@ fn complete_linked_question(
             result.hits.insert(next, hit);
         }
         next += 1;
+    }
+    if let (Some(ctx), Some(logs)) = (project.filter(|c| !c.project_root.is_empty()), result.other_project_logs.as_mut()) {
+        logs.clear();
+        for hit in result.hits.iter().take(capacity) {
+            if hit.doc_type == "session-excerpt" && hit.tier == "log" && hit.status == "imported" {
+                if let Ok(root) = con.query_row("SELECT project_root FROM docs_meta WHERE rel=?1", [&hit.rel], |r| r.get::<_, String>(0)) {
+                    if project::outside_request(ctx, &root, &full_query) {
+                        logs.insert(hit.rel.clone());
+                    }
+                }
+            }
+        }
     }
     result.hits.truncate(capacity);
     result.assoc.retain(|h| !result.hits.iter().any(|r| r.rel == h.rel));
@@ -1577,7 +1648,8 @@ fn match_rule(source: &Path, norm: &str, q: &RuleIntent, project: &str, when: &s
 }
 
 // Confirm all variants against the current page. The indexed slot is a truncated prefix.
-fn project_rules(vault: &Path, con: &Connection, ctx: &RecallProjectCtx, query: &str, trace: &mut RuleTrace) -> Vec<RecallHit> {
+fn project_rules(vault: &Path, con: &Connection, ctx: &RecallProjectCtx, query: &str, trace: &mut RuleTrace,
+    reference: Option<&mut project::Focus>) -> Vec<RecallHit> {
     let norm = evidence_key(query).to_lowercase();
     if norm.is_empty() { return Vec::new(); }
     let name = ctx.project_name.to_lowercase();
@@ -1596,6 +1668,9 @@ fn project_rules(vault: &Path, con: &Connection, ctx: &RecallProjectCtx, query: 
         r.get::<_,String>(5)?,r.get::<_,String>(6)?))) else { trace.filtered.insert("query_failed", 1); return Vec::new(); };
     let today = crate::ops::effective_today().to_string();
     let mut rules = Vec::new();
+    // Keep a design statement separate from both triggered rules and observed results.
+    let topic: HashSet<_> = reference.as_ref().map(|_|project::terms(query).into_iter().collect()).unwrap_or_default();
+    let mut references=Vec::new();
     for row in rows {
         let Ok((rel,project,root,value,line,date,title)) = row else {
             *trace.filtered.entry("query_failed").or_default() += 1; continue;
@@ -1618,14 +1693,41 @@ fn project_rules(vault: &Path, con: &Connection, ctx: &RecallProjectCtx, query: 
         trace.valid += 1;
         let when = meta.get("when").map(String::as_str).filter(|s| !s.is_empty()).or_else(|| body.lines().find_map(|line|
             line.trim().strip_prefix("- 触发场景：").or_else(|| line.trim().strip_prefix("- Trigger:"))));
+        if when.is_none() && topic.len() >= 4 && value.chars().count() <= 360
+            && !value.contains(['<', '>', '\r', '\n']) && !meta.contains_key("superseded_by")
+            && !meta.contains_key("replaced_by") && !corrected_lines(&raw, query).contains(&line)
+            && !crate::redact::is_outbound_secret_page(&zones::canon(vault, &rel), &meta)
+            && !crate::redact::contains_raw_secret(&value) && !crate::markdown::pending_evidence(&value)
+            && !crate::import::privacy::hidden_page(vault,&meta,&raw) {
+            let lower=value.to_lowercase();
+            let overlap=topic.iter().filter(|s|lower.contains(s.as_str())).count();
+            if overlap>=4 {
+                references.push((overlap,rel.clone(),SnippetLine {line,end_line:None,text:redact(&value)},root.is_empty()));
+            }
+        }
         let Some(channel) = when.and_then(|w| match_rule(&vault.join(&rel), &norm, &q, &name, w, &value.to_lowercase())) else {
             *trace.filtered.entry("no_trigger").or_default() += 1; continue;
         };
         let rule = redact(&value);
+        let when_s = when.unwrap_or("");
+        let en = !value.chars().any(crate::tokenize::is_cjk) && !when_s.chars().any(crate::tokenize::is_cjk);
+        let how = redact(&crate::ops::format_guardrail_with_when(&value, when_s, en));
         rules.push(RecallHit { rel, tier: "rule".into(), status: "active".into(), doc_type: "guardrail".into(),
-            date, title, how: rule.clone(), snippets: vec![SnippetLine {line, end_line: None, text: rule}],
+            date, title, how, snippets: vec![SnippetLine {line, end_line: None, text: rule}],
             score: 0.0, conflict: None, identifier: None, generated_answer: None,
             score_breakdown: Some(ScoreBreakdown { guardrail_fast_lane: channel != "rephrased", rule_match: Some(channel), ..Default::default() }) });
+    }
+    if let Some(f)=reference {
+        references.sort_by_key(|item|std::cmp::Reverse(item.0));
+        if let Some((n,rel,snip,legacy))=references.first() {
+            // A name-only legacy record cannot settle which of two checkouts it describes.
+            if references.get(1).is_none_or(|item|item.0 < *n) && (!legacy || con.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM docs_meta WHERE project=?1 COLLATE NOCASE
+                  AND project_root<>'' AND project_root<>?2)",
+                params![ctx.project_name,ctx.project_root], |r|r.get::<_,bool>(0)).unwrap_or(false)) {
+                f.reference=Some((rel.clone(),snip.clone()));
+            }
+        }
     }
     rules.sort_by_key(|h| match h.score_breakdown.as_ref().and_then(|bd| bd.rule_match) {
         Some("exact") => 0, Some("contained") => 1, _ => 2,
@@ -1675,7 +1777,8 @@ pub(crate) fn recall_with_models(
     }
     if let Some(ctx) = project_ctx.filter(|_| slots.0 > 0 && (scope_rel.is_empty() || scope_rel == zones::guardrails_rel(vault)
         || scope_rel == zones::real(vault, "01 项目")) && !HISTORY_QUOTE_RE.is_match(query) && !wants_prior_answer(query)) {
-        let mut rules = project_rules(vault, con, ctx, query, &mut result.rule_trace);
+        let reference = result.focus.as_mut().filter(|_|result.project_report.is_some());
+        let mut rules = project_rules(vault, con, ctx, query, &mut result.rule_trace,reference);
         let direct = rules.iter().take_while(|r| r.score_breakdown.as_ref().is_some_and(|b| b.guardrail_fast_lane)).count();
         for rule in &mut rules {
             let Some(channel) = rule.score_breakdown.as_ref().and_then(|bd| bd.rule_match) else { continue; };
@@ -1796,6 +1899,11 @@ fn historical_rule(vault: &Path, con: &Connection, query: &str, current: &Recall
 }
 
 fn resolve_evidence(vault: &Path, con: &Connection, query: &str, ctx: Option<&RecallProjectCtx>, result: &mut RecallResult) {
+    // A design reference is outside the ranked hits. Require proof it is still current.
+    if let Some(focus) = &mut result.focus {
+        focus.reference = focus.reference.take().filter(|(path, _)|
+            result.relations.checked_sides(con, vault, path).is_some_and(|(_, newer)| newer.is_empty()));
+    }
     let mut pages: Vec<_> = result.hits.iter().chain(&result.supplemental_rule).map(|h| (h.rel.clone(), h.tier.clone(), h.status.clone(), h.date.clone(), h.score))
         .chain(result.assoc.iter().map(|h| (h.rel.clone(), h.tier.clone(), h.status.clone(), String::new(), h.score))).collect();
     let prior = wants_prior_answer(query);
@@ -2279,6 +2387,32 @@ fn rank_memory(
             }
         }
     }
+    let local_ctx = project_ctx.filter(|ctx| !ctx.project_root.is_empty() && scope_clean.is_empty()
+        && gate && limit>0 && link.is_none() && aligned.is_none() && !symbol && !verbatim_ask
+        && exact_query_days.is_empty() && query_month_periods.is_empty() && ctx.context_day.is_none()
+        && !wants_prior_answer(query) && qa.upper_identifiers.is_empty()
+        && !HISTORY_QUOTE_RE.is_match(query) && query.chars().count()<=512
+        && !self::private_query(query, Some(ctx)) && !crate::config::strict_mode(vault));
+    let local = local_ctx.filter(|_| qa.anchors.is_empty())
+        .map(|ctx| project::candidates(vault,con,ctx,query,&blocked,&today).unwrap_or_else(|e| {
+            eprintln!("lmemory: local project candidates unavailable: {e}");
+            project::Matches::default()
+        })).unwrap_or_default();
+    // An indirect report may recover a missing page, but must not switch the winning turn
+    // on a page already found by the normal lexical or semantic search.
+    let recovered = local.outcome.filter(|(rid,_)| !doc_base_scores.contains_key(rid));
+    let (paraphrase, alternative) = local_ctx.zip(q_vec.as_deref()).filter(|_| local.continuation.is_none()
+        && local.outcome.is_none() && recent_subject.is_none() && vector_view.is_none()
+        && history_project.is_none() && !has_question_scores && !embed::adaptive_rerank()
+        && !query.contains('\n') && !crate::redact::contains_raw_secret(query)
+        && qa.cleaned.chars().count()<=256 && qa.norm.chars().count()>=3 && qa.content_tokens.len()>=2)
+        .map(|(ctx,v)| project::paraphrase(vault,con,ctx,&qa,v,&blocked,&today)
+            .unwrap_or_else(|e| { eprintln!("lmemory: project question matching unavailable: {e}"); Default::default() }))
+        .unwrap_or_default();
+    let preferred = [local.continuation, local.outcome, paraphrase, alternative, local.subject];
+    for (rid,_) in preferred.iter().flatten() {
+        doc_base_scores.entry(*rid).or_default();
+    }
     doc_base_scores.retain(|rid,_| !blocked.contains(rid));
     // Keep global FTS/vector budgets unchanged. Scoped routes never rerank other pages.
     if !scope_clean.is_empty() {
@@ -2346,8 +2480,14 @@ fn rank_memory(
                     if symbol && !is_ref && !is_dig && identifier_position(&cand.ans_raw, &qa.cleaned).is_some() {
                         cand.turn_score += 410.0;
                     }
+                    let selected = local.continuation.or(paraphrase).filter(|k| k.0 == rid)
+                        .or_else(|| alternative.filter(|k| k.0 == rid))
+                        .or_else(|| recovered.filter(|k| k.0 == rid)).map(|k| k.1);
+                    cand.project_question = !is_ref && !is_dig && !cand.is_exact_ask
+                        && local.continuation.or(paraphrase) == Some((rid,tidx));
                     let replace = best_turn_by_rid.get(&rid).is_none_or(|prev| {
-                        (!cand.is_refusal, cand.is_exact_ask, cand.turn_score) > (!prev.is_refusal, prev.is_exact_ask, prev.turn_score)
+                        let priority=|t:&TurnMatch| (!t.is_refusal, t.is_exact_ask, selected==Some(t.turn_idx),t.turn_score);
+                        priority(&cand)>priority(prev)
                     });
                     let runner_up = if replace { best_turn_by_rid.insert(rid, cand) } else { Some(cand) };
                     if rerank {
@@ -3167,13 +3307,48 @@ fn rank_memory(
                 || d.exact_memory_hit
                 || d.anchor_hits > 0
                 || d.sem_cos >= 0.79
-                || d.score >= top_sc * 0.25;
+                || d.score >= top_sc * 0.25
+                || preferred.iter().flatten().any(|k| k.0==d.rid);
             idx += 1;
             keep
         });
     }
 
+    // Reserve local evidence only after ordinary refusal and correction checks.
+    let mut project_report = None;
+    let mut reserved = 0;
+    if !asked_lead && missing_identifiers.is_empty() && live_cands.first().is_some_and(|d|
+        d.doc_type=="session-excerpt" && !d.exact_memory_hit && d.status=="imported") {
+        for &key in preferred.iter().flatten() {
+            let Some(pos) = live_cands.iter().position(|d|d.rid==key.0 && d.status=="imported"
+                && d.doc_type=="session-excerpt" && project_ctx.is_some_and(|c|c.project_root==d.project_root)) else {continue};
+            if pos<reserved || live_cands[..pos].iter().take(limit).any(|c|c.tier=="rule" || c.exact_memory_hit) {continue}
+            let Some(turn)=best_turn_by_rid.get(&key.0).filter(|t|t.turn_idx==key.1) else {continue};
+            if pos > 0 && Some(key) != local.continuation && Some(key) != paraphrase
+                && project_ctx.is_some_and(|ctx| live_cands[0].project_root == ctx.project_root) {
+                reserved = reserved.max(1);
+            }
+            if Some(key) == alternative {
+                reserved=reserved.max(1);
+                if pos<reserved {continue}
+            } else if Some(key)!=local.continuation && Some(key)!=local.outcome && Some(key)!=paraphrase {
+                // A weak local neighbour must not replace a more relevant first result.
+                if live_cands[pos].score < top_live_sc * 0.5 && local.outcome.is_none() { continue; }
+                reserved=reserved.max(1);
+                if pos<reserved {continue}
+            }
+            if Some(key)==local.outcome { project_report=Some((live_cands[pos].rel.clone(),turn.ans_line)); }
+            if pos>reserved {
+                live_cands[reserved..=pos].rotate_right(1);
+                recent_promoted |= reserved == 0;
+            }
+            reserved+=1;
+        }
+    }
     let top_after = &live_cands[0];
+    let margin = if recent_promoted && live_cands.get(1).is_some_and(|d| d.score>0.001) {
+        (top_after.score / live_cands[1].score * 100.0).round() / 100.0
+    } else { margin };
     let partial = passage_query.content_tokens.len() > 1 && top_after.strong_count < 2 && !top_after.exact_memory_hit && !sem_strong;
     let confidence = if partial || recent_promoted { "low" }
         else if (margin >= 1.5 && matches!(top_after.tier.as_str(), "rule" | "topic")) || top_after.sem_cos >= 0.84 { "high" }
@@ -3268,6 +3443,10 @@ fn rank_memory(
     let mut recheck_cards = Vec::new();
     let exact_question = evidence_key(&qa.cleaned);
     let mut final_hits = Vec::new();
+    let mut focus = None;
+    let mut other_project_logs = (has_vectors && gate && scope_clean.is_empty()
+        && history_project.is_none() && project_ctx.is_some_and(|c| !c.project_root.is_empty())
+        && !self::private_query(query, project_ctx)).then(HashSet::new);
     for (idx, (mut d, live_raw)) in chosen_docs.into_iter().enumerate() {
         let is_rank1 = idx == 0 && d.tier != "dead";
         let turn = best_turn_by_rid.get(&d.rid);
@@ -3317,6 +3496,40 @@ fn rank_memory(
                 }
             }
         }
+        if d.doc_type == "guardrail" && !d.how.is_empty() {
+            if let Some(raw_g) = live_raw.clone().or_else(|| fs::read_to_string(vault.join(&d.rel)).ok()) {
+                let (g_when, _, g_rule, _) = crate::ops::extract_guardrail_fields_from_page(&raw_g);
+                if !g_when.trim().is_empty() && !g_rule.trim().is_empty() {
+                    let en = !g_rule.chars().any(crate::tokenize::is_cjk) && !g_when.chars().any(crate::tokenize::is_cjk);
+                    let prefix = ["[项目]", "[通用]", "[project]", "[global]"]
+                        .iter()
+                        .find(|p| d.how.starts_with(**p))
+                        .copied()
+                        .unwrap_or("");
+                    let body_h = crate::ops::format_guardrail_with_when(&g_rule, &g_when, en);
+                    d.how = redact(&if prefix.is_empty() { body_h } else { format!("{prefix} {body_h}") });
+                }
+            }
+        }
+        if let Some(ctx) = project_ctx.filter(|c| !c.project_root.is_empty()) {
+            if is_rank1 && d.project_root == ctx.project_root && d.status == "imported"
+                && d.doc_type == "session-excerpt" && scope_clean.is_empty() && has_vectors && gate
+                && !partial && !asked_lead && live_raw.is_none() && history_project.is_none()
+                && !self::private_query(query, Some(ctx)) && !crate::config::strict_mode(vault)
+            {
+                if let Some(t) = turn.filter(|t| !t.is_refusal && !t.is_digest && (t.is_exact_ask
+                    || t.project_question
+                    || project_report.as_ref().is_some_and(|(p,l)|p==&d.rel && *l==t.ans_line)
+                    || matches!(project::Report::from_answer(&t.ans_raw), project::Report::Intent | project::Report::Design))) {
+                    focus = project::Focus::from_answer(&d.rel,t,&snips);
+                }
+            } else if let Some(logs) = other_project_logs.as_mut() {
+                if d.doc_type == "session-excerpt" && d.tier == "log" && d.status == "imported"
+                    && project::outside_request(ctx, &d.project_root, query) {
+                    logs.insert(d.rel.clone());
+                }
+            }
+        }
         final_hits.push(RecallHit {
             rel: d.rel, identifier: None, tier: d.tier, status: d.status, doc_type: d.doc_type,
             date: d.date, title: d.title, how: d.how, score: (d.score * 1000.0).round() / 1000.0,
@@ -3326,7 +3539,7 @@ fn rank_memory(
     }
 
     RecallResult {
-        hits: final_hits, relations, supplemental_rule: None, assoc: assoc_hits, kb: kb_hits, kb_confidence, conflict: None,
+        hits: final_hits, project_report, focus, other_project_logs, relations, supplemental_rule: None, assoc: assoc_hits, kb: kb_hits, kb_confidence, conflict: None,
         confidence: confidence.into(), margin, strong: top_after.strong_count, partial, clipped: false,
         query_tokens: qa.raw_tokens, stats, asked: asked_list, asked_lead, missing_identifiers,
         history_matches: None, unseen_note,
@@ -3361,7 +3574,7 @@ pub fn cli_recall(args: &[String]) -> i32 {
     if !v.is_dir() { eprintln!("memory folder not found: {}", v.display()); return 1; }
     let Ok(mut con) = index::connect(&index::cache_path(&v)) else { eprintln!("failed to open index db"); return 1; };
     if stats_only || query.trim().is_empty() {
-        return match index::refresh(&v, &mut con, rebuild) {
+        return match index::refresh_maintenance(&v, &mut con, rebuild) {
             Ok(st) => { println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default()); 0 }
             Err(e) => { eprintln!("{e}"); 1 }
         };
@@ -3426,6 +3639,28 @@ mod tests {
     }
 
     #[test]
+    fn term_cache_retains_new_inputs_within_its_limit() {
+        let mut cache=TermCache::default();
+        let first=term_set("Project history", true);
+        assert!(!Rc::ptr_eq(&first,&term_set("Project history",false)));
+        cache.insert([1;32],first.clone(),1024);
+        let limit=cache.bytes;
+        assert!(limit>0);
+        cache.insert([2;32],first.clone(),limit);
+        assert_eq!(cache.bytes,limit);
+        assert_eq!(cache.entries.len(),1);
+        assert!(Rc::ptr_eq(&cache.entries[&[2;32]],&first));
+    }
+
+    #[test]
+    fn question_vectors_must_match_dimensions_and_have_direction() {
+        assert_eq!(question_cosine(&[1.0], &[0]), None);
+        assert_eq!(question_cosine(&[1.0], &[1, 1]), None);
+        assert_eq!(question_cosine(&[1.0, 0.0], &[64, 0]), Some(1.0));
+        assert_eq!(question_cosine(&[1.0], &[255]), Some(-1.0));
+    }
+
+    #[test]
     fn aligned_followup_respects_a_named_correction() {
         assert!(is_explicit_turn_override_ask("不行，必须要一二级都有"));
         for update in ["配置改为按需加载", "配置：改为按需加载", "配置，改为按需加载"] {
@@ -3435,6 +3670,10 @@ mod tests {
         assert!(aligned_update_matches("不行，必须要一二级都有", "一级和二级"));
         assert!(aligned_update_matches("推理级别改成xhigh", "修改默认模型 推理级别为 high"));
         assert!(!aligned_update_matches("推理级别改成xhigh", "修改默认模型"));
+        assert!(!is_explicit_turn_override_ask("可以换成离线模式吗？"));
+        assert!(!is_explicit_turn_override_ask("Can we switch to offline mode?"));
+        assert!(is_explicit_turn_override_ask("不对，已改为离线模式。"));
+        assert!(is_explicit_turn_override_ask("不是已经换成离线模式了吗？"));
         assert!(!is_explicit_turn_override_ask("有没有办法可以提高上传的速度或者效率"));
     }
 

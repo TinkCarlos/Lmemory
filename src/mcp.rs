@@ -6,7 +6,7 @@ use crate::ops::{
     user_opens_bank, GuardrailInput, UserEntry,
 };
 use crate::recall::RecallProjectCtx;
-use crate::route::execute_route_with_project_status;
+use crate::route::route_and_plan;
 use chrono::Utc;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -15,7 +15,6 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
@@ -28,29 +27,49 @@ struct Metrics {
     tool_calls: Mutex<BTreeMap<(String, String, String), u64>>,
     refusals: Mutex<BTreeMap<String, u64>>,
     conflicts: Mutex<BTreeMap<String, u64>>,
-    req_count: AtomicU64,
-    req_sum_ms: AtomicU64,
+    requests: Mutex<BTreeMap<String, (u64,u64)>>,
+    builds: Mutex<BTreeMap<String, f64>>,
 }
 impl Metrics {
-    fn new() -> Self { Self { started: Instant::now(), tool_calls: Mutex::new(BTreeMap::new()), refusals: Mutex::new(BTreeMap::new()), conflicts: Mutex::new(BTreeMap::new()), req_count: AtomicU64::new(0), req_sum_ms: AtomicU64::new(0) } }
+    fn new() -> Self { Self { started: Instant::now(), tool_calls: Mutex::new(BTreeMap::new()), refusals: Mutex::new(BTreeMap::new()), conflicts: Mutex::new(BTreeMap::new()), requests: Mutex::new(BTreeMap::new()), builds: Mutex::new(BTreeMap::new()) } }
     fn record_call(&self, v: &str, t: &str, err: bool, refused: bool, ms: u64) {
         if let Ok(mut m) = self.tool_calls.lock() { *m.entry((v.into(), t.into(), if err { "error" } else { "ok" }.into())).or_insert(0) += 1; }
         if refused { if let Ok(mut rm) = self.refusals.lock() { *rm.entry(v.into()).or_insert(0) += 1; } }
-        self.req_count.fetch_add(1, Ordering::Relaxed); self.req_sum_ms.fetch_add(ms, Ordering::Relaxed);
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        let row = requests.entry(v.to_string()).or_default();
+        row.0 += 1;
+        row.1 += ms;
     }
-    fn render_prometheus(&self) -> String {
+    fn render_prometheus(&self, banks:bool) -> String {
         let mut ls = vec!["lmemory_up 1".into(), format!("lmemory_uptime_seconds {}", self.started.elapsed().as_secs())];
         if let Ok(m) = self.tool_calls.lock() { for ((v, t, o), c) in m.iter() { ls.push(format!("lmemory_tool_calls_total{{vault=\"{v}\",tool=\"{t}\",outcome=\"{o}\"}} {c}")); } }
         if let Ok(rm) = self.refusals.lock() { for (v, c) in rm.iter() { ls.push(format!("lmemory_refusals_total{{vault=\"{v}\"}} {c}")); } }
         if let Ok(cm) = self.conflicts.lock() { for (v, c) in cm.iter() { ls.push(format!("lmemory_correction_conflicts_total{{vault=\"{v}\"}} {c}")); } }
-        ls.push(format!("lmemory_request_seconds_count {}", self.req_count.load(Ordering::Relaxed)));
-        ls.push(format!("lmemory_request_seconds_sum {:.4}", self.req_sum_ms.load(Ordering::Relaxed) as f64 / 1000.0));
+        for (name, seconds) in &*self.builds.lock().unwrap_or_else(|e|e.into_inner()) {
+            ls.push(format!("lmemory_index_build_seconds{{vault=\"{name}\"}} {seconds:.6}"));
+        }
+        for (name,(count,sum)) in &*self.requests.lock().unwrap_or_else(|e|e.into_inner()) {
+            let label = if banks { format!("{{vault=\"{name}\"}}") } else { String::new() };
+            ls.push(format!("lmemory_request_seconds_count{label} {count}"));
+            ls.push(format!("lmemory_request_seconds_sum{label} {:.4}", *sum as f64 / 1000.0));
+        }
         format!("{}\n", ls.join("\n"))
     }
 }
 
-struct SessionCtx { client_name: String, sampling_declared: bool, delta: crate::delta::Delta }
-impl Default for SessionCtx { fn default() -> Self { Self { client_name: "mcp-client".into(), sampling_declared: false, delta: Default::default() } } }
+// Only an ordered local LD1 stream can attest continuity. No worker-wide last query.
+#[derive(Default)]
+struct Topic {
+    vault: PathBuf,
+    root: String,
+    turns: Vec<(String, Vec<String>)>,
+    evidence: bool,
+    vector: Option<Vec<f32>>,
+    expansion_prior: Option<crate::recall::project::Prior>,
+}
+
+struct SessionCtx { client_name: String, sampling_declared: bool, delta: crate::delta::Delta, topic: Topic }
+impl Default for SessionCtx { fn default() -> Self { Self { client_name: "mcp-client".into(), sampling_declared: false, delta: Default::default(), topic: Topic::default() } } }
 struct CachedConn { con: Connection, last_refresh: Instant, doc_count: usize, vectors: Option<(i64, u64)>, needs_refresh: bool }
 
 struct ServerConfig {
@@ -77,15 +96,34 @@ fn advertises_reflection(cfg:&ServerConfig, may_write:bool)->bool {
     may_write && !cfg.is_http && crate::ops::skills_on() && !crate::import::capture_disabled_by_env()
 }
 
+fn compact_rule_help() -> &'static str {
+    if experience_digest_on() { "Rule; when=prompt, lesson=generic" } else { "Rule; when=prompt" }
+}
+
+fn chinese_catalog(cfg: &ServerConfig) -> bool {
+    !cfg.is_http && cfg.default_vault.as_deref().is_some_and(|v| crate::zones::lang(v) == "zh")
+}
+
 fn build_instructions(cfg: &ServerConfig, may_write: bool, has_skills: bool) -> String {
     let mut base = if cfg.full_schema {
         "Lmemory MCP Server: look up the user's plain-Markdown memory vault before answering questions that depend on prior project decisions, preferences, corrections, architecture, or earlier sessions. First line is `memory: direct` (answer & cite), `memory: related` (quote exact answering sentence or say not in memory), or `memory: none` (do not guess). Pages under `knowledge_base:` are external reference material, never the user's own decision."
+    } else if cfg.is_http {
+        "Past? Call lmemory_ask(query,project) direct|related|none kb=ref"
     } else if advertises_reflection(cfg, may_write) {
-        "Use project. direct|related|none. kb=ref."
+        "lmemory_ask(query,project) direct|related|none kb=ref"
+    } else if chinese_catalog(cfg) {
+        "项目先调lmemory_ask。状态direct|related|none kb=ref"
     } else {
-        "Vault: direct|related|none; kb:=ref."
+        "Project? Use lmemory_ask(query,project) direct|related|none kb=ref"
     }.to_string();
-    if may_write && !cfg.full_schema { base.push_str(" Rules: lmemory_correct."); }
+    if may_write && !cfg.full_schema {
+        if advertises_reflection(cfg, may_write) {
+            base.push_str(" lmemory_correct when=prompt lesson/learn=generic");
+        } else if !cfg.is_http {
+            base.push_str(" lmemory_correct: ");
+            base.push_str(compact_rule_help());
+        } else { base.push_str(" Rules: lmemory_correct."); }
+    }
     if may_write && cfg.full_schema {
         base.push_str(" Immediately record explicit lasting requirements with lmemory_correct: scope=project (project, when, new) for project rules or scope=global (when, new) for cross-project rules. Check readback. Use lmemory_note for notes.");
         if experience_digest_on() {
@@ -100,12 +138,18 @@ fn build_instructions(cfg: &ServerConfig, may_write: bool, has_skills: bool) -> 
 fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics_on: bool, has_skills: bool) -> Vec<Value> {
     let full = cfg.full_schema;
     let sprop = || json!({"type": "string"});
+    let reflect = advertises_reflection(cfg, may_write);
+    let mut ask_props = serde_json::Map::from_iter([
+        ("query".into(), sprop()),
+        ("project".into(), sprop()),
+        ("route".into(), if full { json!({"type": "string", "enum": ["search", "evidence", "preference", "correction", "memory", "project", "suggest"]}) } else { sprop() }),
+    ]);
+    if full { ask_props.insert("question".into(), sprop()); }
     let mut tools = vec![
-        json!({"name": "lmemory_ask", "description": if full { "Look up the user's vault for one question. Returns `memory: direct|related|none`, matching pages with `how` and line quotes, and optional `knowledge_base:` references. Pass `project` to scope project guardrails." } else { "Ask with project" },
-            "inputSchema": {"type": "object", "properties": {
-                "query": sprop(), "question": sprop(), "project": sprop(),
-                "route": if full { json!({"type": "string", "enum": ["search", "evidence", "preference", "correction", "memory", "project", "suggest"]}) } else { sprop() }
-            }}}),
+        json!({"name": "lmemory_ask", "description": if full { "Look up the user's vault for one question. Returns `memory: direct|related|none`, matching pages with `how` and line quotes, and optional `knowledge_base:` references. Pass `project` to scope project guardrails." } else if cfg.is_http { "query and project path" }
+            else if reflect { if chinese_catalog(cfg) { "先查 route=search project=/abs/path" } else { "Use route=search project=/abs/path" } }
+            else if chinese_catalog(cfg) { "必须先查 route=search project绝对路径 query原话" } else { "route=search project=full path query=user words" },
+            "inputSchema": {"type": "object", "properties": Value::Object(ask_props)}}),
         if full { json!({"name": "lmemory_status", "description": "Health of the memory vault, index, and nightly self-evolution job.", "inputSchema": {"type": "object", "properties": {}}}) }
         else { json!({"name": "lmemory_status", "description": "Status", "inputSchema": {"type": "object"}}) },
     ];
@@ -129,7 +173,7 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
             ("scope".into(), if full { json!({"type": "string", "enum": ["project", "global"]}) } else { sprop() }), ("project".into(), sprop()), ("when".into(), sprop())]);
         if experience_digest_on() { cp.insert("lesson".into(), sprop()); }
         if full { cp.insert("category".into(), json!({"type": "string", "enum": ["wrong_edit", "bad_advice", "missing_test", "process_rule", "correction"]})); }
-        tools.push(json!({"name": "lmemory_correct", "description": if full { "Record a user correction or AI guardrail immediately into the dedicated Guardrails folder, superseding old rules/pages as needed." } else if experience_digest_on() { "Rule; when=prompt, lesson=generic" } else { "Rule; when=prompt" },
+        tools.push(json!({"name": "lmemory_correct", "description": if full { "Record a user correction or AI guardrail immediately into the dedicated Guardrails folder, superseding old rules/pages as needed." } else { compact_rule_help() },
             "inputSchema": {"type": "object", "properties": Value::Object(cp), "required": ["new"]}}));
         if experience_digest_on() {
             let mut lp = serde_json::Map::from_iter([
@@ -154,10 +198,12 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
         tools.push(json!({"name": "lmemory_skill", "description": if full { "Read or adopt a skill by ID. Pass absolute cwd for project skills." } else { "Skill" }, "inputSchema": {"type": "object", "properties": {"id": sprop(), "cwd": sprop(), "adopt": {"type": "boolean"}}, "required": ["id"]}}));
     }
     // In the compact local catalog the tool names and shared instructions
-    // already describe these operations. Keep parameter schemas unchanged.
-    if !full && advertises_reflection(cfg, may_write) {
+    // already describe these operations. Leave the full and HTTP catalogs intact.
+    if !full && !cfg.is_http {
         for tool in &mut tools {
-            if matches!(tool["name"].as_str(), Some("lmemory_ask" | "lmemory_note" | "lmemory_skill" | "lmemory_reflect" | "lmemory_status")) {
+            let name = tool["name"].as_str();
+            if matches!(name, Some("lmemory_correct" | "lmemory_skill" | "lmemory_status"))
+                || (reflect && matches!(name, Some("lmemory_learn" | "lmemory_reflect" | "lmemory_note"))) {
                 if let Some(object) = tool.as_object_mut() { object.remove("description"); }
             }
         }
@@ -198,9 +244,9 @@ fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: Reque
             let vb = v.to_path_buf();
             if !guard.contains_key(&vb) {
                 let Ok(mut con) = index::connect(&index::cache_path(v)) else { return ("Failed to open recall index".into(), true, false); };
-                // Avoid repeatedly copying the same FTS and turn pages through SQLite's small default cache.
+                // Reserve virtual address space for large local FTS indexes, not a resident page cache.
                 #[cfg(unix)]
-                if let Err(e) = con.execute_batch("PRAGMA mmap_size=536870912;") {
+                if let Err(e) = con.pragma_update(None,"mmap_size",if cfg!(target_pointer_width="64") { 2147483648i64 } else { 536870912 }) {
                     eprintln!("lmemory: mmap unavailable; using page cache: {e}");
                 }
                 let doc_c = match index::refresh(v, &mut con, false) {
@@ -218,18 +264,26 @@ fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: Reque
                 entry.last_refresh = Instant::now();
             }
             let project = args.get("project").or_else(|| args.get("cwd")).and_then(Value::as_str).unwrap_or("");
-            let mut pctx = if cfg.is_http { RecallProjectCtx::from_arg(project) } else { RecallProjectCtx::local(project) };
             let route = args.get("route").and_then(Value::as_str).unwrap_or("search");
+            let client_root=meta.and_then(|m|m.get("lmemory/nativeRoot")).and_then(Value::as_str);
+            let mut pctx = if cfg.is_http { RecallProjectCtx::from_arg(project) }
+                else if !may_write { RecallProjectCtx::local(project) }
+                else { crate::import::live::history::context(v,route,project,client_root) };
             let assist = !cfg.is_http && cfg.compact_receipts
                 && matches!(route,"project"|"correction"|"search") && !project.is_empty()
                 && pctx.as_ref().is_some_and(|ctx| crate::assist::enabled_for(v,&ctx.project_root))
                 && !crate::recall::private_query(q,pctx.as_ref()) && !crate::config::strict_mode(v)
                 && crate::capture::focused_start(&env::var("LMEMORY_INJECT").unwrap_or_default());
-            if !cfg.is_http && (matches!(sarg("route"), "search" | "evidence") || assist) {
+            let ordered = !cfg.is_http && !env_flag_on("LMEMORY_SHARED_WORKER",false)
+                && matches!(route,"search"|"evidence") && !project.is_empty()
+                && matches!(meta.and_then(|m|m.get("lmemory/delta")).and_then(Value::as_u64),Some(0|1))
+                && q.chars().count()<=512 && !crate::config::strict_mode(v)
+                && !crate::recall::private_query(q,pctx.as_ref()) && !crate::redact::contains_raw_secret(q);
+            if !cfg.is_http && (matches!(route, "search" | "evidence") || assist) {
                 if let (Some(ctx), Some(meta)) = (&mut pctx, meta) {
                     if let Some(key) = meta.get("lmemory/after") {
                         let mut history = vec![key];
-                        if env_flag_on("LMEMORY_DIALOGUE", false) || assist {
+                        if env_flag_on("LMEMORY_DIALOGUE", false) || assist || ordered {
                             if let Some(value) = meta.get("lmemory/earlier") {
                                 let Some(list) = value.as_array().filter(|v| v.len() <= 2) else {
                                     return ("invalid earlier questions".into(), true, false);
@@ -252,14 +306,58 @@ fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: Reque
                     }
                 }
             }
+            let mut next_topic = Topic::default();
+            if !cfg.is_http && !env_flag_on("LMEMORY_SHARED_WORKER",false) {
+                let Ok(mut session)=cfg.ctx.lock() else {return ("Session unavailable".into(),true,false)};
+                let last=std::mem::take(&mut session.topic);
+                if let Some(ctx)=pctx.as_mut().filter(|c|ordered && !c.project_root.is_empty() && c.context_day.is_none()) {
+                    let key = crate::config::sha256_hex(q.as_bytes());
+                    let words = crate::recall::project::terms(q);
+                    if last.vault == v && last.root == ctx.project_root
+                        && meta.and_then(|m|m.get("lmemory/delta")).and_then(Value::as_u64) == Some(1) {
+                        // An evidence expansion replays the same prefix, not a new turn.
+                        let expand = last.evidence && route == "search"
+                            && last.turns.first().is_some_and(|t| t.0 == key);
+                        // Validate the immediately preceding user request independently of topic sharing.
+                        let digest = ctx.history.first().map(String::as_str)
+                            .or_else(|| meta?.get("lmemory/adjacent")?.as_str());
+                        if let Some(hash) = digest {
+                            ctx.adjacent = if expand {
+                                last.expansion_prior.filter(|p| p.digest == hash)
+                            } else if last.turns.first().is_some_and(|t| t.0 == hash) {
+                                Some(crate::recall::project::Prior { digest: hash.to_owned(), vector: last.vector })
+                            } else { None };
+                            if route == "evidence" {
+                                next_topic.expansion_prior = ctx.adjacent.clone();
+                            }
+                        }
+                        for (hash, pair) in ctx.history.iter().zip(last.turns.into_iter().skip(usize::from(expand))) {
+                            if hash != &pair.0 { break; }
+                            ctx.topic.extend_from_slice(&pair.1);
+                            next_topic.turns.push(pair);
+                        }
+                        if !crate::recall::project::continues(&words, &ctx.topic) {
+                            ctx.topic.clear();
+                            next_topic.turns.clear();
+                        }
+                    }
+                    next_topic.root = ctx.project_root.clone();
+                    next_topic.vault = vb.clone();
+                    next_topic.evidence = route == "evidence";
+                    next_topic.turns.insert(0, (key, words));
+                    // Expansion may still need all three preceding user turns.
+                    next_topic.turns.truncate(3 + usize::from(next_topic.evidence));
+                }
+            }
             // Pin the same WAL snapshot for the hot vector table and the source rows it references.
             if let Err(e) = entry.con.execute_batch("BEGIN DEFERRED") {
                 return (format!("Failed to open retrieval snapshot: {e}"), true, false);
             }
+            let mut plan=crate::import::live::history::Plan::default();
             let response = index::warm_vectors(&entry.con, &mut entry.vectors)
                 .map_err(|e| format!("Failed to refresh retrieval snapshot: {e}"))
-                .and_then(|_| execute_route_with_project_status(v, &mut entry.con,
-                    args.get("route").and_then(|v| v.as_str()).unwrap_or("search"), q, cfg.compact_receipts, false, pctx.as_ref()));
+                .and_then(|_| route_and_plan(v, &mut entry.con,
+                    args.get("route").and_then(|v| v.as_str()).unwrap_or("search"), q, cfg.compact_receipts, false, pctx.as_ref(), &mut plan));
             let finish = if response.is_ok() { "COMMIT" } else { entry.vectors = None; "ROLLBACK" };
             if let Err(e) = entry.con.execute_batch(finish) {
                 guard.remove(&vb);
@@ -302,6 +400,17 @@ fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: Reque
                                 b.push_str(&crate::ops::task_hints(&e.con,v,root,q));
                             }
                         }
+                    }
+                    if !cfg.is_http && may_write {
+                        crate::import::live::history::finish(v,pctx.as_ref(),q,&plan,true,client_root,&mut b);
+                    }
+                    if !plan.current(v){return ("source or access changed during lookup".into(),true,false);}
+                    if ordered && !b.starts_with("memory: none") && !b.contains("recall_conflict:") {
+                        if !next_topic.turns.is_empty() && crate::recall::project::allow_fuzzy_prior(q) {
+                            next_topic.vector = crate::embed::cached_local_question(q);
+                        }
+                        let Ok(mut session)=cfg.ctx.lock() else {return ("Session unavailable".into(),true,false)};
+                        session.topic=next_topic;
                     }
                     let hint = if !may_write || !crate::extract::rule_signal(q) { "" }
                         else if experience_digest_on() {
@@ -551,27 +660,21 @@ pub(crate) fn resolve_safe_vault_md(vault: &Path, rel: &str) -> Result<(PathBuf,
 pub(crate) fn read_regular_md_bounded(path: &Path) -> Result<Vec<u8>, (i64, &'static str)> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW on macOS (arm64 & x86_64)
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x20000); // O_NOFOLLOW on Linux x86_64
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x10000); // O_NOFOLLOW on Linux aarch64
-    }
-    let mut f = opts.open(path).map_err(|e| {
-        #[cfg(target_os = "macos")]
-        if e.raw_os_error() == Some(62) { return (-32003, "ACCESS_DENIED"); } // ELOOP
-        #[cfg(target_os = "linux")]
-        if e.raw_os_error() == Some(40) { return (-32003, "ACCESS_DENIED"); } // ELOOP
-        (-32002, "RESOURCE_NOT_FOUND")
+    let mut f = opts.open(path).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error()==Some(libc::ELOOP){return (-32003,"ACCESS_DENIED");}
+        if error.kind()==std::io::ErrorKind::PermissionDenied{return (-32003,"ACCESS_DENIED");}
+        (-32002,"RESOURCE_NOT_FOUND")
     })?;
     let md = f.metadata().map_err(|_| (-32002, "RESOURCE_NOT_FOUND"))?;
     if !md.is_file() { return Err((-32003, "ACCESS_DENIED")); }
@@ -622,7 +725,7 @@ pub(crate) fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri
     };
     let source_sha256 = sha256_hex(&bytes);
     let (meta, _) = crate::markdown::split_frontmatter(&raw_text);
-    if crate::redact::redact_enabled() && crate::redact::is_secret_page(&canon_rel, &meta) {
+    if crate::import::privacy::hidden_page(v,&meta,&raw_text) || crate::redact::redact_enabled() && crate::redact::is_secret_page(&canon_rel, &meta) {
         return rpc_err(id_val, -32003, "ACCESS_DENIED", None);
     }
     let doc_type = meta.get("type").cloned().unwrap_or_default();
@@ -639,6 +742,7 @@ pub(crate) fn handle_resources_read(id_val: Value, vault_opt: Option<&Path>, uri
     let view = qparams.get("view").map(String::as_str).unwrap_or("outline");
     let redact_on = crate::redact::redact_enabled();
 
+    let raw_text=if crate::markdown::restricted_excerpt(&meta){crate::markdown::verified_lines(&meta,&raw_text)}else{raw_text};
     let payload = match view {
         "outline" => {
             let all_secs = crate::markdown::parse_markdown_outline(&raw_text);
@@ -886,7 +990,7 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
                 crate::config::without_query_log(call)
             } else { call() };
             // A private, serial stdio client opts in per request. HTTP and ordinary MCP clients never share a dictionary.
-            if !cfg.is_http && tn == "lmemory_ask" && !is_err
+            if !cfg.is_http && !env_flag_on("LMEMORY_SHARED_WORKER",false) && tn == "lmemory_ask" && !is_err
                 && matches!(am.get("route").and_then(Value::as_str), Some("evidence" | "search"))
             {
                 let mode = meta.and_then(|m| m.get("lmemory/delta")).and_then(Value::as_u64);
@@ -917,8 +1021,18 @@ fn json_http_resp(status: u16, body: &Value, extra: &[(&str, &str)]) -> Response
 }
 
 mod shared;
+#[cfg(target_os="macos")]
+pub(crate) mod bridge;
 
 pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
+    if args == ["--healthcheck"] {
+        let live = ureq::AgentBuilder::new().redirects(0)
+            .timeout(std::time::Duration::from_secs(4)).build()
+            .get("http://127.0.0.1:8787/healthz").call()
+            .is_ok_and(|r| r.status()==200 && serde_json::from_reader::<_, Value>(std::io::Read::take(r.into_reader(), 65536))
+                .is_ok_and(|body|body["ok"]==true && body["version"]==VERSION));
+        return i32::from(!live);
+    }
     let (mut vault, mut http_addr, mut tok_f, mut allow_o, mut label, mut log_q, mut allow_w, mut ref_s) =
         (vault_opt.map(Path::to_path_buf), None, None, Vec::new(), env::var("LMEMORY_LABEL").unwrap_or_default(), false, false, 2u64);
     let (mut banks, mut btoks, mut users_f, name_re, mut i) = (BTreeMap::new(), BTreeMap::<String, PathBuf>::new(), None, regex::Regex::new(r"^[A-Za-z0-9_-]+$").unwrap(), 0);
@@ -947,7 +1061,7 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         }
     }
     let is_http = http_addr.is_some();
-    if !is_http && (!banks.is_empty() || users_f.is_some()) { eprintln!("--bank and --users require --http"); return 2; }
+    if !is_http && (!banks.is_empty() || users_f.is_some()) { eprintln!("--bank needs --http; --users requires --http"); return 2; }
     let shared_token = match tok_f { Some(ref tf) => match read_token_file(tf) { Ok(t) => Some(t), Err(e) => { eprintln!("{e}"); return 2; } }, None => None };
     let mut bank_tokens = BTreeMap::new();
     for (bn, bf) in &btoks { match read_token_file(bf) { Ok(t) => { bank_tokens.insert(bn.clone(), t); } Err(e) => { eprintln!("{e}"); return 2; } } }
@@ -972,11 +1086,20 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     };
 
     if !is_http {
+        let _owner = if env_flag_on("LMEMORY_SHARED_WORKER",false) && !crate::import::capture_disabled_by_env(){
+            match crate::config::try_acquire_named_lock("shared-worker") {
+                Ok(Some(lock))=>Some(lock),
+                _=>{eprintln!("shared worker ownership unavailable");return 1;}
+            }
+        } else { None };
         let mut worker=env_flag_on("LMEMORY_SHARED_WORKER",false)
             .then(||shared::Worker::start(cfg.default_vault.as_deref()));
         let (stdin, mut stdout) = (io::stdin(), io::stdout());
         for line in stdin.lock().lines().map_while(Result::ok) {
             let tr = line.trim(); if tr.is_empty() { continue; }
+            if worker.is_some() {
+                *cfg.ctx.lock().unwrap_or_else(|e|e.into_inner())=SessionCtx::default();
+            }
             let reply = match serde_json::from_str::<Value>(tr) {
                 Ok(v @ (Value::Object(_) | Value::Array(_))) => worker.as_mut()
                     .and_then(|w| w.control(&v))
@@ -996,14 +1119,56 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     if !matches!(host_str.as_str(), "127.0.0.1" | "::1" | "localhost") && cfg.users_file.is_none()
         && !(cfg.shared_token.is_some() || (!cfg.banks.is_empty() && cfg.banks.keys().all(|b| cfg.bank_tokens.contains_key(b))))
     {
-        eprintln!("refusing to listen on {host_str}: token authentication is required on non-loopback interfaces"); return 2;
+        let missing = cfg.banks.keys().filter(|k| !cfg.bank_tokens.contains_key(*k)).map(String::as_str).collect::<Vec<_>>();
+        let scope = if missing.is_empty() {String::new()} else {format!(" for the vaults {}", missing.join(", "))};
+        eprintln!("refusing to listen on {host_str}: token authentication is required{scope} on non-loopback interfaces"); return 2;
     }
-    let warm = |name: &str, p: &Path| if p.is_dir() {
-        let t0 = Instant::now();
-        if let Ok(mut c) = index::connect(&index::cache_path(p)) { let _ = index::refresh(p, &mut c, false); }
-        eprintln!("index ready{} in {:.2} s", if name.is_empty() { String::new() } else { format!(" for {name}") }, t0.elapsed().as_secs_f64());
+    // In a container the HTTP process can be PID 1. Finish the current RPC
+    // on shutdown and stop accepting work even when no clients are connected.
+    #[cfg(target_os = "linux")]
+    let stopping = {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STOP: AtomicBool = AtomicBool::new(false);
+        extern "C" fn request_stop(_: libc::c_int) {
+            STOP.store(true, Ordering::Relaxed);
+        }
+        // SAFETY: the handler has static lifetime and only sets a lock-free flag.
+        // The CLI runs a single foreground HTTP server for the process lifetime.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = request_stop as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        if unsafe { libc::sigemptyset(&mut action.sa_mask) } != 0 {
+            eprintln!("failed to initialize shutdown mask: {}", io::Error::last_os_error());
+            return 1;
+        }
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+                eprintln!("failed to handle signal {signal}: {}", io::Error::last_os_error());
+                return 1;
+            }
+        }
+        || STOP.load(Ordering::Relaxed)
     };
-    if cfg.banks.is_empty() { if let Some(ref v) = cfg.default_vault { warm("", v); } } else { for (bn, bp) in &cfg.banks { warm(bn, bp); } }
+
+    let warm = |name: &str, p: &Path| {
+        #[cfg(target_os = "linux")]
+        if stopping() { return true; }
+        if !p.is_dir() { return true; }
+        let t0 = Instant::now();
+        if let Err(error) = index::connect(&index::cache_path(p)).and_then(|mut c|index::refresh(p,&mut c,false)) {
+            eprintln!("initial index refresh failed for {name}: {error}");
+            return false;
+        }
+        let label = if name.is_empty() {"default"} else {name};
+        cfg.metrics.builds.lock().unwrap_or_else(|e|e.into_inner()).insert(label.into(),t0.elapsed().as_secs_f64());
+        eprintln!("index ready{} in {:.2} s", if name.is_empty() { String::new() } else { format!(" for {name}") }, t0.elapsed().as_secs_f64());
+        true
+    };
+    let ready=if cfg.banks.is_empty() {cfg.default_vault.as_deref().is_some_and(|v|warm("",v))}
+        else {cfg.banks.iter().all(|(name,bank)|warm(name,bank))};
+    if !ready {return 1;}
+    #[cfg(target_os = "linux")]
+    if stopping() { return 0; }
     let bind_h = if host_str == "localhost" { "127.0.0.1" } else { host_str.as_str() };
     let server = match Server::http((bind_h, port_u16)) { Ok(s) => s, Err(e) => { eprintln!("failed to bind {bind_h}:{port_u16}: {e}"); return 1; } };
     let actual_port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(port_u16);
@@ -1018,7 +1183,28 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     // Never use the session id for authorization or carry stdio delta state over HTTP.
     let mut sessions = HashMap::<(String, String, String), (String, bool, Instant)>::new();
     let mut sequence = 0u64;
-    for mut req in server.incoming_requests() {
+    loop {
+        #[cfg(target_os = "linux")]
+        let next = {
+            if stopping() { return 0; }
+            server.recv_timeout(Duration::from_millis(250))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let next = server.recv().map(Some);
+        let mut req = match next {
+            Ok(Some(request)) => request,
+            Ok(None) => continue,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                eprintln!("HTTP receive failed: {err}");
+                return 1;
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if stopping() {
+            let _ = req.respond(Response::empty(StatusCode(503)));
+            return 0;
+        }
         let (t_req, method) = (Instant::now(), req.method().clone());
         let raw_u = req.url().to_string();
         let pp = raw_u.split('?').next().unwrap_or("/").trim_end_matches('/');
@@ -1049,7 +1235,7 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             if has_auth && !bearer.as_deref().is_some_and(|t| cfg.shared_token.as_deref() == Some(t) || match_user_token(&uvec, t).is_some() || cfg.bank_tokens.values().any(|b| b == t)) {
                 let _ = req.respond(json_http_resp(401, &json!({"error": "missing or wrong bearer token"}), &[("WWW-Authenticate", "Bearer")])); continue;
             }
-            let mut r = Response::from_string(cfg.metrics.render_prometheus()).with_status_code(StatusCode(200));
+            let mut r = Response::from_string(cfg.metrics.render_prometheus(!cfg.banks.is_empty())).with_status_code(StatusCode(200));
             if let Ok(h) = Header::from_bytes("Content-Type", "text/plain; version=0.0.4") { r = r.with_header(h); }
             let _ = req.respond(r); continue;
         }
@@ -1153,7 +1339,6 @@ pub fn cli_mcp(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         if !bname.is_empty() { acc["bank"] = json!(bname); }
         eprintln!("{acc}");
     }
-    0
 }
 
 #[cfg(test)]
@@ -1173,19 +1358,54 @@ mod tests {
     fn compact_schema_budget_within_1500_all_combinations() {
         let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut _env = crate::tests::TestEnvGuard::new();
-        for exp_flag in ["1", "0"] {
+        _env.set("LMEMORY_SKILLS", "1");
+        _env.remove("LMEMORY_NO_QUERY_LOG");
+        _env.remove("ZEROGROK_CHILD_RUN");
+        for (exp_flag, no_capture) in [("1", "1"), ("1", "0"), ("0", "1"), ("0", "0")] {
+            _env.set("LMEMORY_NO_CAPTURE", no_capture);
             _env.set("LMEMORY_EXPERIENCE", exp_flag);
             for may_write in [false, true] {
                 for has_skills in [false, true] {
                     for is_http in [false, true] {
                         for topics_on in [false, true] {
                             let (cb, fb) = compact_schema_budget_check(may_write, has_skills, is_http, topics_on);
-                            let cfg = ServerConfig { default_vault: None, banks: BTreeMap::new(), bank_tokens: BTreeMap::new(), shared_token: None, users_file: None, allow_origins: Vec::new(), label: String::new(), is_http, allow_write: may_write, compact_receipts: true, full_schema: false, refresh_every_secs: 2, metrics: Metrics::new(), ctx: Mutex::new(SessionCtx::default()), conns: Mutex::new(HashMap::new()) };
+                            let mut cfg = ServerConfig { default_vault: None, banks: BTreeMap::new(), bank_tokens: BTreeMap::new(), shared_token: None, users_file: None, allow_origins: Vec::new(), label: String::new(), is_http, allow_write: may_write, compact_receipts: true, full_schema: false, refresh_every_secs: 2, metrics: Metrics::new(), ctx: Mutex::new(SessionCtx::default()), conns: Mutex::new(HashMap::new()) };
                             let tools = build_tools_list(&cfg, may_write, false, topics_on, has_skills);
                             let sb = build_instructions(&cfg, may_write, has_skills).len() + spaced_json_len(&Value::Array(tools));
                             if !is_http && !topics_on {
                                 assert!(cb <= 1500, "compact stdio wire schema exceeded 1500B ({cb}) for exp={exp_flag}, write={may_write}, skills={has_skills}");
                                 assert!(sb <= 1500, "compact stdio spaced schema exceeded 1500B ({sb}) for exp={exp_flag}, write={may_write}, skills={has_skills}");
+                            }
+                            if !is_http && !topics_on {
+                                let tmp_zh = env::temp_dir().join(format!("lmemory-cat-zh-{}", std::process::id()));
+                                let tmp_en = env::temp_dir().join(format!("lmemory-cat-en-{}", std::process::id()));
+                                let _ = fs::create_dir_all(&tmp_zh);
+                                let _ = fs::create_dir_all(&tmp_en);
+                                let _ = fs::write(tmp_zh.join("lmemory-zones.psv"), "@lang|zh\n");
+                                let _ = fs::write(tmp_en.join("lmemory-zones.psv"), "@lang|en\n");
+                                for (lang_code, vdir) in [("zh", &tmp_zh), ("en", &tmp_en)] {
+                                    cfg.default_vault = Some(vdir.clone());
+                                    let local = build_tools_list(&cfg, may_write, false, topics_on, has_skills);
+                                    let inst = build_instructions(&cfg, may_write, has_skills);
+                                    let desc = local[0]["description"].as_str().unwrap_or_default();
+                                    assert!(desc.contains("route=search"), "lang={lang_code} desc={desc}");
+                                    assert!(desc.contains("project=/abs/path") || desc.contains("project绝对路径") || desc.contains("project=full path"), "lang={lang_code} desc={desc}");
+                                    if advertises_reflection(&cfg, may_write) {
+                                        let want = if lang_code == "zh" { "先查 route=search project=/abs/path" } else { "Use route=search project=/abs/path" };
+                                        assert_eq!(desc, want);
+                                    }
+                                    assert!(local[0]["inputSchema"]["properties"].get("question").is_none(), "compact schema must omit question alias");
+                                    assert!(inst.contains("direct|related|none") && inst.contains("lmemory_ask"));
+                                    for field in ["query", "project"] {
+                                        assert!(desc.contains(field) || inst.contains(field));
+                                    }
+                                    // Also allow for clients escaping CJK descriptions to JSON \uXXXX.
+                                    let extra = desc.chars().filter(|c| !c.is_ascii()).count() * 3;
+                                    let size = inst.len() + spaced_json_len(&Value::Array(local)) + extra;
+                                    assert!(size <= 1500, "local catalog exceeded budget ({size}) lang={lang_code} exp={exp_flag} nc={no_capture} write={may_write} skills={has_skills}");
+                                }
+                                let _ = fs::remove_dir_all(&tmp_zh);
+                                let _ = fs::remove_dir_all(&tmp_en);
                             }
                             assert!(fb > cb);
                         }

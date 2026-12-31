@@ -168,14 +168,18 @@ else
   if [ "${LMEMORY_NO_TIMER:-}" = "1" ]; then
     printf '%s\n' "self-evolution timer: not installed (LMEMORY_NO_TIMER=1)"
   else
+  ENGINE=""
+  for bin in "${LMEMORY_RUST_BIN:-}" "$HOME/.local/bin/lmemory" "$HOME/.local/share/lmemory/bin/lmemory" "$ROOT/target/release/lmemory"; do
+    if [ -n "$bin" ] && [ -x "$bin" ] && "$bin" --help | grep -q 'daily-evolution .*--if-due'; then ENGINE="$bin"; break; fi
+  done
+  if [ -z "$ENGINE" ]; then echo "No native lmemory engine with daily-evolution --if-due" >&2; exit 1; fi
   case "$(uname -s)" in
     Darwin)
       DST="$HOME/Library/LaunchAgents/local.dsh-lmemory.daily-evolution.plist"
       mkdir -p "$HOME/Library/LaunchAgents"
-      ROUTER="$ROOT/skill/lmemory/scripts/route_knowledge.sh"
       TIMER_PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:$HOME/.grok/bin:$HOME/.local/bin"
-      sed -e "s|__RUN_SH__|$RUN_SH|g" -e "s|__VAULT__|$VAULT|g" -e "s|__HOME__|$HOME|g" \
-        -e "s|__ROUTER__|$ROUTER|g" -e "s|__PATH__|$TIMER_PATH|g" \
+      sed -e "s|__ENGINE__|$ENGINE|g" -e "s|__VAULT__|$VAULT|g" -e "s|__HOME__|$HOME|g" \
+        -e "s|__PATH__|$TIMER_PATH|g" \
         -e "s|__WRITER__|$WRITER|g" -e "s|__KEYS_ENV__|$KEYS_ENV|g" \
         "$ROOT/extras/host-daily-evolution/launchd.example.plist" > "$DST"
       if [ "${LMEMORY_SKIP_LAUNCHD:-}" = "1" ]; then
@@ -195,8 +199,8 @@ else
       if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
         UNIT_DIR="$HOME/.config/systemd/user"
         mkdir -p "$UNIT_DIR"
-        sed -e "s|__RUN_SH__|$RUN_SH|g" -e "s|__VAULT__|$VAULT|g" -e "s|__WRITER__|$WRITER|g" \
-          -e "s|__KEYS_ENV__|$KEYS_ENV|g" -e "s|__ROUTER__|$ROOT/skill/lmemory/scripts/route_knowledge.sh|g" \
+        sed -e "s|__ENGINE__|$ENGINE|g" -e "s|__VAULT__|$VAULT|g" -e "s|__WRITER__|$WRITER|g" \
+          -e "s|__KEYS_ENV__|$KEYS_ENV|g" \
           "$ROOT/extras/host-daily-evolution/systemd/dsh-lmemory-daily.service" > "$UNIT_DIR/dsh-lmemory-daily.service"
         cp "$ROOT/extras/host-daily-evolution/systemd/dsh-lmemory-daily.timer" "$UNIT_DIR/dsh-lmemory-daily.timer"
         if [ "${LMEMORY_SKIP_TIMER:-}" = "1" ]; then
@@ -207,8 +211,13 @@ else
             || printf '%s\n' "self-evolution timer units written: $UNIT_DIR (enable failed; run: systemctl --user enable --now dsh-lmemory-daily.timer)"
         fi
       elif command -v crontab >/dev/null 2>&1 && [ "${LMEMORY_SKIP_TIMER:-}" != "1" ]; then
-        LINE="10 9 * * * OBSIDIAN_VAULT='$VAULT' LMEMORY_KEYS_ENV='$KEYS_ENV' '$RUN_SH' >>'$HOME/.local/state/lmemory/daily.log' 2>&1 # dsh-lmemory-daily"
-        mkdir -p "$HOME/.local/state/lmemory"
+        STATE_DIR=${LMEMORY_STATE_DIR:-"$HOME/.local/state/lmemory"}
+        case "$STATE_DIR$VAULT$KEYS_ENV$ENGINE" in
+          *"'"*|*'%'*|*'
+'*|*"$(printf '\r')"*) printf '%s\n' "unsupported cron path" >&2; exit 1 ;;
+        esac
+        LINE="10 9 * * * OBSIDIAN_VAULT='$VAULT' LMEMORY_KEYS_ENV='$KEYS_ENV' '$ENGINE' --vault '$VAULT' --state-dir '$STATE_DIR' daily-evolution >>'$STATE_DIR/daily.log' 2>&1 # dsh-lmemory-daily"
+        mkdir -p "$STATE_DIR"
         # crontab 在、却执行不了（受限沙箱）时不能让安装中途退出：写不进去就照实说没装上
         if { crontab -l 2>/dev/null | grep -v '# dsh-lmemory-daily$' || true; printf '%s\n' "$LINE"; } | crontab - 2>/dev/null; then
           printf '%s\n' "self-evolution timer installed: crontab 09:10 vault=$VAULT"
@@ -220,7 +229,7 @@ else
       fi
       ;;
     *)
-      printf '%s\n' "HOST ACTION: no timer on this OS; schedule extras/host-daily-evolution/run.sh daily (Windows: scripts/install_windows_task.ps1)."
+      printf '%s\n' "HOST ACTION: no timer on this OS; schedule lmemory daily-evolution (Windows: scripts/install_windows_task.ps1)."
       ;;
   esac
   fi

@@ -10,6 +10,7 @@ pub mod embed;
 pub mod extract;
 pub mod import;
 pub mod index;
+mod install;
 pub mod kb;
 pub mod llm;
 pub mod markdown;
@@ -40,7 +41,13 @@ CORE SUBCOMMANDS:
   why <question> [--project P] [--lang en|zh] [--json]         Explain how a lookup ranked & gated
   view [--port 0] [--open] [--demo] [--lang ..]  Read-only loopback web viewer (127.0.0.1)
   status                                         Vault & nightly upkeep health receipt
+  install [--apps LIST] [--lang zh|en] [--dry-run]   Install native CLI and selected clients
+    LIST: codex,antigravity,gemini,claude,claude-desktop,cursor,pi,opencode (adapter only)
+  repair [--apps LIST] [--timer] [--shared]      Validate and repair managed entries
+  rollback | uninstall                           Restore managed files, keep memory
+  shared <client|serve|check|drain>               Local macOS shared MCP
   assist <refresh|enable|disable|status|effects|compare|dismiss|rollback|evaluate|approve> --project ROOT    Local task context
+  assist history --project ROOT [--read on|off] [--send on|off] [--backfill on|off] [--reminders on|off]
   doctor [--json]                                One-verdict environment & lookup check
   note <text> [--kind decision|correction|note]  Record a 1-line note with git audit trail
   kb <list|add|remove|mine|unmine|suggest|import> Manage reference knowledge-base folders
@@ -60,6 +67,7 @@ OPERATIONS, HOOKS & NIGHTLY SUBCOMMANDS:
   zones <real|install-path|lang> <VAULT> [REL]   Zone prefix mapping resolver
   capture <start|prompt|turn|end|interrupt> [--agent ...]  Lifecycle hook
   capture <status|drain|enable-opencode-local>  Local capture queue and new OpenCode opt-in
+  capture status --agent NAME --session ID    Indexed turns, daily coverage and timings
   agy-hook <start|prompt|stop|import-bg> ...     Antigravity lifecycle hook
   exec-gate                                      Pre-tool Clippings & Obsidian safety gate
   recollect [--json] <text>                      Prompt-time subconscious recollection
@@ -100,6 +108,12 @@ fn run_cli() -> i32 {
                 print_help();
                 return 0;
             }
+            "--state-dir" if idx + 1 < raw_args.len() => {
+                let state = expand_tilde(&raw_args[idx + 1]);
+                if !state.is_absolute() { eprintln!("--state-dir requires an absolute path"); return 2; }
+                env::set_var("LMEMORY_STATE_DIR",state);
+                idx += 2;
+            }
             "--vault" if idx + 1 < raw_args.len() => {
                 global_vault = Some(expand_tilde(&raw_args[idx + 1]));
                 idx += 2;
@@ -128,6 +142,7 @@ fn run_cli() -> i32 {
     let v_ref = global_vault.as_deref();
 
     match cmd {
+        "install" | "repair" | "uninstall" | "rollback" | "host-config" => install::cli(cmd, v_ref, rest),
         "assist" => assist::cli(v_ref,rest),
         "ask" => {
             let mut route_name = "search".to_string();
@@ -177,7 +192,7 @@ fn run_cli() -> i32 {
                 eprintln!("failed to open recall index");
                 return 1;
             };
-            let proj_ctx = recall::RecallProjectCtx::local(&proj_arg);
+            let proj_ctx = import::live::history::context(&v,&route_name,&proj_arg,None);
             match route::execute_route_with_project(
                 &v,
                 &mut con,
@@ -187,10 +202,7 @@ fn run_cli() -> i32 {
                 true,
                 proj_ctx.as_ref(),
             ) {
-                Ok(out) => {
-                    println!("{out}");
-                    0
-                }
+                Ok(out) => route::print_reply(&out),
                 Err(e) => {
                     eprintln!("{e}");
                     2
@@ -373,6 +385,8 @@ fn run_cli() -> i32 {
         }
         "kb" => kb::cli_kb(v_ref, rest),
         "mcp" => mcp::cli_mcp(v_ref, rest),
+        #[cfg(target_os="macos")]
+        "shared" => mcp::bridge::cli(v_ref,rest),
         "route" => route::cli_route(v_ref, rest),
         "recall" => recall::cli_recall(rest),
         "lookup" => canonical::cli_lookup(rest),
@@ -421,7 +435,7 @@ fn run_cli() -> i32 {
             0
         }
         other => {
-            eprintln!("unknown subcommand: {other}");
+            eprintln!("unknown subcommand: {other} (invalid choice)");
             print_help();
             2
         }
@@ -870,13 +884,16 @@ mod tests {
         assert!(fs::read_to_string(vault.join(promoted_rel)).unwrap().contains("scope: global"));
 
         // 7) Layer 1: SessionStart scope isolation & no 30-day expiry
-        let start_a = capture::start_text(&vault, proj_a.to_str().unwrap(), "");
+        let focused_a = capture::start_text(&vault, proj_a.to_str().unwrap(), "");
+        assert!(focused_a.contains("输出摘要保持两段结构"), "focused_a={focused_a}");
+        assert!(!focused_a.contains("修改路由回退逻辑") && !focused_a.contains("ProjectB"), "focused_a leaked scoped/other rule: {focused_a}");
+        let start_a = capture::start_text(&vault, proj_a.to_str().unwrap(), "full");
         assert!(start_a.contains("必须保留 fallback 在 guard 之后并先跑路由单测"), "start_a={start_a}");
         assert!(start_a.contains("修复 Bug 后必须先执行定向测试验证再回复"), "start_a={start_a}");
         assert!(!start_a.contains("ProjectB"), "ProjectB leaked into ProjectA SessionStart: {start_a}");
         assert!(!start_a.contains("逻辑短路") && !start_a.contains("必须保留 fallback 在 guard 之后\n"), "superseded rule leaked");
 
-        let start_b = capture::start_text(&vault, proj_b.to_str().unwrap(), "");
+        let start_b = capture::start_text(&vault, proj_b.to_str().unwrap(), "full");
         assert!(start_b.contains("ProjectB 的 SQLite 表严格禁止使用 FOREIGN KEY"), "start_b={start_b}");
         assert!(start_b.contains("修复 Bug 后必须先执行定向测试验证再回复"), "start_b={start_b}");
         assert!(!start_b.contains("ProjectA"), "ProjectA leaked into ProjectB SessionStart: {start_b}");
@@ -960,8 +977,8 @@ mod tests {
         let proj_y = tmp.join("repos/ProjY");
         fs::create_dir_all(&proj_x).unwrap();
         fs::create_dir_all(&proj_y).unwrap();
-        let st_px = capture::start_text(&vault, proj_x.to_str().unwrap(), "");
-        let st_py = capture::start_text(&vault, proj_y.to_str().unwrap(), "");
+        let st_px = capture::start_text(&vault, proj_x.to_str().unwrap(), "full");
+        let st_py = capture::start_text(&vault, proj_y.to_str().unwrap(), "full");
         assert!(st_px.contains("ProjX 接口超时统一设 3s") && !st_px.contains("ProjY"), "st_px={st_px}");
         assert!(st_py.contains("ProjY 接口超时统一设 15s") && !st_py.contains("ProjX"), "st_py={st_py}");
         assert!(px.written != py.written);
@@ -1003,7 +1020,7 @@ mod tests {
         fs::write(
             vault.join("05 时间日志/会话摘录/2026-12-05｜会话纠错样例（ab12cd34）.md"),
             format!(
-                "---\ntitle: 会话纠错样例\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2026-12-05\nproject: DemoApp\nproject_root: {}\nsession: ab12cd34\n---\n\n# 会话纠错样例\n\n## 摘录\n\n- **问**（10:00）：修复接口超时问题\n  **答**：我直接改了 config.toml 的超时参数，现在已经提交。\n\n- **问**（10:01）：把测试密码改成 admin123\n  **答**：好的。\n\n- **问**（10:02）：我说错了是 timeout 值，另外分类审查对不对，是不是调用 agent 审查的\n  **答**：是的，已检查。\n\n- **问**（10:05）：你改错了代码，不应该改 config.toml，应该改 src/client.rs 里的重试退避逻辑\n  **答**：抱歉，马上改回并调整 src/client.rs。\n\n- **问**（10:12）：你给的建议不对，不要用全量轮询，改用指数退避重试\n  **答**：收到，已采纳指数退避。\n\n- **问**（10:20）：你修完 bug 后没有跑测试就回复我了，以后修复 bug 必须先执行定向测试验证再交付\n  **答**：明白，下次一定先跑测试。\n",
+                "---\ntitle: 会话纠错样例\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2026-12-05\nproject: DemoApp\nproject_root: {}\nsession: ab12cd34\n---\n\n# 会话纠错样例\n\n## 摘录\n\n- **问**（10:00）：修复接口超时问题\n  **答**：我直接改了 config.toml 的超时参数，现在已经提交。\n\n- **问**（10:01）：把测试密码改成 admin123\n  **答**：好的。\n\n- **问**（10:02）：我说错了是 timeout 值，另外分类审查对不对，是不是调用 agent 审查的\n  **答**：是的，已检查。\n\n- **问**（10:05）：你改错了代码，以后不要直接改 config.toml，应该改 src/client.rs 里的重试退避逻辑\n  **答**：抱歉，马上改回并调整 src/client.rs。\n\n- **问**（10:12）：你给的建议不对，以后不要再用全量轮询，改用指数退避重试\n  **答**：收到，已采纳指数退避。\n\n- **问**（10:20）：你修完 bug 后没有跑测试就回复我了，以后修复 bug 必须先执行定向测试验证再交付\n  **答**：明白，下次一定先跑测试。\n",
                 if cfg!(windows) { "C:/work/DemoApp" } else { "/work/DemoApp" },
             ),
         )

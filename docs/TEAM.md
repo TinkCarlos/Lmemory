@@ -31,7 +31,7 @@ writes to it. A page that replaces another marks the old one `status: superseded
 server stops citing the old one on the next question.
 
 What does not go in: anything a person would not show the whole team. Each person's session capture
-(`import_sessions.py`, the hooks) writes to their personal vault only.
+(`lmemory import` and the hooks) writes to their personal vault only.
 
 ## 2. The server
 
@@ -40,7 +40,7 @@ On any machine the team can reach (a small VM is plenty; see the numbers below):
 ```bash
 git clone git@github.com:your-org/team-vault.git /srv/team-vault
 openssl rand -hex 24 > /etc/lmemory/token && chmod 600 /etc/lmemory/token
-python3 skill/lmemory/scripts/mcp_server.py --http 0.0.0.0:8787 \
+lmemory mcp --http 0.0.0.0:8787 \
   --vault /srv/team-vault --label team --token-file /etc/lmemory/token
 ```
 
@@ -82,7 +82,7 @@ To change the token, write a new one to the file and restart the server.
 customer, each at its own URL and, if you like, with its own token.
 
 ```bash
-python3 skill/lmemory/scripts/mcp_server.py --http 0.0.0.0:8787 \
+lmemory mcp --http 0.0.0.0:8787 \
   --bank team=/srv/team-vault --bank-token team=/etc/lmemory/team.token \
   --bank ops=/srv/ops-vault   --bank-token ops=/etc/lmemory/ops.token
 # → https://lmemory.your-team.example/mcp/team and …/mcp/ops
@@ -93,27 +93,28 @@ name on every receipt (`vault_label: ops`). A token opens only its own bank; a b
 `--token-file`, and the server refuses to start off loopback while any bank has neither. With banks there is no bare
 `/mcp`. `GET /healthz` lists each bank and whether its folder is there.
 
-**Monitoring.** `GET /metrics` is Prometheus text: `lmemory_tool_calls_total{vault,tool,outcome}`,
-`lmemory_refusals_total{vault}` (answers that were `recall: none`), `lmemory_request_seconds` (a histogram per vault),
-`lmemory_index_build_seconds{vault}`, `lmemory_lookup_workers{vault}` (resident lookup processes) and
-`lmemory_uptime_seconds`. It holds counts only, never a question; when the
-server has tokens, it takes any of them (`authorization: {credentials_file: …}` in the Prometheus scrape config).
+**Monitoring.** `GET /metrics` exposes call and refusal counts, index build times,
+request count and cumulative duration, uptime and correction conflicts. Use a valid bearer
+token when the server requires authentication. An HTTP 200 response at `/healthz` checks
+liveness. Also issue an authenticated `lmemory_ask` for every bank and verify that other
+tokens cannot open it. A failed index warm-up prevents the server from accepting traffic.
 
-**Resident lookups.** Each bank keeps up to 4 lookup processes (`--workers N`; started as callers arrive, so an
-idle bank holds one), and each re-checks its vault's files at most every 2 seconds (`--refresh-every`). A note written
-through the server makes the next lookup re-check at once. A lookup that hangs for 120 s is cut off and its process
-replaced; a process that dies is replaced on the next call (that call runs the old way, one process). `--workers 0`
-is the old way for every call.
+The Rust server retains a separate SQLite connection and vector cache for each bank.
+`--refresh-every` controls the refresh interval for large banks. Small banks are checked
+on every request. A write invalidates that bank's cache. The historical `--workers`
+switch has no effect on the native server.
 
-**Compose, Kubernetes, systemd.** [`deploy/docker-compose.yml`](../deploy/docker-compose.yml) runs the server with
-two banks, read-only and as user 10001, next to a small container that pulls each vault every five minutes.
-[`deploy/kubernetes/lmemory.yaml`](../deploy/kubernetes/lmemory.yaml) is the same as a Deployment (an init container
-clones each vault, a sidecar pulls it, tokens and the deploy key from Secrets, read-only root filesystem, `/healthz`
-probes, Prometheus annotations) and a Service. [`deploy/systemd/lmemory.service`](../deploy/systemd/lmemory.service)
-runs it on a Linux host with the vaults on disk, as its own user with `ProtectSystem=strict` and the vaults read-only.
-The Compose file is checked with `docker compose config`; the Kubernetes manifest and the unit are checked by
-`tests/test_deploy.py` (shape, probes, read-only mounts, and that every flag they pass exists), not yet applied to a
-cluster or a systemd host by us. The multi-bank server itself is tested in `tests/test_mcp_banks.py`.
+**Deployment.** [Compose](../deploy/docker-compose.yml) starts the server with two
+read-only banks, UID 10001 and private cache and state under `/tmp/lmemory`. Enable the
+optional Git helper with `docker compose --profile git-sync up -d` only when needed.
+The [Kubernetes manifest](../deploy/kubernetes/lmemory.yaml) includes separate Git
+init and update containers. Adapt their repositories and secrets or supply existing
+volumes. The Lmemory container runs only the native MCP server. The [systemd
+unit](../deploy/systemd/lmemory.service) expects the executable at `/usr/local/bin/lmemory`
+and runs with its own identity. The runtime image contains the native binary, its
+libraries and system data. Keep the optional Git tools outside this container.
+Check the serving port from inside the running container with
+`docker exec lmemory-team /usr/local/bin/lmemory mcp --healthcheck`.
 
 | Running it | What Lmemory does |
 |---|---|
@@ -122,9 +123,9 @@ cluster or a systemd host by us. The multi-bank server itself is tested in `test
 | Access | a token per person or agent (`--users`: only hashes kept, `read` or `write`, which banks), or one shared token per bank or server; constant-time compare; loopback only without one; origin check |
 | Attribution | every write names its person on the page, in the change ledger, in a journal (`lmemory_changes`) and as the git author; two corrections of one thing: the later holds, the earlier is kept and named ([§2c](#2c-one-token-per-person-who-changed-what-and-conflicting-corrections)) |
 | Monitoring | `/metrics` (Prometheus), `/healthz`, one JSON access-log line per request with a hash of the question |
-| Deployment | `python3 mcp_server.py --http`, a locally built Docker image (non-root, read-only vault), Compose, Kubernetes, systemd |
+| Deployment | `lmemory mcp --http`, a locally built Docker image (non-root, read-only vault), Compose, Kubernetes, systemd |
 | Scale | over HTTP, 10,000 pages: 13 ms per lookup (median), 301 answers/s with 32 callers; 50,000: 54 ms, 75/s ([§4](#4-how-big-it-can-get)); ten people reading and writing at once: [§5](#5-ten-people-at-once) |
-| Backups | the git remote, and `backup.py` for an encrypted nightly copy of a personal vault |
+| Backups | the git remote, and `lmemory backup` for an encrypted nightly copy of a personal vault |
 | Not offered | a hosted service, SSO, per-page permissions inside one bank (a token is read or write for the whole bank: give each group its own bank), more than one server writing one vault |
 
 ## 2c. One token per person, who changed what, and conflicting corrections
@@ -133,18 +134,17 @@ cluster or a systemd host by us. The multi-bank server itself is tested in `test
 the token goes to a new file (mode 600) for you to hand over:
 
 ```bash
-python3 skill/lmemory/scripts/team.py add-user --users /etc/lmemory/users alice --token-out alice.token
-python3 skill/lmemory/scripts/team.py add-user --users /etc/lmemory/users ci-bot --role read --banks team --token-out ci.token
-python3 skill/lmemory/scripts/mcp_server.py --http 0.0.0.0:8787 --vault /srv/team-vault --label team \
+lmemory team add-user --users /etc/lmemory/users alice --token-out alice.token
+lmemory team add-user --users /etc/lmemory/users ci-bot --role read --banks team --token-out ci.token
+lmemory mcp --http 0.0.0.0:8787 --vault /srv/team-vault --label team \
   --users /etc/lmemory/users --allow-write
-python3 skill/lmemory/scripts/team.py remove-user --users /etc/lmemory/users alice   # her token stops at once
+lmemory team remove-user --users /etc/lmemory/users alice   # her token stops at once
 ```
 
 In Docker, mount the file read-only too (`-v /etc/lmemory/users:/run/secrets/lmemory_users:ro`) and end the `docker
 run` line with `--label team --users /run/secrets/lmemory_users` (plus `--allow-write` and a read-write vault mount,
 not `:ro`, for a server that writes). The image's entry point still reads the shared token at
-`/run/secrets/lmemory_token`, which keeps working beside the personal ones. (Personal tokens were tested with the
-Python server; not yet inside the image.)
+`/run/secrets/lmemory_token`, which keeps working beside the personal ones. Use a separate, writable deployment for team changes that need Git.
 
 One line per person: `name|sha256:<hex>|write or read|* or bank names`. The server re-reads the file when it changes,
 so adding or removing someone needs no restart. A `read` token is not offered the write tools and is refused if it
@@ -164,7 +164,7 @@ name.
 | git | the commit's author is the person (`alice <alice@lmemory.invalid>`; the committer stays `lmemory-capture`), tagged `[lmemory-run <id>]` |
 
 "Who changed this page, and when": the `lmemory_changes` tool (by page, by person, or by words of the note; read-only,
-offered on a team server that has a users file or allows writes), `team.py changes --vault /srv/team-vault --page
+offered on a team server that has a users file or allows writes), `lmemory team changes --vault /srv/team-vault --page
 "01 项目/数据库选型.md"`, or `git log`.
 
 **One writer at a time.** Writes to one memory run one after another, in the order they reach the server: a lock in
@@ -223,6 +223,8 @@ calling `lmemory_ask` through `--transport http` with a bearer header. **Not yet
 timed out before the first call), and other remote-MCP apps.
 
 ## 4. How big it can get
+
+The following load measurements describe earlier releases. Repeat the load test on the native deployment before sizing a service.
 
 Measured on synthetic vaults (the template plus N generated pages) on an Apple M2 laptop with 8 GB of memory, the
 server and its callers on the same machine.
@@ -355,11 +357,11 @@ asks it over MCP. It is self-hosted: there is no Lmemory cloud.
 
 | | |
 |---|---|
-| **Deploy** | `mcp_server.py --http` (standard-library Python, no packages), the Docker image `lmemory:local`, [Compose](../deploy/docker-compose.yml) (two memories and a git-pull sidecar), a [Kubernetes manifest](../deploy/kubernetes/lmemory.yaml), a hardened [systemd unit](../deploy/systemd/lmemory.service) |
+| **Deploy** | `lmemory mcp --http`, the Docker image `lmemory:local`, [Compose](../deploy/docker-compose.yml) (two banks and optional Git sync), a [Kubernetes manifest](../deploy/kubernetes/lmemory.yaml), a hardened [systemd unit](../deploy/systemd/lmemory.service) |
 | **Isolation** | several memories ("banks") on one server, each at `/mcp/NAME` with its own index, its own label on every answer and its own token; one bank's lookups never read another's folder |
 | **Auth** | a token per person or agent (`--users`: only hashes kept, read or write, limited to some memories if you like), or one shared token per memory, or both; the server refuses to listen beyond this machine while any memory has none; browser Origins allow-listed; the access log keeps a hash of each question and the person's name, never the text or a token |
 | **Attribution** | every write names who made it: on the page, in the change ledger, in a journal (`lmemory_changes`: who changed this, and when) and as the git author; two people correcting one thing in opposite ways: the later holds, the earlier is kept as superseded and named in the reply |
-| **Speed** | below, measured; 4 resident lookup processes per memory (`--workers`), so a lookup does not start Python |
+| **Lookup** | Native MCP keeps database connections and vector caches per bank. The tables below are historical measurements. |
 | **Freshness** | files re-checked at most every 2 s (`--refresh-every`); a note written through the server is found by the very next lookup; Compose and Kubernetes pull each repository every 5 minutes |
 | **Monitoring** | `GET /healthz`; Prometheus `GET /metrics`: calls by memory, tool and outcome, refusals, a latency histogram, index build time, lookup processes |
 | **Writes** | read-only by default; `--allow-write` offers `lmemory_note` and `lmemory_correct`: one write at a time, one git commit each, listed in the change ledger; a `read` token is not offered them |

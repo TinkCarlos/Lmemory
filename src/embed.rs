@@ -379,6 +379,12 @@ pub fn embed_query(text: &str) -> Option<Vec<f32>> {
     })
 }
 
+/// Reuse only a query already encoded locally. Never start inference for continuity.
+pub(crate) fn cached_local_question(text: &str) -> Option<Vec<f32>> {
+    if model_tag() != DEFAULT_MODEL_ID { return None; }
+    cached_query(&format!("local:{DEFAULT_MODEL_ID}"), &format!("query: {}", text.trim()), || None)
+}
+
 /// Suppress the generic question direction when ranking multilingual E5 candidates.
 /// Keep the original unit query for absolute similarity and refusal thresholds.
 pub(crate) fn focused_query(query: &[f32]) -> Option<Vec<f32>> {
@@ -391,10 +397,20 @@ pub(crate) fn focused_query(query: &[f32]) -> Option<Vec<f32>> {
 }
 
 pub fn embed_passages(texts: &[String]) -> Option<Vec<Vec<u8>>> {
+    embed_batch(texts, false)
+}
+
+// Symmetric question matching uses the same E5 prefix as embed_query, never the remote client.
+pub(crate) fn embed_local_asks(texts: &[String]) -> Option<Vec<Vec<u8>>> {
+    embed_batch(texts, true)
+}
+
+fn embed_batch(texts: &[String], asks: bool) -> Option<Vec<Vec<u8>>> {
     if texts.is_empty() {
         return Some(Vec::new());
     }
     let remote = remote_embedding_configured();
+    if asks && remote { return None; }
     let clipped: Vec<String> = texts.iter().map(|t| {
         if remote { crate::redact::redact_secrets_always(t).chars().take(480).collect() }
         else { t.chars().take(480).collect() }
@@ -409,7 +425,9 @@ pub fn embed_passages(texts: &[String]) -> Option<Vec<Vec<u8>>> {
                 let batch: Vec<String> = chunk
                     .iter()
                     .map(|&idx| {
-                        if use_prefix {
+                        if asks {
+                            format!("query: {}", clipped[idx].trim())
+                        } else if use_prefix {
                             format!("passage: {}", clipped[idx])
                         } else {
                             clipped[idx].clone()
@@ -424,7 +442,7 @@ pub fn embed_passages(texts: &[String]) -> Option<Vec<Vec<u8>>> {
             Some(out)
         }
         EngineState::Remote(url, key, name, dim) => {
-            if !remote { return None; }
+            if !remote || asks { return None; }
             let mut out = vec![Vec::new(); clipped.len()];
             for chunk in order.chunks(16) {
                 let batch: Vec<String> = chunk.iter().map(|&idx| clipped[idx].clone()).collect();

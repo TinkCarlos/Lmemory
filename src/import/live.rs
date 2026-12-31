@@ -1,9 +1,11 @@
 //! A coalescing local inbox. An event is acknowledged only after publishing the
 //! excerpt. A newer event arriving during import always owns the next pass.
 use super::*;
+use rusqlite::OptionalExtension;
 use crate::config::{sha256_hex, try_acquire_named_lock, vault_state_dir};
 use serde_json::json;
 type Res<T> = Result<T, String>;
+pub(crate) mod history;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Job {
@@ -12,6 +14,8 @@ struct Job {
     file: PathBuf,
     cwd: String,
     event: String,
+    #[serde(default)]
+    stop_version:Option<String>,
     generation: String,
     permission: String,
     attempt: u32,
@@ -26,6 +30,44 @@ struct Job {
     revision: String,
     #[serde(default)]
     prompt_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_stamp: Option<(u64, u128)>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    indexing:Option<IndexTicket>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    interrupted:Option<Progress>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    origin:Option<String>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    catchup:BTreeMap<String,history::Target>,
+}
+
+#[derive(Clone,Serialize,Deserialize)]
+struct Progress {
+    at:String,
+    goal_hash:String,
+    observed_actions:usize,
+    results:Vec<Exit>,
+}
+#[derive(Clone,Serialize,Deserialize)]
+struct Exit {line:usize,operation:String,exit:i32}
+
+impl Progress {
+    fn from_tail(t:&RawTurn)->Self{
+        Self{
+            at:t.ts.clone(),goal_hash:turn_identity(t),observed_actions:t.actions.len(),
+            results:t.outcomes.iter().map(|r|Exit{line:r.line,operation:r.operation.clone(),exit:r.exit}).collect(),
+        }
+    }
+}
+
+#[derive(Clone,Serialize,Deserialize)]
+struct IndexTicket {
+    files:BTreeMap<String,(usize,String)>,
+    state:Value,
+    ready:bool,
+    settled:bool,
+    review:bool,
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,7 +104,7 @@ fn ceiling(v: &Path, agent: &str, sid: &str) -> Reflection {
 pub(super) fn restricted(v: &Path, s: &RawSession) -> bool {
     ceiling(v, &s.agent, &s.session_id) != Reflection::Model
 }
-fn generation(st: &ImportState) -> String {
+pub(crate) fn generation(st: &ImportState) -> String {
     sha256_hex(format!("{}|{}|{}", st.at, st.queue_id, st.history_scope).as_bytes())
 }
 fn dir(v: &Path) -> PathBuf {
@@ -80,6 +122,13 @@ fn permitted(st: &ImportState, v: &Path, agent: &str, cwd: &str) -> bool {
         && !matches_exclusion(cwd, &st.exclude_roots)
 }
 
+// Keep the migration/deletion barrier across all workers, but only serialize
+// generation comparisons and file changes for a single session.
+fn event_guard(id:&str)->Res<(crate::config::FileGuard,crate::config::FileGuard)>{
+    let all=crate::config::shared_lock("live-events").map_err(|e|e.to_string())?;
+    let one=acquire_named_lock(&format!("event-{id}")).map_err(|e|e.to_string())?;
+    Ok((all,one))
+}
 pub(crate) fn enqueue(
     v: &Path,
     agent: &str,
@@ -92,11 +141,15 @@ pub(crate) fn enqueue(
     let st = read_import_state()?;
     if !permitted(&st, v, agent, cwd)
         || sid.is_empty()
+        || crate::capture::session_opt_out_status(agent,sid)?
         || sid.len() > 128
         || !sid
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
     {
+        return Ok(None);
+    }
+    if agent == "codex" && !file.is_empty() && is_codex_child_transcript(Path::new(file), sid) {
         return Ok(None);
     }
     let root = dir(v);
@@ -112,19 +165,27 @@ pub(crate) fn enqueue(
         return Err("unsafe live queue".into());
     }
     let id = sha256_hex(format!("{agent}/{sid}").as_bytes());
-    let _guard = acquire_named_lock("live-events").map_err(|e| e.to_string())?;
+    let _policy=privacy::policy_reader()?;
+    let _guard=event_guard(&id)?;
+    if read_import_state()?!=st || crate::capture::session_opt_out_status(agent,sid)? {return Ok(None);}
     let path = root.join(format!("{id}.json"));
     let mut job = Job {
+        indexing:None,
+        interrupted:None,
+        origin:None,
+        catchup:BTreeMap::new(),
         prompt_hash: if prompt.is_empty() {
             String::new()
         } else {
             prompt_hash(prompt)
         },
+        prompt_stamp: None,
         agent: agent.into(),
         sid: sid.into(),
         file: file.into(),
         cwd: cwd.into(),
         event: event.into(),
+        stop_version:None,
         generation: format!(
             "{}-{}",
             Utc::now().timestamp_nanos_opt().unwrap_or_default(),
@@ -138,12 +199,16 @@ pub(crate) fn enqueue(
         reflection: limit(&st, agent),
         revision: String::new(),
     };
+    if job.agent == "antigravity" && !job.prompt_hash.is_empty() {
+        job.prompt_stamp = stamp(&job).ok().flatten();
+    }
     if path.exists() {
         let prev = read(&path)?;
         if prev.permission == job.permission {
             job.reflection = job.reflection.min(prev.reflection);
             if job.prompt_hash.is_empty() {
                 job.prompt_hash = prev.prompt_hash;
+                job.prompt_stamp = prev.prompt_stamp;
             }
             if prev.event == "end" && event != "prompt" {
                 job.event = prev.event;
@@ -169,14 +234,32 @@ pub(crate) fn enqueue(
                 .as_bytes(),
         )?;
     }
-    if event == "prompt" && !cwd.is_empty() && !crate::capture::session_opted_out(agent, sid) {
-        save(&path.with_extension("source"), &job)?;
+    if !job.cwd.is_empty() && !crate::capture::session_opted_out(agent, sid) {
+        job.origin=history::hook_origin(&job);
+        if job.agent=="antigravity" && matches!(event,"stop"|"end"){
+            job.stop_version=history::source_version(&job);
+        }
+        if event!="prompt" {
+            if let Ok(prior)=read(&path.with_extension("source")){
+                if job.prompt_hash.is_empty() && prior.permission==job.permission {
+                    job.prompt_hash=prior.prompt_hash;
+                    job.prompt_stamp=prior.prompt_stamp;
+                }
+            }
+        }
+        if event=="prompt"||job.origin.is_some(){save(&path.with_extension("source"), &job)?;}
+    }
+    // Persist only host registration in .source. Pending lookup bounds belong to the work queue.
+    if job.origin.is_some() && job.reflection==Reflection::Model{
+        for prev in [path.clone(),path.with_extension("reflect")] {
+            if prev.try_exists().map_err(|e|e.to_string())? {history::merge(&mut job,&read(&prev)?);}
+        }
     }
     save(&path, &job)?;
     Ok(Some(id))
 }
 fn read(p: &Path) -> Res<Job> {
-    if p.is_symlink() || fs::metadata(p).map_err(|e| e.to_string())?.len() > 32768 {
+    if p.is_symlink() || fs::metadata(p).map_err(|e| e.to_string())?.len() > 1024*1024 {
         return Err("unsafe event".into());
     }
     serde_json::from_slice(&fs::read(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
@@ -220,7 +303,7 @@ fn snapshot(j: &Job) -> Res<Option<(RawSession, bool, Option<Vec<RawTurn>>)>> {
         }
         "antigravity" => {
             let file = agy_file(j)?.ok_or("waiting for transcript")?;
-            let Some(s) = read_agy(&file, true, ActionFormat::Current) else {
+            let Some(s) = read_agy(&file,history::closed_by_hook(j), ActionFormat::Current) else {
                 return Ok(None);
             };
             s
@@ -236,12 +319,16 @@ fn snapshot(j: &Job) -> Res<Option<(RawSession, bool, Option<Vec<RawTurn>>)>> {
     if s.cwd.is_empty() {
         s.cwd = j.cwd.clone();
     }
-    let settled = j.event != "interrupt" && s.turns.last().is_some_and(|t| !t.answer.is_empty());
-    if !settled {
-        s.turns.pop();
-    }
-    s.turns.retain(|t| !t.answer.trim().is_empty());
-    Ok(Some((s, settled, None)))
+    let settled = j.event != "interrupt" && s.turns.last().is_some_and(RawTurn::eligible);
+    let all = s.turns.clone();
+    s.turns.retain(RawTurn::eligible);
+    Ok(Some((s, settled, Some(all))))
+}
+
+pub(super) fn current_review(v:&Path,s:&RawSession,generation:&str)->Res<bool>{
+    let id=sha256_hex(format!("{}/{}",s.agent,s.session_id).as_bytes());
+    let current=read(&dir(v).join(format!("{id}.reflect")))?;
+    Ok(current.generation==generation && history::allowed(v,&current))
 }
 
 fn prompt_hash(s: &str) -> String {
@@ -294,11 +381,27 @@ fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> 
     if j.permission != generation(&st) || !permitted(&st, v, &j.agent, &j.cwd) {
         return Ok(true);
     }
+    if crate::capture::session_opt_out_status(&j.agent,&j.sid)? {return Ok(true);}
+    if !history::allowed(v,j){
+        if j.event=="lookup" {return Ok(true);}
+        j.catchup.clear();
+    }
+    if !reviewing && j.indexing.is_some() {
+        return confirm_index(v,j,receipt,None);
+    }
     if j.observed.is_none() && matches!(j.agent.as_str(), "codex" | "antigravity") {
         j.waiting = Some(Waiting::Source);
         return Ok(false);
     }
-    let Some((mut s, settled, recovery)) = snapshot(j)? else {
+    let source=if reviewing && j.reflection==Reflection::Model {
+        let file=match j.agent.as_str() {
+            "antigravity"=>agy_file(j)?.ok_or("missing source")?,
+            "opencode"=>sources::opencode_path(),
+            _=>j.file.clone(),
+        };
+        Some(admission::Source::capture(&file)?)
+    }else{None};
+    let Some((mut s, settled, mut recovery)) = snapshot(j)? else {
         return Ok(j.agent == "codex" || j.event == "interrupt" || age(j) > 120);
     };
     if s.session_id != j.sid
@@ -310,23 +413,51 @@ fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> 
     {
         return Ok(true);
     }
-    if crate::capture::session_opted_out(&j.agent, &j.sid) {
-        s.nocapture = true;
+    if s.marker==CaptureMark::Skip{return Ok(true);}
+    if s.marker==CaptureMark::User {
+        let marker=privacy::request(v,&s.agent,&s.session_id,&s.cwd,"user_marker")?;
+        privacy::resume(v,&marker)?;
+        return Ok(true);
     }
     if let Some(at) = st.since_for(&s.agent)? {
-        s.turns
-            .retain(|t| DateTime::parse_from_rfc3339(&t.ts).is_ok_and(|dt| dt >= at));
+        let permitted_turn=|t:&RawTurn|DateTime::parse_from_rfc3339(&t.ts).is_ok_and(|dt|dt>=at);
+        s.turns.retain(permitted_turn);
+        if let Some(all)=recovery.as_mut(){all.retain(permitted_turn);}
     }
+    if !reviewing {
+        j.interrupted=recovery.as_ref().and_then(|turns|turns.last()).filter(|t|!t.eligible())
+            .map(Progress::from_tail);
+    }
+    let mut through=BTreeMap::new();
+    let version=if j.catchup.is_empty(){None}else{history::source_version(j)};
+    j.catchup.retain(|key,target|{
+        if version.as_ref()!=Some(&target.version){return false;}
+        let Ok(day)=NaiveDate::parse_from_str(&target.day,"%Y-%m-%d") else{return false};
+        let Some(t)=target.through.checked_sub(1).and_then(|n|s.turns.iter().filter(|t|t.day==day).nth(n)) else{return false};
+        if *key!=target.day || history::proof(t)!=target.proof{return false;}
+        through.insert(day,target.through);
+        true
+    });
+    if j.event=="lookup" && through.is_empty(){return Ok(true);}
     let settled = settled
-        && (j.prompt_hash.is_empty()
+        && (j.prompt_hash.is_empty() || j.event == "lookup"
             || s.turns
                 .last()
                 .is_some_and(|t| prompt_hash(&t.ask) == j.prompt_hash)
             || j.agent == "codex"
                 && j.event != "prompt"
-                && s.turns.iter().any(|t| prompt_hash(&t.ask) == j.prompt_hash));
-    if s.turns.is_empty() && !s.nocapture {
-        return Ok(settled || j.event == "interrupt");
+                && s.turns.iter().any(|t| prompt_hash(&t.ask) == j.prompt_hash)
+            || j.agent == "antigravity"
+                && j.event != "prompt"
+                && j.prompt_stamp
+                    .is_none_or(|ps| j.observed.is_some_and(|obs| obs.0 > ps.0))
+                && (s.turns.iter().any(|t| prompt_hash(&t.ask) == j.prompt_hash)
+                    || recovery.as_deref().is_some_and(|turns| {
+                        turns.iter().any(|t| prompt_hash(&t.ask) == j.prompt_hash)
+                    })));
+    if s.turns.is_empty() && !s.marker.blocked() && recovery.as_ref().is_none_or(|r|r.is_empty()) {
+        if !settled {j.waiting=Some(Waiting::Snapshot);return Ok(false);}
+        return Ok(true);
     }
     let root = project_root(&s.cwd);
     let asks = s.turns.iter().map(|t| t.ask.clone()).collect::<Vec<_>>();
@@ -365,12 +496,16 @@ fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> 
             .any(|k| text.contains(k))
     });
     let mut progress = ImportProgress {
+        live: true,
+        grant:Some(st.clone()),
+        live_generation:reviewing.then(||j.generation.clone()),
+        sources:source.into_iter().collect(),
         recovery,
         exclusions: st.exclude_roots.clone(),
         limit: usize::MAX,
         ..Default::default()
     };
-    let mut state = json!({"agent":j.agent,"at":Utc::now().to_rfc3339(),"event":j.event,
+    let mut state = json!({"agent":j.agent,"permission":j.permission,"at":Utc::now().to_rfc3339(),"event":j.event,
        "last_reflect_turns":reviewed,"last_reflect_actions":prev["last_reflect_actions"].as_u64().unwrap_or_default(),
        "last_reflect_epoch":prev["last_reflect_epoch"].as_i64().unwrap_or_default()});
     let check = || -> Res<bool> {
@@ -390,8 +525,12 @@ fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> 
         Reflection::Local => DistillMode::LocalOnly,
         Reflection::Model => DistillMode::LlmOrLocal,
     };
-    let should_review =
-        mode != DistillMode::Off && (due || important || j.event == "end" && turns > reviewed);
+    let ordinary=j.event!="lookup" && (due || important || j.event=="end" && turns>reviewed);
+    let should_review=mode!=DistillMode::Off && (ordinary||!through.is_empty());
+    if !ordinary && !through.is_empty(){
+        s.turns.retain(|t|through.contains_key(&t.day));
+        progress.through=through;
+    }
     if !reviewing {
         let last = metadata(receipt)?;
         // Local publication uses the per-day writer lock and can proceed during other sessions' inference.
@@ -413,54 +552,36 @@ fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> 
             j.waiting = Some(Waiting::Snapshot);
             return Ok(false);
         }
-        if pages > 0 || last["turns"] != turns {
-            let mut con =
-                crate::index::connect(&crate::index::cache_path(v)).map_err(|e| e.to_string())?;
-            crate::index::refresh_with_embed(v, &mut con, false, false)
-                .map_err(|e| e.to_string())?;
+        if !s.marker.blocked() && progress.days.is_empty() {
+            j.waiting = Some(Waiting::Snapshot);
+            return Ok(false);
         }
+        if !check()? { return Ok(true); }
+        state["days"] = json!(progress.days);
         state["pages_written"] = json!(pages);
         state["turns"] = json!(turns);
         state["generation"] = json!(j.generation);
-        state["indexed_at"] = json!(Utc::now().to_rfc3339());
-        state["status"] = json!(if s.nocapture { "excluded" } else { "indexed" });
-        // Preserve old checkpoints and ambiguous sends across upgrades.
+        if !settled {state["tail"]=json!(if j.event=="interrupt"{"interrupted"}else{"waiting_for_final"});}
         if !result_path.exists() && last["status"] == "unknown" {
             write_verified(&result_path, last.to_string().as_bytes())?;
         }
-        if s.nocapture {
-            let _event = acquire_named_lock("live-events").map_err(|e| e.to_string())?;
-            for p in [receipt.with_extension("source"), review] {
-                if p.exists() {
-                    fs::remove_file(p).map_err(|e| e.to_string())?;
-                }
-            }
-            write_verified(receipt, state.to_string().as_bytes())?;
-            return Ok(true);
+        let ready=settled || j.event=="prompt" || !j.catchup.is_empty();
+        j.reflection=j.reflection.min(limit(&st,&s.agent));
+        j.revision=queue::revision(&s,&s.turns);
+        j.indexing=Some(IndexTicket{
+            files:progress.index_checks.iter().map(|(p,n,h)|(queue::source_id(p),(*n,h.clone()))).collect(),
+            state,ready,settled,review:ready&&should_review
+        });
+        {
+            let _event=event_guard(receipt.file_stem().and_then(|s|s.to_str()).ok_or("invalid receipt name")?)?;
+            let pending=receipt.with_extension("json");
+            if !pending.exists() || read(&pending)?.generation!=j.generation {return Ok(true);}
+            save(&pending,j)?;
         }
-        let ready = settled || j.event == "prompt";
-        if ready && should_review {
-            let _event = acquire_named_lock("live-events").map_err(|e| e.to_string())?;
-            // A newer notification supersedes this snapshot, never vice versa.
-            if read(&receipt.with_extension("json"))?.generation == j.generation {
-                let mut next = j.clone();
-                next.after = 0;
-                next.attempt = 0;
-                next.observed = None;
-                next.reflection = next.reflection.min(limit(&st, &s.agent));
-                next.revision = queue::revision(&s, &s.turns);
-                save(&review, &next)?;
-                state["reflection_queued_at"] = json!(Utc::now().to_rfc3339());
-            }
-        }
-        write_verified(receipt, state.to_string().as_bytes())?;
-        if ready {
-            crate::ops::reflect::finish(v, &format!("{}:{}", s.agent, s.session_id))?;
-        }
-        return Ok(settled);
+        return confirm_index(v,j,receipt,Some(&progress.index_checks));
     }
     // A worker may not send content appended after its own capture permission.
-    if s.nocapture || !should_review || j.revision != queue::revision(&s, &s.turns) {
+    if s.marker.blocked() || !should_review || j.revision != queue::revision(&s, &s.turns) {
         return Ok(true);
     }
     {
@@ -473,9 +594,19 @@ fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> 
         {
             return Ok(true);
         }
+        drop(_import);
         state["generation"] = json!(j.generation);
-        state["started_at"] = json!(Utc::now().to_rfc3339());
+        let started = Utc::now();
+        state["started_at"] = json!(started.to_rfc3339());
+        let submitted = metadata(receipt)?;
+        if submitted["generation"] == j.generation {
+            if let Some(at) = submitted["reflection_queued_at"].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok()) {
+                state["queue_ms"] = json!(started.signed_duration_since(at).num_milliseconds().max(0));
+            }
+        }
         state["turns"] = json!(turns);
+        let evo_since = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+        let can_notify = !restricted(v, &s) && !is_excluded_eval_session(&s);
         let result = import_parsed_session(
             v,
             s,
@@ -487,6 +618,10 @@ fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> 
             false,
             &mut progress,
         );
+        state["days"] = json!(progress.days);
+        state["requests"] = json!(progress.requests);
+        state["request_ms"] = json!(progress.request_ms);
+        state["publish_ms"] = json!(progress.publish_ms);
         if let (Err(error), Some(revision)) = (&result, &progress.received_revision) {
             state["status"] = json!("received");
             state["model_received"] = json!(true);
@@ -498,13 +633,38 @@ fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> 
             // snapshot on the next pass before attempting any of the remaining days.
             return Ok(!progress.retry_after_receipt);
         }
-        let (_, _, fail, rules, skills) = result?;
+        if result.as_ref().is_err_and(|e|e.starts_with("deferred:")){return Ok(false);}
+        let (published, _, fail, rules, skills) = result?;
+        if published>0 && !progress.index_checks.is_empty(){
+            let checks=progress.index_checks;
+            ensure_index(v,&j.sid,&checks)?;
+            state["files"]=json!(checks.iter().map(|(p,n,h)|(queue::source_id(p),(*n,h))).collect::<BTreeMap<_,_>>());
+        }
         if progress.preserved != 0 && !fail && !progress.unknown {
             j.waiting = Some(Waiting::Snapshot);
             return Ok(false);
         }
         state["rules"] = json!(rules);
         state["skills"] = json!(skills);
+        if rules > 0 || skills > 0 {
+            let evo_items: Vec<_> = crate::ops::recent_evolutions(v, 50, Some(&root))
+                .into_iter()
+                .filter(|r| matches!(r.kind.as_str(), "skill" | "guardrail") && r.ts.as_str() >= evo_since.as_str())
+                .rev()
+                .take(rules + skills)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if !evo_items.is_empty() {
+                state["evolutions"] = json!(evo_items);
+                if crate::config::env_flag_on("LMEMORY_NOTIFY", true) && can_notify {
+                    let en = zones::lang(v) == "en" && !evo_items.iter().any(|r| r.title.chars().any(crate::tokenize::is_cjk) || r.when.chars().any(crate::tokenize::is_cjk));
+                    let summary = crate::ops::format_evolutions_block(&evo_items, en, false);
+                    let _ = crate::nightly::desktop(&summary);
+                }
+            }
+        }
         state["status"] = json!(if progress.unknown || progress.prior_unknown > 0 {
             "unknown"
         } else if fail {
@@ -514,7 +674,7 @@ fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> 
         } else {
             "reviewed"
         });
-        if !fail && !progress.unknown && (progress.eligible > 0 || progress.completed > 0) {
+        if ordinary && !fail && !progress.unknown && (progress.eligible > 0 || progress.completed > 0) {
             state["last_reflect_turns"] = json!(turns);
             state["last_reflect_actions"] = json!(actions);
             state["last_reflect_epoch"] = json!(Utc::now().timestamp());
@@ -530,6 +690,171 @@ fn process(v: &Path, j: &mut Job, receipt: &Path, reviewing: bool) -> Res<bool> 
     }
     Ok(true)
 }
+fn receipt_paths(v:&Path, files:&BTreeMap<String,(usize,String)>)->Res<Vec<(PathBuf,usize,String)>>{
+    let mut matches=Vec::new();
+    for item in fs::read_dir(zones::path(v,FOLDER_DEFAULT)).map_err(|e|e.to_string())? {
+        let p=item.map_err(|e|e.to_string())?.path();
+        if let Some((count,hash))=files.get(&queue::source_id(&p)){
+            matches.push((p,*count,hash.clone()));
+        }
+    }
+    Ok(matches)
+}
+fn confirm_index(v:&Path,j:&mut Job,receipt:&Path,checks:Option<&[(PathBuf,usize,String)]>)->Res<bool>{
+    let ticket=j.indexing.as_ref().ok_or("missing index checkpoint")?;
+    let recovered;
+    let checks=if let Some(checks)=checks {checks} else {
+        recovered=receipt_paths(v,&ticket.files)?;
+        &recovered
+    };
+    if checks.len()!=ticket.files.len()||checks.is_empty(){return Err("incomplete index checkpoint".into());}
+    let mut state=ticket.state.clone();
+    let start=std::time::Instant::now();
+    let refresh=ensure_index(v,&j.sid,checks)?;
+    state["index_refresh"]=json!(refresh);
+    state["index_flush_ms"]=json!(start.elapsed().as_millis());
+    let _policy=privacy::policy_reader()?;
+    let st=read_import_state()?;
+    if generation(&st)!=j.permission||!permitted(&st,v,&j.agent,&j.cwd)||crate::capture::session_opt_out_status(&j.agent,&j.sid)?{return Ok(true);}
+    if stamp(j)?!=j.observed { j.indexing=None; return Ok(false); }
+    let _event=event_guard(receipt.file_stem().and_then(|s|s.to_str()).ok_or("invalid receipt name")?)?;
+    let pending=receipt.with_extension("json");
+    if !pending.exists()||read(&pending)?.generation!=j.generation{return Ok(true);}
+    let at=Utc::now();
+    state["indexed_at"]=json!(at.to_rfc3339());
+    state["status"]=json!("indexed");
+    state["source_stamp"]=json!(j.observed);
+    state["permission"]=json!(j.permission);
+    state["source_version"]=json!(history::source_version(j));
+    state["files"]=json!(ticket.files);
+    if let Some(ns)=j.generation.split('-').next().and_then(|s|s.parse::<i64>().ok()) {
+        state["index_wait_ms"]=json!((at-DateTime::from_timestamp_nanos(ns)).num_milliseconds().max(0));
+    }
+    if ticket.review{
+        let mut next=j.clone();
+        next.after=0;
+        next.attempt=0;
+        next.observed=None;
+        next.indexing=None;
+        save(&receipt.with_extension("reflect"),&next)?;
+        state["reflection_queued_at"]=json!(Utc::now().to_rfc3339());
+    }
+    write_verified(receipt,state.to_string().as_bytes())?;
+    let (ready,settled)=(ticket.ready,ticket.settled);
+    j.indexing=None;
+    drop(_event);
+    drop(_policy);
+    if ready {crate::ops::reflect::finish(v,&format!("{}:{}",j.agent,j.sid))?;}
+    if !settled && j.event!="prompt" {j.waiting=Some(Waiting::Snapshot);}
+    Ok(settled || j.event=="lookup")
+}
+
+fn ensure_index(v:&Path,sid:&str,checks:&[(PathBuf,usize,String)])->Res<bool>{
+    let db=crate::index::cache_path(v);
+    let ready=||->Res<bool>{
+        if !db.try_exists().map_err(|e|e.to_string())? {return Ok(false);}
+        let con=Connection::open_with_flags(&db,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e|e.to_string())?;
+        let initialized:bool=con.query_row("SELECT count(*)=3 FROM sqlite_schema WHERE name IN ('turns','docs_meta','files')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if !initialized{return Ok(false);}
+        indexed(&con,v,sid,checks)
+    };
+    if ready()?{return Ok(false);}
+    let _writer=acquire_named_lock(&format!("index-flush-{}",crate::config::vault_lock_key(v))).map_err(|e|e.to_string())?;
+    if ready()?{return Ok(false);}
+    let mut con=crate::index::connect(&db).map_err(|e|e.to_string())?;
+    crate::index::refresh_with_embed(v,&mut con,false,false).map_err(|e|e.to_string())?;
+    if !indexed(&con,v,sid,checks)?{return Err("excerpt not confirmed in index".into());}
+    Ok(true)
+}
+fn indexed(con: &Connection, vault: &Path, sid: &str, checks:&[(PathBuf,usize,String)]) -> Res<bool> {
+    let mut q = con.prepare_cached("SELECT count(t.rid) FROM docs_meta d
+        JOIN files f ON f.rel=d.rel AND f.rid=d.rid LEFT JOIN turns t ON t.rid=d.rid AND t.is_digest=0
+        WHERE d.rel=?1 AND d.session_id=?2 AND f.mtime_ns=?3 AND f.size=?4 GROUP BY d.rid")
+        .map_err(|e| e.to_string())?;
+    for (path, expected, hash) in checks {
+        let rel = path.strip_prefix(vault).map_err(|e|e.to_string())?.to_string_lossy().replace('\\', "/");
+        let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !m.is_file() || sha256_hex(&fs::read(path).map_err(|e|e.to_string())?)!=*hash {return Err("changed indexed excerpt".into());}
+        let ts = m.modified().map_err(|e| e.to_string())?.duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e|e.to_string())?.as_nanos() as i64;
+        let count=q.query_row(rusqlite::params![rel,sid,ts,m.len()],|r|r.get::<_,usize>(0))
+            .optional().map_err(|e|e.to_string())?;
+        if count!=Some(*expected){return Ok(false);}
+    }
+    Ok(true)
+}
+
+fn confirm_receipt(v:&Path,sid:&str,record:&Value)->bool{
+    let Ok(files)=serde_json::from_value::<BTreeMap<String,(usize,String)>>(record["files"].clone()) else{return false;};
+    if files.is_empty(){return false;}
+    let Ok(checks)=receipt_paths(v,&files) else{return false;};
+    let Ok(con)=Connection::open_with_flags(crate::index::cache_path(v),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else{return false;};
+    checks.len()==files.len() && indexed(&con,v,sid,&checks).unwrap_or(false)
+}
+pub(crate) fn session_status(v: &Path, agent: &str, sid: &str) -> Res<Value> {
+    let st = read_import_state()?;
+    if !st.consent || !st.applies_to(v) || !st.includes(agent) || crate::capture::session_opt_out_status(agent,sid)? {
+        return Err("session progress unavailable".into());
+    }
+    let path = dir(v).join(sha256_hex(format!("{agent}/{sid}").as_bytes()));
+    let load = |ext:&str| -> Res<Value> {
+        let p = path.with_extension(ext);
+        if p.is_symlink() { return Err("unsafe progress file".into()); }
+        match fs::read(p) {
+            Ok(raw) => serde_json::from_slice(&raw).map_err(|e|e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    let mut indexed = load("receipt")?;
+    let mut result = load("reflected")?;
+    let proof=if result["generation"]==indexed["generation"] && result["files"].is_object(){&result}else{&indexed};
+    if indexed["status"]=="indexed" && (indexed["permission"]!=generation(&st) || !confirm_receipt(v,sid,proof)){
+        indexed=json!({"status":"coverage_unverified"});
+        result=Value::Null;
+    }
+    if result["permission"]!=generation(&st){result=Value::Null;}
+    let mut out = json!({"status":indexed["status"], "indexed_at":indexed["indexed_at"],
+        "index_wait_ms":indexed["index_wait_ms"],"last_review":result["finished_at"],
+        "session_cursor":result["last_reflect_turns"], "reflection":result["status"],"tail":indexed["tail"],"index_flush_ms":indexed["index_flush_ms"]});
+    for ext in ["json","reflect"] {
+        if path.with_extension(ext).try_exists().map_err(|e|e.to_string())? {
+            let job=read(&path.with_extension(ext))?;
+            if job.permission!=generation(&st) || matches_exclusion(&job.cwd,&st.exclude_roots) {
+                return Err("session progress unavailable".into());
+            }
+            out["waiting_secs"]=json!(age(&job).max(0));
+            if ext=="json" && job.interrupted.is_some() && stamp(&job)?==job.observed{
+                out["interrupted_progress"]=json!(job.interrupted);
+            }
+            out["waiting_for"]=json!(match job.waiting {
+                Some(Waiting::Source)=>"source", Some(Waiting::Snapshot)=>"snapshot",
+                None if job.attempt>0=>"retry", None if ext=="json"=>"archive", None=>"reflection",
+            });
+            break;
+        }
+    }
+    let same = result["generation"].is_string() && result["generation"] == indexed["generation"];
+    if same {
+        for name in ["queue_ms","request_ms","requests","publish_ms"] {out[name]=result[name].clone();}
+    }
+    let days = if same && result["days"].as_object().is_some_and(|m| !m.is_empty()) {
+        &result["days"]
+    } else { &indexed["days"] };
+    let en = zones::lang(v)=="en";
+    out["days"] = days.clone();
+    out["summary"] = json!(if let Some(rows) = days.as_object().filter(|m|!m.is_empty()) {
+        rows.iter().map(|(day,row)| {
+            let Some((total,covered))=row["eligible"].as_u64().zip(row["covered"].as_u64()) else {
+                return format!("{day} {}", if en {"coverage unverified"} else {"覆盖待核"});
+            };
+            let prefix = if en {format!("{day} searchable {total}, ")} else {format!("{day} 可检索 {total} 轮，")};
+            prefix + &coverage_text(en, covered as usize, total as usize, row["no_new"]==true)
+        }).collect::<Vec<_>>().join("\n")
+    } else if en { "coverage unverified".into() } else { "覆盖待核".into() });
+    Ok(out)
+}
+
 pub(crate) fn status(v: &Path) -> Value {
     let mut counts = BTreeMap::<String, usize>::new();
     let mut latest = BTreeMap::<String, String>::new();
@@ -544,6 +869,7 @@ pub(crate) fn status(v: &Path) -> Value {
         if p.extension().is_some_and(|ext| ext == "reflect" || ext == "json") {
             let kind = match read(&p) {
                 Err(_) => "invalid",
+                Ok(Job {indexing:Some(_),..})=>"waiting_index",
                 Ok(Job { waiting: Some(Waiting::Source), .. }) => "waiting_source",
                 Ok(Job { waiting: Some(Waiting::Snapshot), .. }) => "waiting_snapshot",
                 Ok(job) if job.attempt > 0 => "retry",
@@ -587,6 +913,30 @@ pub(crate) fn status(v: &Path) -> Value {
     }
     json!({"queue":counts,"last_capture":latest})
 }
+fn order(path:&Path,extension:&str)->(i64,String) {
+    if path.extension().is_none_or(|s|s!=extension){return (i64::MAX,String::new());}
+    read(path).map(|j|(j.generation.split('-').next().and_then(|s|s.parse().ok()).unwrap_or(0),j.generation))
+        .unwrap_or_default()
+}
+
+pub(super) fn offer_turn(v:&Path)->Res<()> {
+    if !dir(v).is_dir(){return Ok(());}
+    let mut first=None;
+    for p in fs::read_dir(dir(v)).map_err(|e|e.to_string())? {
+        let path=p.map_err(|e|e.to_string())?.path();
+        if path.extension().is_none_or(|s|s!="reflect"){continue;}
+        let j=read(&path)?;
+        if j.after>Utc::now().timestamp() || j.waiting.is_some() || j.reflection!=Reflection::Model {continue;}
+        let Some(id)=path.file_stem().and_then(|s|s.to_str()) else{continue};
+        let candidate=(j.generation,id.to_owned());
+        if first.as_ref().is_none_or(|t|candidate<*t){first=Some(candidate);}
+    }
+    if let Some((_,id))=first {
+        if let Err(error)=drain_stage(v,Some(&id),true){eprintln!("lmemory: deferred live review: {error}");}
+    }
+    Ok(())
+}
+
 pub(crate) fn drain(v: &Path, only: Option<&str>) -> Res<()> {
     let local = drain_stage(v, only, false);
     let model = drain_stage(v, only, true);
@@ -594,11 +944,12 @@ pub(crate) fn drain(v: &Path, only: Option<&str>) -> Res<()> {
 }
 pub(crate) fn drain_stage(v: &Path, only: Option<&str>, reviewing: bool) -> Res<()> {
     let extension = if reviewing { "reflect" } else { "json" };
-    if capture_disabled_by_env() || !dir(v).exists() {
-        return Ok(());
+    if capture_disabled_by_env(){return Ok(());}
+    let mut errors=if !reviewing&&only.is_none(){privacy::recover(v)?.0}else{0};
+    if !dir(v).try_exists().map_err(|e|e.to_string())? {
+        return if errors==0{Ok(())}else{Err(format!("{errors} pending removals"))};
     }
-    let mut errors = 0;
-    let paths: Vec<_> = if let Some(id) = only {
+    let mut paths: Vec<_> = if let Some(id) = only {
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid live job ID".into());
         }
@@ -610,6 +961,7 @@ pub(crate) fn drain_stage(v: &Path, only: Option<&str>, reviewing: bool) -> Res<
             .collect::<std::io::Result<_>>()
             .map_err(|e| e.to_string())?
     };
+    if only.is_none() {paths.sort_by_cached_key(|p|order(p,extension));}
     for p in paths {
         if reviewing && p.extension().is_some_and(|s| s == "ack") {
             let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -661,17 +1013,17 @@ pub(crate) fn drain_stage(v: &Path, only: Option<&str>, reviewing: bool) -> Res<
                         if deferred && j.observed == observed {
                             break;
                         }
-                    } else if !reviewing && j.event == "prompt" && observed.is_some()
+                    } else if !reviewing && j.indexing.is_none() && j.event == "prompt" && observed.is_some()
                         && j.observed == observed && age(&j) < 86400
                     {
                         break;
                     }
-                    j.observed = observed;
+                    if j.indexing.is_none() {j.observed = observed;}
                     process(v, &mut j, &p.with_extension("receipt"), reviewing)
                 }
                 Err(err) => Err(err),
             };
-            let _event = acquire_named_lock("live-events").map_err(|e| e.to_string())?;
+            let _event=event_guard(id)?;
             if !p.exists() {
                 break;
             }
@@ -696,7 +1048,7 @@ pub(crate) fn drain_stage(v: &Path, only: Option<&str>, reviewing: bool) -> Res<
                     save(&p, &j)?;
                 }
                 Err(err) => {
-                    j.observed = None;
+                    if j.indexing.is_none(){j.observed=None;}
                     j.attempt = j.attempt.saturating_add(1);
                     j.after = Utc::now().timestamp() + (1_i64 << j.attempt.min(10));
                     save(&p, &j)?;
@@ -794,25 +1146,30 @@ pub(crate) fn authorize(
     };
     if s.session_id != sid
         || project_root(&s.cwd) != root
-        || s.nocapture
+        || s.marker.blocked()
         || is_excluded_eval_session(&s)
     {
         return Err("source not available".into());
     }
     let since = st.since_for(agent)?;
-    let mut actual: Vec<_> = s
+    let permitted_turns: Vec<_> = s
         .turns
         .into_iter()
         .filter(|t| {
-            prompt_hash(&t.ask) == source.prompt_hash
-                && since
-                    .is_none_or(|at| DateTime::parse_from_rfc3339(&t.ts).is_ok_and(|dt| dt >= at))
+            since.is_none_or(|at| DateTime::parse_from_rfc3339(&t.ts).is_ok_and(|dt| dt >= at))
         })
         .collect();
-    // Repeated generic prompts are not a reliable identity. Require a unique source.
-    if actual.len() != 1 {
-        actual.clear();
-    }
+    let matches: Vec<usize> = permitted_turns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| (prompt_hash(&t.ask) == source.prompt_hash).then_some(i))
+        .collect();
+    // Repeated generic prompts are not a reliable identity. Require a unique anchor.
+    let actual = if let [anchor] = matches.as_slice() {
+        permitted_turns.into_iter().take(*anchor + 1).collect()
+    } else {
+        Vec::new()
+    };
     Ok((
         actual,
         serde_json::to_value(source).map_err(|e| e.to_string())?,

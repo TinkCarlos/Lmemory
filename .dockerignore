@@ -5,6 +5,9 @@
 !src/**
 !sdk/lmemory/view_ui/**
 !skill/lmemory/**
+!plugin/skills/lmemory/SKILL.md
+!scripts/lmemory-opencode.mjs
+!extras/cursor/lmemory*.mdc
 !template/**
 !template-zh/**
 skill/lmemory/**/__pycache__

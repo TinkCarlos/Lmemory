@@ -154,6 +154,7 @@ pub(crate) fn hit_belongs_to_other_project(vault: &Path, rel: &str, query: &str,
     let doc_type = meta.get("type").map(String::as_str).unwrap_or("");
     let canon = zones::canon(vault,rel);
     if !crate::markdown::in_force(&meta, &crate::ops::effective_today().to_string())
+        || crate::import::privacy::hidden(vault,&meta)
         || is_secret_page(&canon, &meta)
         || (doc_type == "guardrail" && meta.get("status").is_none_or(|s| s != "active")) { return true; }
     let doc_scope = crate::markdown::page_scope(&canon,&meta);
@@ -173,14 +174,41 @@ pub(crate) fn hit_belongs_to_other_project(vault: &Path, rel: &str, query: &str,
     if ctx.matches_doc(doc_proj, doc_root) {
         return false;
     }
-    if !ctx.project_root.is_empty() && !doc_root.is_empty() && ctx.project_name.eq_ignore_ascii_case(doc_proj) { return true; }
+    if !ctx.project_root.is_empty() && !doc_root.is_empty() {
+        if ctx.project_name.eq_ignore_ascii_case(doc_proj) { return true; }
+        return recall::project::outside_request(ctx, doc_root, query);
+    }
     if doc_proj.is_empty() && doc_root.is_empty() { return false; }
     !(!doc_proj.is_empty() && query.to_lowercase().contains(&doc_proj.to_lowercase()))
 }
 
-fn log_query(vault: &Path, route: &str, query: &str, status: &str, top: &str, conf: &str, pages: &[String]) {
+fn log_query(
+    vault: &Path,
+    route: &str,
+    query: &str,
+    status: &str,
+    top: &str,
+    conf: &str,
+    pages: &[String],
+    project_ctx: Option<&recall::RecallProjectCtx>,
+    top_score: Option<f64>,
+) {
     if no_query_log() || query.trim().is_empty() { return; }
-    let mut obj = json!({"ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(), "route": route, "q": redact(query), "status": status, "top": top, "confidence": conf});
+    let mut obj = json!({
+        "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "route": route,
+        "q": redact(query),
+        "status": status,
+        "top": top,
+        "confidence": conf,
+        "hit_count": pages.len(),
+    });
+    if let Some(root) = project_ctx.map(|c| c.project_root.trim()).filter(|s| !s.is_empty()) {
+        obj["project_id"] = json!(&sha256_hex(root.as_bytes())[..16]);
+    }
+    if let Some(sc) = top_score {
+        obj["top_score"] = json!((sc * 1000.0).round() / 1000.0);
+    }
     if !pages.is_empty() { obj["pages"] = json!(pages); }
     if let Err(e) = crate::config::append_event(vault, "queries.jsonl", &obj) {
         eprintln!("lmemory: query log not written: {e}");
@@ -348,11 +376,19 @@ pub fn execute_route_with_project(vault: &Path, con: &mut Connection, route: &st
 }
 
 pub(crate) fn execute_route_lexical(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool) -> Result<String, String> {
-    route_inner(vault, con, route, query, compact, false, None, false).map(|(text, _)| text)
+    route_inner(vault, con, route, query, compact, false, None, false, &mut Default::default()).map(|(text, _)| text)
 }
 
 pub(crate) fn execute_route_with_project_status(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool, refresh_first: bool, project_ctx: Option<&RecallProjectCtx>) -> Result<(String, bool), String> {
-    let mut run = || route_inner(vault, con, route, query, compact, refresh_first, project_ctx, true);
+    let mut plan=crate::import::live::history::Plan::default();
+    let (mut text,stale)=route_and_plan(vault,con,route,query,compact,refresh_first,project_ctx,&mut plan)?;
+    crate::import::live::history::finish(vault,project_ctx,query,&plan,false,None,&mut text);
+    if !plan.current(vault){return Err("source or access changed during lookup".into());}
+    Ok((text,stale))
+}
+
+pub(crate) fn route_and_plan(vault:&Path,con:&mut Connection,route:&str,query:&str,compact:bool,refresh_first:bool,project_ctx:Option<&RecallProjectCtx>,plan:&mut crate::import::live::history::Plan)->Result<(String,bool),String>{
+    let mut run = || route_inner(vault, con, route, query, compact, refresh_first, project_ctx, true, plan);
     let (mut text,used)=if recall::private_query(query, project_ctx) {
         crate::config::without_query_log(run)
     } else { run() }?;
@@ -366,7 +402,7 @@ pub(crate) fn execute_route_with_project_status(vault: &Path, con: &mut Connecti
     Ok((text,used))
 }
 
-fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool, refresh_first: bool, project_ctx: Option<&RecallProjectCtx>, use_models: bool) -> Result<(String, bool), String> {
+fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool, refresh_first: bool, project_ctx: Option<&RecallProjectCtx>, use_models: bool,plan:&mut crate::import::live::history::Plan) -> Result<(String, bool), String> {
     // Evidence is an opt-in view of search; expanding it re-runs the same scope and permission checks.
     let evidence = route == "evidence";
     let compact = compact || evidence;
@@ -410,10 +446,11 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
                     emit_full_receipt_header(&mut out, vault, route, query, "canonical-match", Some(&abs_src));
                     out.extend(["route: canonical".into(), format!("canonical_id: {}", hit.id), format!("canonical_source: {}", abs_src.display()), "canonical_match: true".into()]);
                 }
+                plan.cited.push(hit.rel.clone());
                 if hit.correction_first { out.push("correction_first: yes".into()); }
                 out.push(format!("how: {}", hit.anchor));
                 if !compact { out.push("open_page: only if how does not close the question".into()); }
-                log_query(vault, route, query, "canonical-match", &hit.rel, "high", &[hit.rel.clone()]);
+                log_query(vault, route, query, "canonical-match", &hit.rel, "high", &[hit.rel.clone()], project_ctx, None);
                 return Ok((out.join("\n"), false));
             }
         }
@@ -450,8 +487,37 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
         else if res.kb.is_empty() && !wide.kb.is_empty() { res.kb = wide.kb; res.kb_confidence = wide.kb_confidence; }
     }
     let show_scope_note = project_ctx.is_none() && unknown_proj_cnt > 0 && matches!(route, "correction" | "project");
+    let multi = query.trim_end_matches(['?', '？']).contains(['?', '？', ';', '；'])
+        || query.contains("，为什么") || query.contains("，为何");
+    // Scope only compact history lookups, after conflict resolution and before citation.
+    // Keep named projects, multi-subject results and conflicts intact. A correction
+    // within a foreign session does not make that session relevant here.
+    let scoped = res.other_project_logs.as_ref().filter(|_| compact && matches!(route, "search" | "evidence")
+        && !stale_detected && res.history_matches.is_none() && !strict_mode(vault));
+    let scoped_history = scoped.is_some();
+    let mut excluded_lead = false;
+    if let Some(logs) = scoped.filter(|s| !s.is_empty()) {
+        let foreign = |h: &recall::RecallHit| logs.contains(&h.rel)
+            && h.identifier.is_none() && h.conflict.is_none() && h.generated_answer.is_none();
+        excluded_lead = res.hits.first().is_some_and(foreign);
+        let removed: std::collections::HashSet<_> = res.hits.iter()
+            .filter(|h| foreign(h)).map(|h| h.rel.clone()).collect();
+        res.hits.retain(|h| !removed.contains(&h.rel));
+        res.assoc.retain(|a| !a.via.iter().any(|v| removed.contains(&v.from)));
+        if excluded_lead {
+            if !res.hits.iter().any(|h| h.tier != "dead" && h.status != "superseded") {
+                res.hits.clear();
+                res.assoc.clear();
+            }
+            // Confidence, linked reports and whole-question matches describe the old lead.
+            res.whole_question = false;
+            res.project_report = None;
+            res.focus = None;
+            res.confidence = if res.hits.is_empty() { "none" } else { "low" }.into();
+        }
+    }
     if !res.assoc.is_empty() {
-        res.assoc.retain(|a| !hit_belongs_to_other_project(vault, &a.rel, query, project_ctx, route != "correction"));
+        res.assoc.retain(|a| !hit_belongs_to_other_project(vault, &a.rel, query, project_ctx, route != "correction" && !scoped_history));
     }
     if compact { res.assoc.truncate(1); }
     if res.conflict.as_ref().is_some_and(|c| [&c.older,&c.newer].iter().any(|rel|
@@ -462,14 +528,24 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
 
     for rel in &res.recheck_cards {
         if res.hits.iter().any(|h| h.rel == *rel && h.tier != "dead") {
-            log_query(vault, route, query, "answer-card-recheck", rel, "none", &[]);
+            log_query(vault, route, query, "answer-card-recheck", rel, "none", &[], project_ctx, None);
         }
     }
+    plan.cited.extend(res.hits.iter().filter(|h|matches!(h.doc_type.as_str(),"session-excerpt"|"guardrail")).map(|h|h.rel.clone()));
+    plan.cited.extend(res.assoc.iter().map(|a|a.rel.clone()));
     let strict = strict_mode(vault);
+    if route=="search" && use_models && !strict && !stale_detected && !excluded_lead && lock_tie.is_none() && !crate::config::no_query_log() {
+        plan.classify(&res);
+    }
     let is_single_hist_direct = res.history_matches == Some(1) && !res.hits.is_empty();
     let folded_by_strict = strict && res.confidence != "none" && !res.hits.is_empty() && !is_single_hist_direct;
     let mut out = Vec::new();
 
+    let scope_notice = if query.chars().any(crate::tokenize::is_cjk) {
+        "scope_note: 最强匹配属于其他项目，已排除。缺少本项目原答时不能确认。"
+    } else {
+        "scope_note: Top match excluded as off-project. Without a matching project reply the result is unknown."
+    };
     if res.confidence == "none" || res.hits.is_empty() || folded_by_strict {
         let kb_only = !res.kb.is_empty();
         out.push(if compact { "memory: none".into() }
@@ -487,6 +563,7 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
             }
             out.extend([format!("route: {route}"), format!("scope: {}", if scope_rel.is_empty() { vault.to_path_buf() } else { vault.join(&scope_rel) }.display())]);
         }
+        if excluded_lead { out.push(scope_notice.into()); }
         if !res.asked.is_empty() && !folded_by_strict {
             out.push(format!("recall_note: you asked this before ({}), but no answer was recorded then; that page holds only your question, so it is not evidence. The vault does not know: say so.", res.asked.join(", ")));
         }
@@ -508,7 +585,7 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
         }
         format_kb_block(&mut out, &res.kb, &vlang, 2);
         if !compact && !folded_by_strict { out.extend(bounded_literal_fallback(vault, query, &res.asked, project_ctx)); }
-        log_query(vault, route, query, "bounded-literal-search-complete", "", "none", &[]);
+        log_query(vault, route, query, "bounded-literal-search-complete", "", "none", &[], project_ctx, None);
         return Ok((out.join("\n"), stale_detected));
     }
 
@@ -547,14 +624,80 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
         }
     }
 
+    // Filter only compact project receipts with a verified, still-leading source line.
+    let focus = (compact && matches!(route,"search"|"evidence") && !strict && !stale_detected
+        && lock_tie.is_none() && !supplemented).then(||res.project_focus()).flatten();
+    if let Some(f) = focus {
+        let zh = query.chars().any(crate::tokenize::is_cjk);
+        if let Some((rel,snip))=&f.reference {
+            plan.cited.push(rel.clone());
+            let label = if zh { "同项目约定（与执行记录分开核对）" } else { "Project guidance (separate from execution)" };
+            out.push(format!("policy: {label} [{rel} L{}] {}",snip.line,snip.text));
+        }
+        let scope = if zh { "先核对原问对象。只引用同一件事的原答，禁止拼接其他记录或把过去当成现在。" }
+            else { "Match the original subject. Do not merge unrelated replies or infer current state." };
+        out.push(format!("history: L{} {scope} {}", f.line, f.report.guidance(zh)));
+    }
+    if excluded_lead { out.push(scope_notice.into()); }
+    let mut timeline_extra_note = String::new();
+    if compact && matches!(route, "search" | "evidence") && !strict && !stale_detected {
+        use recall::project::Report;
+        let zh = query.chars().any(crate::tokenize::is_cjk);
+        let mut dated: Vec<(usize, &str, Report)> = Vec::new();
+        let mut unexecuted_notes: Vec<String> = Vec::new();
+        for (idx, h) in res.hits.iter().enumerate() {
+            if h.tier == "dead" || h.doc_type != "session-excerpt" { continue; }
+            let state = if idx == 0 {
+                focus.map(|f| f.report)
+            } else { None }.unwrap_or_else(|| {
+                h.snippets.iter().find_map(|s| s.text.strip_prefix("**答**：").or_else(|| s.text.strip_prefix("**A**: ")))
+                    .map_or(Report::Statement, Report::from_answer)
+            });
+            if h.date.len() == 10 && chrono::NaiveDate::parse_from_str(&h.date, "%Y-%m-%d").is_ok() {
+                dated.push((idx + 1, h.date.as_str(), state));
+            }
+            if matches!(state, Report::Design | Report::Intent) && (idx > 0 || focus.is_none()) {
+                let lbl = match (state, zh) {
+                    (Report::Design, true) => format!("#{} 仅设计初稿/未实施代码", idx + 1),
+                    (Report::Intent, true) => format!("#{} 仅计划/未确认结果", idx + 1),
+                    (Report::Design, false) => format!("#{} design draft only", idx + 1),
+                    (Report::Intent, false) => format!("#{} plan/intent only", idx + 1),
+                    _ => continue,
+                };
+                unexecuted_notes.push(lbl);
+            }
+        }
+        let distinct_days: std::collections::HashSet<&str> = dated.iter().map(|(_, d, _)| *d).collect();
+        if dated.len() >= 2 && distinct_days.len() >= 2 {
+            dated.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(&b.0)));
+            let latest_day = dated.last().map(|d| d.1);
+            let items: Vec<String> = dated.iter().map(|(rk, day, st)| {
+                let mut tags = Vec::new();
+                if *st == Report::Intent { tags.push(if zh { "仅计划/未执行" } else { "plan/unexecuted" }); }
+                else if *st == Report::Design { tags.push(if zh { "仅设计初稿" } else { "design draft" }); }
+                if Some(*day) == latest_day { tags.push(if zh { "最新记录" } else { "latest" }); }
+                if tags.is_empty() { format!("#{rk}({day})") } else { format!("#{rk}({day}, {})", tags.join("·")) }
+            }).collect();
+            if zh {
+                out.push(format!("timeline: 时间先后 {}。下方列表按相关度而非时间排序；排在后面的较早记录不是“后续”变更，未执行的旧计划不能推翻更新的已执行记录。", items.join(" → ")));
+            } else {
+                out.push(format!("timeline: Chronological order: {}. Ranked by relevance, not time; earlier entries listed below are not later changes.", items.join(" -> ")));
+            }
+        } else if !unexecuted_notes.is_empty() {
+            timeline_extra_note = if zh {
+                format!("（注意：{}）", unexecuted_notes.join("、"))
+            } else {
+                format!(" (note: {})", unexecuted_notes.join(", "))
+            };
+        }
+    }
     out.push("recall:".into());
     let query_norm = compact_norm(query);
     let defer_context = evidence && res.whole_question && !res.partial && res.confidence != "low" && res.conflict.is_none()
         && res.history_matches.is_none() && res.missing_identifiers.is_empty()
         && res.hits.first().is_some_and(|top| top.doc_type == "session-excerpt"
             && top.snippets.iter().any(|s| s.text.starts_with("**答**") || s.text.starts_with("**A**")))
-        && !query.trim_end_matches(['?', '？']).contains(['?', '？', ';', '；'])
-        && !query.contains("，为什么") && !query.contains("，为何");
+        && !multi;
     for (rank, h) in res.hits.iter().enumerate() {
         let mut head = format!("- {} tier={}", h.rel, h.tier);
         if !h.status.is_empty() { head.push_str(&format!(" status={}", h.status)); }
@@ -571,12 +714,14 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
         }
         out.push(if evidence { head } else { format!("{head} score={}", h.score) });
         if let Some(ref ga) = h.generated_answer { out.push(format!("  answer (generated): {ga}")); }
-        let redundant_heading = compact && (rank > 0 || evidence) && h.doc_type == "session-excerpt"
+        let redundant_heading = compact && (rank > 0 || evidence || focus.is_some()) && h.doc_type == "session-excerpt"
             && h.conflict.is_none() && !h.snippets.is_empty()
             && (h.how.starts_with("会话摘录（") || h.how.starts_with("session excerpt ("));
         if !h.how.is_empty() && !redundant_heading { out.push(format!("  how: {}", h.how)); }
         let norm_how = compact_norm(&h.how);
         for sn in &h.snippets {
+            if focus.is_some() && rank==0 && (sn.text.starts_with("- **问**：<fork-context")
+                || sn.text.starts_with("- **Q**: <fork-context")) { continue; }
             if compact && !redundant_heading && !norm_how.is_empty() && compact_norm(&sn.text) == norm_how { continue; }
             if compact && h.conflict.is_none() && h.snippets.len() > 1 && sn.text
                 .strip_prefix("- **问**：").or_else(|| sn.text.strip_prefix("- **Q**: "))
@@ -614,11 +759,47 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
     }
     format_kb_block(&mut out, &res.kb, &vlang, 1);
     if res.deferred_link { out.push("linked questions: repeat with route=search to check each part (context)".into()); }
+    let mut emitted_answer_scope = false;
+    if scoped_history {
+        if let Some(top) = res.hits.first().filter(|h| h.doc_type == "session-excerpt"
+            && h.status == "imported" && h.conflict.is_none() && h.generated_answer.is_none()) {
+            let zh = query.chars().any(crate::tokenize::is_cjk);
+            // The question and title are never evidence of execution.
+            if let Some(answer) = top.snippets.iter().find_map(|s| s.text.strip_prefix("**答**：")
+                .or_else(|| s.text.strip_prefix("**A**: "))) {
+                use recall::project::Report;
+                let state = focus.map_or_else(|| Report::from_answer(answer), |f| f.report);
+                let instruction = if matches!(state, Report::Intent | Report::Design) {
+                    state.guidance(zh)
+                } else if zh {
+                    "仅按匹配的原答说明当时情况。提问、计划和规则均不能证明已执行。对象或结果不明就说无法确认，勿补写原因。"
+                } else {
+                    "Use only the matching reply. Requests, plans and rules do not prove execution. If uncertain, say so."
+                };
+                out.push(format!("answer_scope: {instruction}{timeline_extra_note}"));
+                emitted_answer_scope = true;
+            }
+        }
+    }
+    if !emitted_answer_scope && !timeline_extra_note.is_empty() {
+        out.push(format!("answer_scope: {}", timeline_extra_note.trim_matches(|c| matches!(c, '（' | '）' | '(' | ')' | ' '))));
+    }
     out.push(if evidence { "open_page: verify by line; repeat with route=search for context" }
         else if compact { "open_page: verify gaps in top source before claiming absence" } else { "open_page: read any relevant listed page needed to verify a sentence that answers the question" }.into());
     let live: Vec<String> = res.hits.iter().filter(|h| h.tier != "dead").map(|h| h.rel.clone()).collect();
-    log_query(vault, route, query, if widened { "ranked-recall-complete+widened" } else { "ranked-recall-complete" }, live.first().map(String::as_str).unwrap_or(""), &res.confidence, &live);
+    let top_sc = res.hits.iter().find(|h| h.tier != "dead").map(|h| h.score);
+    log_query(vault, route, query, if widened { "ranked-recall-complete+widened" } else { "ranked-recall-complete" }, live.first().map(String::as_str).unwrap_or(""), &res.confidence, &live, project_ctx, top_sc);
     Ok((out.join("\n"), stale_detected))
+}
+
+pub(crate) fn print_reply(text:&str)->i32{
+    use std::io::{self,Write};
+    let mut stdout=io::stdout().lock();
+    match writeln!(stdout,"{text}").and_then(|()|stdout.flush()){
+        Ok(())=>0,
+        Err(e) if e.kind()==io::ErrorKind::BrokenPipe=>0,
+        Err(e)=>{eprintln!("lmemory: cannot write reply: {e}");1}
+    }
 }
 
 pub fn cli_route(vault_opt: Option<&Path>, args: &[String]) -> i32 {
@@ -638,9 +819,9 @@ pub fn cli_route(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     if rname == "topics" && env::var("LMEMORY_TOPICS").ok().as_deref() != Some("1") { eprintln!("topics route disabled (set LMEMORY_TOPICS=1)"); return 2; }
     let q = if pos.len() > 1 { pos[1..].join(" ") } else { String::new() };
     let Ok(mut con) = index::connect(&index::cache_path(&v)) else { eprintln!("failed to open index db"); return 1; };
-    let pctx = RecallProjectCtx::local(&proj);
+    let pctx = crate::import::live::history::context(&v,rname,&proj,None);
     match execute_route_with_project(&v, &mut con, rname, &q, compact, true, pctx.as_ref()) {
-        Ok(text) => { println!("{text}"); 0 }
+        Ok(text) => print_reply(&text),
         Err(e) => { eprintln!("{e}"); 2 }
     }
 }
@@ -744,6 +925,77 @@ mod tests {
             recall::SnippetLine { line: 92, end_line: None, text: "**答**：后段命中窗口真实参数".into() },
         ];
         assert_eq!(best_anchor_snippet(&dual_ans).map(|s| s.line), Some(92));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_b_query_log_project_id_privacy_and_nolog() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-stage-b-route-{}", Utc::now().timestamp_nanos_opt().unwrap_or(3)));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let state = base.join("state");
+        let cache = base.join("cache");
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/项目/DemoProj")).unwrap();
+        fs::write(
+            vault.join("02 经验与方法/防错规则/项目/DemoProj/2026-12-30｜推送回调规则.md"),
+            "---\ntitle: 推送回调规则\ntype: guardrail\nstatus: active\nscope: project\nproject: \"DemoProj\"\nproject_root: /Users/alice/secret-workspace/DemoProj\nhow: \"识别完成后主动推送三方回调\"\n---\n\n- 正确规则：识别完成后主动推送三方回调\n",
+        ).unwrap();
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_CACHE_DIR", &cache);
+        _env.set("LMEMORY_EMBED", "0");
+        _env.remove("LMEMORY_NO_QUERY_LOG");
+
+        let mut con = index::connect(&index::cache_path(&vault)).unwrap();
+        index::refresh(&vault, &mut con, true).unwrap();
+        let ctx = recall::RecallProjectCtx {
+            project_root: "/Users/alice/secret-workspace/DemoProj".into(),
+            project_name: "DemoProj".into(),
+            ..Default::default()
+        };
+        let out = execute_route_with_project(&vault, &mut con, "correction", "识别完成后主动推送三方回调", true, false, Some(&ctx)).unwrap();
+        assert!(out.contains("识别完成后主动推送三方回调"), "out={out}");
+        let qlog_p = crate::config::vault_state_dir(&vault).join("queries.jsonl");
+        let qraw = fs::read_to_string(&qlog_p).unwrap();
+        assert!(!qraw.contains("/Users/alice/secret-workspace"), "plaintext root leaked: {qraw}");
+        let row: serde_json::Value = serde_json::from_str(qraw.lines().last().unwrap()).unwrap();
+        assert_eq!(row["project_id"].as_str().unwrap().len(), 16);
+        assert!(row["hit_count"].as_u64().unwrap() >= 1);
+        assert!(row["top_score"].as_f64().is_some());
+
+        // Under LMEMORY_NO_QUERY_LOG=1, zero additional bytes may be appended.
+        let size_before = fs::metadata(&qlog_p).unwrap().len();
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+        let _ = execute_route_with_project(&vault, &mut con, "correction", "识别完成后主动推送三方回调", true, false, Some(&ctx)).unwrap();
+        assert_eq!(fs::metadata(&qlog_p).unwrap().len(), size_before);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stage_c_timeline_and_design_scope_hints() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("lmemory-stage-c-route-{nanos}"));
+        let cache = root.join("cache");
+        let vault = root.join("vault");
+        let exc = vault.join("05 时间日志/会话摘录");
+        fs::create_dir_all(&exc).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            exc.join("2026-11-19｜上下文改成1M（s1）.md"),
+            "---\ntitle: 上下文改成1M\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2026-11-19\nproject: DemoApp\nproject_root: /opt/demo\nturns: 1\n---\n\n- **问**：把gpt上下文改成1M\n  **答**：我会核对官方规格，看看能否把实际窗口调到1M。\n",
+        ).unwrap();
+        fs::write(
+            exc.join("2026-12-13｜上下文改成500k（s2）.md"),
+            "---\ntitle: 上下文改成500k\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2026-12-13\nproject: DemoApp\nproject_root: /opt/demo\nturns: 1\n---\n\n- **问**：把gpt上下文改成500k\n  **答**：已将本机 68 个模型统一设为 500K，并已通过新进程验证。\n",
+        ).unwrap();
+        let mut con = index::connect(&cache.join("idx.sqlite")).unwrap();
+        index::refresh_with_embed(&vault, &mut con, false, false).unwrap();
+        let ctx = RecallProjectCtx::from_arg("/opt/demo").unwrap();
+        let out = execute_route_with_project(&vault, &mut con, "search", "gpt上下文窗口改成多少", true, false, Some(&ctx)).unwrap();
+        assert!(out.contains("timeline: 时间先后"), "out={out}");
+        assert!(out.contains("2026-11-19") && out.contains("2026-12-13") && out.contains("最新记录"), "out={out}");
+        assert!(out.contains("仅计划/未执行"), "out={out}");
         let _ = fs::remove_dir_all(&root);
     }
 }

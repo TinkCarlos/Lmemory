@@ -366,7 +366,15 @@ static SLASH_CMD_START_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 static TASK_LOCATOR_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?is)(?:第\s*\d+(?:\s*[-–—]\s*\d+)?\s*行|1[）)].*2[）)]|轻量修复|只读核对|只读审计|隔离对比|评估暴露出|origin/|Jenkins|Phase\s*\d)").unwrap()
+    Regex::new(r"(?is)(?:第\s*\d+(?:\s*[-–—]\s*\d+)?\s*行|1[）)].*2[）)]|轻量修复|只读核对|只读审计|隔离对比|评估暴露出|origin/|Jenkins|Phase\s*\d|\bREQ-\d+\b)").unwrap()
+});
+
+static COMPOSITE_NUMBERED_TASKS_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)(?:(?:^|[\s，。；：\n])(?:1[.)）、]|（1）|\(1\))\s*\S[\s\S]{4,}(?:^|[\s，。；：\n])(?:2[.)）、]|（2）|\(2\))\s*\S|①[\s\S]{2,}②)").unwrap()
+});
+
+static TURN_DELIVERY_ONE_OFF_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:完成后(?:仅|只)返回|我?看+下效果|看看效果|先不改|暂不(?:改|发布|提交)|(?:^|[，,。；;\s])(?:只|仅)返回)").unwrap()
 });
 
 static DURABLE_RULE_HEAD_RE: Lazy<Regex> = Lazy::new(|| {
@@ -379,7 +387,15 @@ pub fn is_non_guardrail_one_off_prompt(text: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if SQL_OR_FENCE_RE.is_match(trimmed) || ONE_OFF_COMMIT_AUTH_RE.is_match(trimmed) || ONE_OFF_TASK_PROMPT_RE.is_match(trimmed) {
+    if SQL_OR_FENCE_RE.is_match(trimmed)
+        || ONE_OFF_COMMIT_AUTH_RE.is_match(trimmed)
+        || ONE_OFF_TASK_PROMPT_RE.is_match(trimmed)
+        || COMPOSITE_NUMBERED_TASKS_RE.is_match(trimmed)
+        || TURN_DELIVERY_ONE_OFF_RE.is_match(trimmed)
+    {
+        return true;
+    }
+    if trimmed.chars().count() > 100 && !DURABLE_RULE_HEAD_RE.is_match(trimmed) && TASK_LOCATOR_RE.is_match(trimmed) {
         return true;
     }
     if SLASH_CMD_START_RE.is_match(trimmed)
@@ -639,7 +655,7 @@ pub(crate) fn normalize_llm_item(it: &mut MemoryItem, project: &str) {
 /// Unified language-agnostic LLM structured reflection returning durable items + Skill lifecycle actions.
 pub(crate) const INVALID_REFLECTION: &str = "invalid or incomplete LLM reflection response";
 
-pub fn reflect_from_turns_llm(
+pub(crate) fn reflect_from_turns_llm(
     vault: &Path,
     agent: &str,
     project: &str,
@@ -649,6 +665,7 @@ pub fn reflect_from_turns_llm(
     project_root: &str,
     cli_opt: Option<&str>,
     model_opt: Option<&str>,
+    permit: Option<&crate::import::admission::Permit<'_>>,
 ) -> Result<ReflectionResult, String> {
     if turns.is_empty() {
         return Ok(ReflectionResult::default());
@@ -753,7 +770,7 @@ pub fn reflect_from_turns_llm(
             idx,
             chunk
         );
-        let raw = match crate::llm::complete_for_agent(Some(vault), &prompt, "distill", Some(agent), cli_opt, model_opt) {
+        let raw = match crate::llm::complete_for_agent(Some(vault), &prompt, "distill", Some(agent), cli_opt, model_opt, permit) {
             Ok(r) => r,
             Err(e) => {
                 if covered_turns > 0 {
@@ -1165,7 +1182,7 @@ pub fn extract_guardrails_from_vault(
     let (mut llm_map, mut llm_used, mut llm_failed_batches, mut failed_files) = (HashMap::new(), false, 0usize, HashSet::new());
     let allowed = |c: &CandTurn| {
         crate::import::read_import_state().is_ok_and(|st| st.applies_to(vault)
-            && st.consent == policy.consent && st.distill == policy.distill && st.cli == policy.cli)
+            && st==policy)
             && crate::import::agent_allowed(&c.agent)
             && !crate::import::excluded_project(&c.project_root)
             && (c.session.is_empty() || crate::capture::session_opt_out_status(&c.agent, &c.session) == Ok(false))
@@ -1218,14 +1235,17 @@ pub fn extract_guardrails_from_vault(
                     continue;
                 }
             };
-            let reply=crate::llm::complete_for_agent(Some(vault), &prompt, "guardrails", Some(&chunk[0].agent), cli.as_deref(), model_opt);
+            let reply=crate::llm::maintenance(vault,&prompt,"guardrails",Some(&chunk[0].agent),cli.as_deref(),model_opt,&batch,&||{
+                if chunk.iter().copied().all(&allowed){Ok(())}else{Err("permission_changed".into())}
+            });
             if let Ok(reply) = reply {
                 if let (Some(s), Some(e)) = (reply.find('{'), reply.rfind('}')) {
                     if s <= e {
                         if let Ok(parsed) = serde_json::from_str::<LlmBatchResp>(&reply[s..=e]) {
                             let mut missing: HashMap<_, _> = chunk.iter().map(|c| (c.id.as_str(), c.user_text.as_str())).collect();
-                            if parsed.items.iter().all(|it| missing.remove(it.id.as_str()).is_some_and(|user| !it.keep || it.rule.trim() == user))
-                                && missing.is_empty() {
+                            if parsed.items.iter().all(|it| missing.remove(it.id.as_str()).is_some_and(|user| {
+                                !it.keep || it.rule.trim() == user || evidence::match_rule_clause(user, it.rule.trim()).is_some()
+                            })) && missing.is_empty() {
                                 llm_used = true; ok = true;
                                 for it in parsed.items { llm_map.insert(it.id.clone(), it); }
                             }
@@ -1235,6 +1255,8 @@ pub fn extract_guardrails_from_vault(
                 if ok {
                     let files = chunk.iter().map(|c| c.source_rel.clone()).collect::<HashSet<_>>();
                     accepted_batches.push((batch, files));
+                } else {
+                    let _ = requests.release_if_unbilled(&batch);
                 }
             } else if let Err(e)=reply {
                 let reason=requests.error(&batch,&e);
@@ -1257,6 +1279,9 @@ pub fn extract_guardrails_from_vault(
 
     let mut review_count = 0;
     for c in cands.iter().chain(&reviews) {
+        let _policy=match crate::import::privacy::policy_lock(){
+            Ok(lock)=>lock,Err(e)=>{eprintln!("guardrail permission check failed: {e}");failed_files.insert(c.source_rel.clone());write_failed+=1;continue;}
+        };
         if !allowed(c) {
             failed_files.insert(c.source_rel.clone());
             write_failed += 1;
@@ -1285,29 +1310,38 @@ pub fn extract_guardrails_from_vault(
             }
             continue;
         };
-        if use_llm && !llm_map.contains_key(&c.id) { continue; }
-        let scope = evidence::rule_scope(&c.user_text, &c.project);
+        let (eff_rule, eff_cat) = if use_llm {
+            let Some(item) = llm_map.get(&c.id) else { continue; };
+            if let Some((matched, cat)) = evidence::match_rule_clause(&c.user_text, item.rule.trim()) {
+                (matched, Some(cat))
+            } else {
+                (c.user_text.clone(), c.category.clone())
+            }
+        } else {
+            (c.user_text.clone(), c.category.clone())
+        };
+        let scope = evidence::rule_scope(&eff_rule, &c.project);
         let scope_s = (!scope.is_empty()).then_some(scope.as_str());
         if dry_run {
             let (sc, conf, pn, _) = crate::ops::resolve_guardrail_scope(
-                scope_s, &c.user_text, &c.prev_ans, "",
+                scope_s, &eff_rule, &c.prev_ans, "",
                 (!c.project.is_empty()).then_some(c.project.as_str()),
                 (!c.project_root.is_empty()).then_some(c.project_root.as_str()),
                 zones::lang(vault) == "en",
             );
             items_out.push(serde_json::json!({
                 "source": c.source_rel, "scope": sc, "confidence": conf, "project": pn,
-                "category": c.category, "when": "", "wrong": c.prev_ans, "rule": c.user_text, "turn": c.turn, "at": c.at,
+                "category": eff_cat, "when": "", "wrong": c.prev_ans, "rule": eff_rule, "turn": c.turn, "at": c.at,
             }));
             continue;
         }
         let src_link = format!("[[{}]]", c.source_rel.strip_suffix(".md").unwrap_or(&c.source_rel));
         match crate::ops::upsert_guardrail(vault, &crate::ops::GuardrailInput {
-            new_text: &c.user_text, old_text: (!c.prev_ans.is_empty()).then_some(c.prev_ans.as_str()),
+            new_text: &eff_rule, old_text: (!c.prev_ans.is_empty()).then_some(c.prev_ans.as_str()),
             scope: scope_s, evidence_at: (!c.at.is_empty()).then_some(c.at.as_str()), evidence_turn: c.turn,
             project: (!c.project.is_empty()).then_some(c.project.as_str()),
             project_root: (!c.project_root.is_empty()).then_some(c.project_root.as_str()),
-            category: c.category.as_deref(), source: Some("lmemory-guardrails-extract"), source_ref: Some(&src_link),
+            category: eff_cat.as_deref(), source: Some("lmemory-guardrails-extract"), source_ref: Some(&src_link),
             commit_git: false, ..Default::default()
         }) {
             Ok(res) => {
@@ -1315,7 +1349,7 @@ pub fn extract_guardrails_from_vault(
                 let verdict = if res.mode == "candidate" { format!("needs review {}", res.run) }
                     else { format!("holds → [[{}]]", res.written.strip_suffix(".md").unwrap_or(&res.written)) };
                 verdicts.insert(&c.id, verdict);
-                items_out.push(serde_json::json!({"written": res.written, "mode": res.mode, "category": c.category, "source": c.source_rel, "turn": c.turn, "at": c.at}));
+                items_out.push(serde_json::json!({"written": res.written, "mode": res.mode, "category": eff_cat, "source": c.source_rel, "turn": c.turn, "at": c.at}));
             }
             Err(e) => {
                 eprintln!("guardrail write failed for {}: {e}", c.source_rel);
@@ -1681,5 +1715,60 @@ mod tests {
         assert!(!durable_requirement("In all projects, debugging flaky CI timing issues by pinning seeds"));
         assert!(!durable_requirement("全局规则同步到多个宿主目录时未校验写入结果，导致空目录误报成功"));
         assert!(!rule_signal("查一下跨项目检索的设计"));
+    }
+
+    #[test]
+    fn stage_b_clause_level_guardrail_binding_and_composite_blocking() {
+        let req17_composite = "使用现有额度账本、请求回执和进程重启日志，在隔离环境核验 REQ-17 最后一次额度超时后的恢复行为。禁止新增模拟数据、调用付费模型或修改现用库，完成后仅返回核验结论及证据。 修复 Lmemory 的规则作用范围问题，保留自动巡检只读保护，避免误拦截明确授权的数据库维护。 另外在每次对话结束后如果有更新或者新增的skill，错误总结，要展示出来，我看看下效果";
+        assert!(is_non_guardrail_one_off_prompt(req17_composite));
+        let turns = [RawTurnRef { hm: "14:20", ask: req17_composite, answer: "已核验并修复", actions: &[] }];
+        assert!(extract_from_turns_local("Lmemory", &turns, 0).is_empty());
+
+        let numbered = "1. 修复导出接口分页问题\n2. 禁止修改旧表结构\n3. 完成后只返回单测结果";
+        assert!(is_non_guardrail_one_off_prompt(numbered));
+        let num_turns = [RawTurnRef { hm: "10:00", ask: numbered, answer: "ok", actions: &[] }];
+        assert!(extract_from_turns_local("Lmemory", &num_turns, 0).is_empty());
+        let mut bare_subitem = MemoryItem { kind: "guardrail".into(), value: "禁止修改旧表结构".into(), turn_idx: 1, ..Default::default() };
+        assert!(!bind_item(&mut bare_subitem, &num_turns, 0, 1, "Lmemory", "codex"));
+
+        // Fenced code blocks and inline quoted text must never bind as standing user rules.
+        let fenced_turn = [RawTurnRef { hm: "10:05", ask: "帮我看下这段文档：\n```md\n以后每次提交前必须先运行定向测试。\n```", answer: "ok", actions: &[] }];
+        let mut fenced_it = MemoryItem { kind: "guardrail".into(), value: "以后每次提交前必须先运行定向测试".into(), turn_idx: 1, ..Default::default() };
+        assert!(!bind_item(&mut fenced_it, &fenced_turn, 0, 1, "Lmemory", "codex"));
+        let quoted_turn = [RawTurnRef { hm: "10:06", ask: "旧文档写着：“先停流量。以后每次发布前必须手动重启所有节点。”这还对吗？", answer: "不对", actions: &[] }];
+        let mut quoted_it = MemoryItem { kind: "guardrail".into(), value: "以后每次发布前必须手动重启所有节点".into(), turn_idx: 1, ..Default::default() };
+        assert!(!bind_item(&mut quoted_it, &quoted_turn, 0, 1, "Lmemory", "codex"));
+
+        // Whole-turn guardrail bind on composite prompt must be rejected.
+        let mut whole_it = MemoryItem { kind: "guardrail".into(), value: req17_composite.into(), turn_idx: 1, ..Default::default() };
+        assert!(!bind_item(&mut whole_it, &turns, 0, 1, "Lmemory", "antigravity"));
+
+        // One-off delivery clause inside composite prompt must also be rejected.
+        let mut one_off_clause = MemoryItem {
+            kind: "guardrail".into(),
+            value: "禁止新增模拟数据、调用付费模型或修改现用库，完成后仅返回核验结论及证据".into(),
+            turn_idx: 1,
+            ..Default::default()
+        };
+        assert!(!bind_item(&mut one_off_clause, &turns, 0, 1, "Lmemory", "antigravity"));
+
+        // Independent standing clause inside composite prompt binds cleanly without absorbing the whole prompt!
+        let mut clean_clause = MemoryItem {
+            kind: "guardrail".into(),
+            value: "在每次对话结束后如果有更新或者新增的skill，错误总结，要展示出来".into(),
+            when: "对话结束后新增skill或错误总结".into(),
+            turn_idx: 1,
+            ..Default::default()
+        };
+        assert!(bind_item(&mut clean_clause, &turns, 0, 1, "Lmemory", "antigravity"));
+        assert_eq!(clean_clause.value, "在每次对话结束后如果有更新或者新增的skill，错误总结，要展示出来");
+        assert!(!clean_clause.value.contains("REQ-17"));
+
+        // Dropping a condition inside a single sentence (splitting at comma) must be rejected.
+        let cond_turn = [RawTurnRef { hm: "15:00", ask: "除非获得用户明确书面授权，否则严禁执行线上数据库写入。", answer: "收到", actions: &[] }];
+        let mut dropped_cond = MemoryItem { kind: "guardrail".into(), value: "否则严禁执行线上数据库写入".into(), turn_idx: 1, ..Default::default() };
+        assert!(!bind_item(&mut dropped_cond, &cond_turn, 0, 1, "Lmemory", "codex"));
+        let mut full_cond = MemoryItem { kind: "guardrail".into(), value: "除非获得用户明确书面授权，否则严禁执行线上数据库写入".into(), turn_idx: 1, ..Default::default() };
+        assert!(bind_item(&mut full_cond, &cond_turn, 0, 1, "Lmemory", "codex"));
     }
 }

@@ -114,7 +114,7 @@ fn page_eligible_for_lock(vault: &Path, row: &AliasRow, query: &str, today: &str
     if kb::is_kb_rel(vault, &row.rel) { return None; }
     let text = fs::read_to_string(&p).ok()?;
     let (meta, body) = split_frontmatter(&text);
-    if is_secret_page(&zones::canon(vault, &row.rel), &meta) || meta.get("type").map(String::as_str) == Some("session-excerpt") || !in_force(&meta, today) {
+    if crate::import::privacy::hidden_page(vault,&meta,&text) || is_secret_page(&zones::canon(vault, &row.rel), &meta) || meta.get("type").map(String::as_str) == Some("session-excerpt") || !in_force(&meta, today) {
         return None;
     }
     if meta.get("type").is_some_and(|x| x == "guardrail") && meta.get("status").is_none_or(|s| s != "active") {

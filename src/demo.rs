@@ -78,19 +78,18 @@ fn rewrite_template_links(text: &str, pairs: &[(String, String)]) -> String {
     subs.into_iter().fold(text.to_string(), |acc, (s, d)| if s.is_empty() { acc } else { acc.replace(&s, &d) })
 }
 
-pub fn build_demo_vault(root: &Path, lang: &str) -> PathBuf {
-    let vault = root.join("vault");
-    let _ = fs::create_dir_all(&vault);
+pub(crate) fn template_files(lang: &str) -> Vec<(String,String)> {
+    let mut files = Vec::new();
     let is_zh = lang == "zh";
     if is_zh {
-        for &(rel, body) in TEMPLATE_ZH_FILES { write_rel_file(&vault, rel, body); }
+        for &(rel, body) in TEMPLATE_ZH_FILES { files.push((rel.to_owned(), body.to_owned())); }
     } else {
         let zt = ZoneTable::parse(ZONES_EN_PSV);
-        write_rel_file(&vault, "lmemory-zones.psv", ZONES_EN_PSV);
+        files.push(("lmemory-zones.psv".into(), ZONES_EN_PSV.into()));
         for &(rel, body) in TEMPLATE_EN_FILES {
             let dst = zt.real(rel);
             let txt = if rel.ends_with(".md") { rewrite_template_links(body, &zt.pairs) } else { body.to_string() };
-            write_rel_file(&vault, &dst, &txt);
+            files.push((dst,txt));
         }
         let mapped: Vec<String> = DEFAULT_CANONICAL_PSV.lines().map(|l| {
             let p: Vec<_> = l.split('|').collect();
@@ -99,9 +98,15 @@ pub fn build_demo_vault(root: &Path, lang: &str) -> PathBuf {
                 format!("{}|{}|{}|{}", p[0], al, zt.real(p[2].trim()), p[3])
             } else { l.into() }
         }).collect();
-        write_rel_file(&vault, &zt.real("90 系统文件/canonical_sources.psv"), &format!("{}\n", mapped.join("\n")));
+        files.push((zt.real("90 系统文件/canonical_sources.psv"), format!("{}\n",mapped.join("\n"))));
     }
+    files
+}
 
+pub fn build_demo_vault(root: &Path, lang: &str) -> PathBuf {
+    let vault = root.join("vault");
+    let is_zh = lang=="zh";
+    for (rel, body) in template_files(lang) { write_rel_file(&vault,&rel,&body); }
     let rules_dir = zones::path(&vault, "02 经验与方法");
     let _ = fs::create_dir_all(&rules_dir);
     let pages: &[(&str, &str, &str, &str, &str)] = if is_zh {

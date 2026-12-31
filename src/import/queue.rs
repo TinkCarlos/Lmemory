@@ -28,7 +28,10 @@ struct Plan {
 }
 
 pub(super) fn key(sess: &RawSession, day: NaiveDate) -> String {
-    sha256_hex(format!("{}\0{}\0{day}", sess.agent, sess.session_id).as_bytes())
+    session_key(&sess.agent,&sess.session_id,day)
+}
+pub(super) fn session_key(agent:&str,sid:&str,day:NaiveDate)->String {
+    sha256_hex(format!("{agent}\0{sid}\0{day}").as_bytes())
 }
 
 pub(super) fn source_id(path: &Path) -> String {
@@ -104,6 +107,10 @@ pub(super) fn publish(v: &Path, st: &ImportState, batch: usize, mut jobs: Vec<Jo
     });
     let plan = Plan { revision_version: 2, generation: st.queue_id.clone(), batch, jobs };
     write_verified(&manifest(v, &st.queue_id), &serde_json::to_vec(&plan).map_err(|e| e.to_string())?)
+}
+
+pub(super) fn owns_request(v:&Path,id:&str,token:&str)->Result<bool,String>{
+    Ok(sha256_hex(&fs::read(receipt(v,id)).map_err(|e|e.to_string())?)==token)
 }
 
 fn read_receipt(v: &Path, id: &str) -> Result<Value, String> {
@@ -184,17 +191,67 @@ pub(super) fn acknowledge(v: &Path, id: &str, generation: &str, token: &str, sta
     Ok(())
 }
 
+fn unheld_unbilled_cli(row: &Value, id: &str, caller_owns_lock: bool) -> Result<bool, String> {
+    let status = row["status"].as_str();
+    if !matches!(status, Some("running" | "unknown" | "received")) {
+        return Ok(false);
+    }
+    let req_opt = row["request_id"].as_str().filter(|s| !s.is_empty());
+    let proven_cli = if matches!(status, Some("unknown" | "received")) {
+        // Unknown or unpublished received receipts always require positive request-level CLI proof.
+        match req_opt {
+            Some(req) => admission::cli_only_request(req) == Ok(true),
+            None => false,
+        }
+    } else if row["channel"] == "cli" {
+        match req_opt {
+            Some(req) => admission::paid_api_touched(req) == Ok(false),
+            None => row["requests"].as_u64().unwrap_or(0) == 0,
+        }
+    } else if let Some(req) = req_opt {
+        admission::cli_only_request(req) == Ok(true)
+    } else {
+        false
+    };
+    let held = if caller_owns_lock { false } else { active(id)? };
+    Ok(proven_cli && !held)
+}
+
+#[cfg(test)]
 pub(super) fn uncertain(v: &Path, id: &str) -> Result<bool, String> {
-    Ok(matches!(read_receipt(v, id)?["status"].as_str(), Some("running" | "unknown")))
+    uncertain_with_lock(v, id, false)
+}
+
+pub(super) fn uncertain_with_lock(v: &Path, id: &str, caller_owns_lock: bool) -> Result<bool, String> {
+    let row = read_receipt(v, id)?;
+    if unheld_unbilled_cli(&row, id, caller_owns_lock)? {
+        return Ok(false);
+    }
+    Ok(matches!(row["status"].as_str(), Some("running" | "unknown")))
 }
 
 // Capture, nightly imports and history share a single receipt per session day.
 // Only a newly authorized review may revisit a previously settled generation.
 pub(super) fn blocks_submission(v: &Path, id: &str, revision: &str, start: usize, review: bool, generation: &str) -> Result<bool, String> {
+    blocks_submission_with_lock(v, id, revision, start, review, generation, false)
+}
+
+pub(super) fn blocks_submission_with_lock(
+    v: &Path,
+    id: &str,
+    revision: &str,
+    start: usize,
+    review: bool,
+    generation: &str,
+    caller_owns_lock: bool,
+) -> Result<bool, String> {
     let row = read_receipt(v, id)?;
+    if unheld_unbilled_cli(&row, id, caller_owns_lock)? {
+        return Ok(false);
+    }
     Ok(match row["status"].as_str() {
         Some("running" | "unknown" | "needs_review" | "changed") => true,
-        Some("failed") => row["not_submitted"] != true,
+        Some("failed") => row["not_submitted"] != true && row["not_submitted_to_paid_api"] != true,
         Some("complete" | "empty" | "covered") if !review || row["generation"] == generation => {
             start == 0 || row["input_revision"] == revision
                 || row["review_offset"].as_u64().is_some_and(|offset| offset > start as u64)
@@ -204,8 +261,13 @@ pub(super) fn blocks_submission(v: &Path, id: &str, revision: &str, start: usize
 }
 
 pub(super) fn received(v: &Path, id: &str) -> Result<Option<String>, String> {
+    received_with_lock(v, id, false)
+}
+
+pub(super) fn received_with_lock(v: &Path, id: &str, caller_owns_lock: bool) -> Result<Option<String>, String> {
     let row = read_receipt(v, id)?;
     if row["status"] != "received" { return Ok(None); }
+    if unheld_unbilled_cli(&row, id, caller_owns_lock)? { return Ok(None); }
     row["input_revision"].as_str().map(|r| Some(r.to_owned()))
         .ok_or_else(|| "unpublished model response without an input revision".into())
 }
@@ -227,9 +289,16 @@ fn active(id: &str) -> Result<bool, String> {
 }
 
 fn status(v: &Path, job: &Job, plan: &Plan) -> Result<String, String> {
+    status_with_lock(v, job, plan, false)
+}
+
+fn status_with_lock(v: &Path, job: &Job, plan: &Plan, caller_owns_lock: bool) -> Result<String, String> {
     let row = read_receipt(v, &job.id)?;
-    if matches!(row["status"].as_str(), Some("running" | "received")) && active(&job.id)? {
+    if matches!(row["status"].as_str(), Some("running" | "received")) && !caller_owns_lock && active(&job.id)? {
         return Ok("running".into());
+    }
+    if unheld_unbilled_cli(&row, &job.id, caller_owns_lock)? {
+        return Ok("pending".into());
     }
     if matches!(row["status"].as_str(), Some("running" | "unknown")) {
         return Ok("unknown".into());
@@ -239,7 +308,7 @@ fn status(v: &Path, job: &Job, plan: &Plan) -> Result<String, String> {
     }
     // A legacy failure may have been a paid but unparsable reply.
     if (plan.revision_version == 0 && !row.is_null() && row["generation"] != plan.generation)
-        || (row["status"] == "failed" && row["not_submitted"] != true)
+        || (row["status"] == "failed" && row["not_submitted"] != true && row["not_submitted_to_paid_api"] != true)
         || row["needs_review"] == true {
         return Ok("needs_review".into());
     }
@@ -262,16 +331,27 @@ pub(super) fn record(v: &Path, id: &str, generation: &str, state: &str, stats: &
     let mut row = json!({"generation":generation,"status":state,"at":Utc::now().to_rfc3339(),
         "review_offset":stats.review_offset,"new_items":stats.new_items,"review_candidates":stats.candidates,
         "conflicts":stats.conflicts,"rejected_items":stats.rejected_items,"rejected_actions":stats.rejected_actions});
+    if let Some(request)=&stats.request_id {
+        row["request_id"]=json!(request);
+        row["requests"]=json!(stats.requests);
+        row["request_ms"]=json!(stats.request_ms);
+    }
     if let Some(revision) = &stats.received_revision {
         row["model_received"] = json!(true);
         row["input_revision"] = json!(revision);
+    }
+    if stats.cli_only {
+        row["channel"] = json!("cli");
     }
     if state == "received" {
         // Candidates are not committed items.
         row["new_items"] = json!(0);
     }
-    if state == "failed" && stats.sessions == 0 && stats.received_revision.is_none() {
+    if state == "failed" && ((stats.sessions == 0 && stats.received_revision.is_none()) || stats.cli_only) {
         row["not_submitted"] = json!(true);
+        if stats.cli_only {
+            row["not_submitted_to_paid_api"] = json!(true);
+        }
     }
     if stats.review_offset.is_some() {
         row["review_state"] = json!(state);
@@ -295,9 +375,12 @@ pub(super) fn record(v: &Path, id: &str, generation: &str, state: &str, stats: &
 }
 
 fn load_day(
-    job: &Job, day: NaiveDate, paths: &HashMap<String, PathBuf>, existing: &ExistingPages,
+    v:&Path, job: &Job, day: NaiveDate, paths: &HashMap<String, PathBuf>, _existing: &ExistingPages,
     progress: &mut ImportProgress, format: ActionFormat, offline: bool,
 ) -> Result<Option<(RawSession, Vec<RawTurn>)>, String> {
+    let format=if offline && progress.legacy_queue && job.agent=="codex"{
+        if format.legacy(){ActionFormat::ReceiptLegacy}else{ActionFormat::ReceiptV1}
+    }else{format};
     let mut origin: Option<RawSession> = None;
     let mut turns = Vec::new();
     for source in &job.sources {
@@ -309,6 +392,8 @@ fn load_day(
                 return Err("ambiguous Codex archive source".into());
             }
         }
+        if privacy::blocked_source(&job.agent,path)? {return Ok(None);}
+        if !offline {progress.sources.push(admission::Source::capture(path)?);}
         let sessions = if job.agent == "opencode" {
             sources::read_opencode(path, Some(job.database_session.as_deref().ok_or("missing database session")?))?
         } else {
@@ -318,16 +403,14 @@ fn load_day(
             if key(&s, day) != job.id {
                 continue;
             }
-            if s.nocapture {
+            if s.marker==CaptureMark::Skip{return Ok(None);}
+            if s.marker==CaptureMark::User {
                 if offline { return Ok(None); }
-                // A marker added after enqueue must also protect the previously imported excerpt.
-                crate::capture::persist_session_opt_out(&s.agent, &s.session_id)?;
-                if !crate::capture::session_opt_out_status(&s.agent, &s.session_id)? {
-                    return Err("session opt-out was not persisted".into());
-                }
+                let marker=privacy::request(v,&s.agent,&s.session_id,&s.cwd,"user_marker")?;
+                privacy::resume(v,&marker)?;
                 return Ok(None);
             }
-            if is_excluded_eval_session(&s) || skip_session(existing, &s, s.nocapture, progress, None, true)? {
+            if is_excluded_eval_session(&s) || skip_session(v, &s, s.marker, progress, true)? {
                 return Ok(None);
             }
             turns.extend(std::mem::take(&mut s.turns).into_iter().filter(|t| t.day == day));
@@ -379,20 +462,29 @@ fn verified_excerpt(v: &Path, existing: &ExistingPages, s: &RawSession, day: Nai
     };
     if !evidence_intact(&raw, Some(turns), false) { return Ok(None); }
     let first = meta.contains_key("turn_evidence").then_some(1);
-    let rendered = render_excerpt_page(en, &s.agent, &s.session_id, day, "", "", "", turns, "", "", 0, "", 1, 1, first);
+    let rendered = render_excerpt_page(en, Some(turns.len()), &s.agent, &s.session_id, day, "", "", "", turns, "", "", 0, "", 1, 1, first);
     Ok(match (evidence(&raw), evidence(&rendered)) {
         (Some(actual), Some(expected)) if actual.trim_end() == expected.trim_end() => Some(covered),
         _ => None,
     })
 }
 
+fn effective_cli<'a>(st: &'a ImportState, cli_ov: Option<&'a str>) -> Option<&'a str> {
+    let saved = st.cli.trim();
+    if !saved.is_empty() && saved != "auto" {
+        Some(saved)
+    } else {
+        cli_ov.map(str::trim).filter(|s| !s.is_empty()).or((!saved.is_empty()).then_some(saved))
+    }
+}
+
 fn process(
     v: &Path, st: &ImportState, job: &Job, paths: &HashMap<String, PathBuf>,
-    existing: &ExistingPages, progress: &mut ImportProgress, offline: bool,
+    existing: &ExistingPages, progress: &mut ImportProgress, cli_ov: Option<&str>, offline: bool,
 ) -> Result<&'static str, String> {
     if st.local_only(&job.agent) {return Ok("excluded");}
     let day = NaiveDate::parse_from_str(&job.day, "%Y-%m-%d").map_err(|e| e.to_string())?;
-    let Some((s, turns)) = load_day(job, day, paths, existing, progress, ActionFormat::Current, offline)?
+    let Some((s, turns)) = load_day(v,job, day, paths, existing, progress, ActionFormat::Current, offline)?
         else { return Ok("excluded") };
     if turns.is_empty() || !turns.iter().map(turn_fingerprint).eq(job.turns.iter().cloned()) {
         return Ok("changed");
@@ -401,7 +493,7 @@ fn process(
         if !progress.legacy_queue || !matches!(job.agent.as_str(), "codex" | "pi" | "antigravity" | "claude-code") {
             return Ok("changed");
         }
-        let Some((original, old)) = load_day(job, day, paths, existing, progress, ActionFormat::Legacy, offline)?
+        let Some((original, old)) = load_day(v,job, day, paths, existing, progress, ActionFormat::Legacy, offline)?
             else { return Ok("excluded") };
         if revision(&original, &old) != job.revision || original.cwd != s.cwd || old.len() != turns.len()
             || old.iter().zip(&turns).any(|(a,b)| a.ts != b.ts || a.hm != b.hm || a.ask != b.ask || a.answer != b.answer) {
@@ -418,11 +510,12 @@ fn process(
         progress.review_offset = Some(progress.review_offset.unwrap_or_default().max(covered));
     }
     if offline {return Ok("deferred");}
+    if turns.iter().any(|t| !t.eligible()) {return Ok("needs_review");}
     let folder = zones::path(v, FOLDER_DEFAULT);
     if !slice_needs_distill(&s, day, &turns, existing, job.reprocess) {
         return Ok("covered");
     }
-    let cli = (!st.cli.trim().is_empty()).then_some(st.cli.as_str());
+    let cli = effective_cli(st, cli_ov);
     let (_, produced, failed, _, _) = write_session_day_pages(
         v,
         &folder,
@@ -500,7 +593,7 @@ fn reconcile(v: &Path, st: &ImportState, plan: &Plan, paths: &HashMap<String, Pa
             }
         }
         let state = if progress.checked_excerpt.is_some() { "needs_review" }
-            else { process(v, st, j, paths, &existing, &mut progress, true)? };
+            else { process(v, st, j, paths, &existing, &mut progress, None, true)? };
         if state == "needs_review" && progress.checked_excerpt.is_none() {
             *counts.entry("unverified").or_default() += 1;
             continue;
@@ -513,12 +606,13 @@ fn reconcile(v: &Path, st: &ImportState, plan: &Plan, paths: &HashMap<String, Pa
             || !current.includes(&j.agent) || current.exclude_roots != st.exclude_roots {
             return Err("history authorization changed".into());
         }
+        let _owner=try_acquire_named_lock(&format!("history-{}",j.id)).map_err(|e|e.to_string())?.ok_or("session day busy")?;
         let _publish = acquire_named_lock(&format!("publish-{}",j.id)).map_err(|e|e.to_string())?;
         let Some((path, digest)) = &progress.checked_excerpt else { continue; };
         if path.is_symlink() || sha256_hex(&fs::read(path).map_err(|e|e.to_string())?) != *digest {
             return Err("history excerpt changed".into());
         }
-        if read_receipt(v, &j.id)? != row || active(&j.id)? { return Err("history receipt changed".into()); }
+        if read_receipt(v, &j.id)? != row { return Err("history receipt changed".into()); }
         record(v, &j.id, &plan.generation, state, &progress)?;
     }
     Ok(json!({"import":if dry {"dry-run"} else {"reconciled"}, "reconciled":counts}))
@@ -528,7 +622,11 @@ fn reconcile(v: &Path, st: &ImportState, plan: &Plan, paths: &HashMap<String, Pa
 // act on a stale receipt, or race an in-flight import.
 pub(super) fn confirm_unexecuted(v: &Path, id: &str, revision: &str, dry: bool) -> Result<(), String> {
     let _lock = if dry { None } else { Some(acquire_named_lock("import").map_err(|e| e.to_string())?) };
-    if !uncertain(v, id)? || unresolved(v, id)?["revision"] != revision {
+    let _owner=if dry{None}else{
+        if id.len()!=64 || !id.bytes().all(|b|b.is_ascii_hexdigit()){return Err("invalid request id".into());}
+        Some(try_acquire_named_lock(&format!("history-{id}")).map_err(|e|e.to_string())?.ok_or("session day busy")?)
+    };
+    if !uncertain_with_lock(v, id, !dry)? || unresolved(v, id)?["revision"] != revision {
         return Err("no matching unresolved request".into());
     }
     if !dry {
@@ -537,13 +635,14 @@ pub(super) fn confirm_unexecuted(v: &Path, id: &str, revision: &str, dry: bool) 
         if matches!(r["review_state"].as_str(),Some("running"|"unknown")) {
             r["review_state"] = json!("deferred");
         }
+        if let Some(request)=r["request_id"].as_str(){admission::release_unexecuted(request)?;}
         r["verified_unexecuted_at"] = json!(Utc::now().to_rfc3339());
         write_verified(&receipt(v, id), r.to_string().as_bytes())?;
     }
     Ok(())
 }
 
-fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
+fn run(v: &Path, op: &str, dry: bool, cli_ov: Option<&str>) -> Result<Value, String> {
     let st = read_import_state()?;
     let mut unresolved_rows = Vec::new();
     let mut unpublished = Vec::new();
@@ -555,9 +654,9 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
                 let path = entry.map_err(|e| e.to_string())?.path();
                 if let Some(id) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".json")) {
                     let row = read_receipt(v, id)?;
-                    if row["status"] == "received" && !active(id)? {
+                    if row["status"] == "received" && !active(id)? && !unheld_unbilled_cli(&row, id, false)? {
                         unpublished.push(json!({"job":id,"at":row["at"]}));
-                    } else if matches!(row["status"].as_str(), Some("running" | "unknown")) && !active(id)? {
+                    } else if matches!(row["status"].as_str(), Some("running" | "unknown")) && !active(id)? && !unheld_unbilled_cli(&row, id, false)? {
                         unresolved_rows.push(unresolved(v, id)?);
                     }
                 }
@@ -606,7 +705,6 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 attempted = 0;
             }
-            let _lock = acquire_named_lock("import").map_err(|e| e.to_string())?;
             let current = read_import_state()?;
             if !current.allows_model()
                 || !current.applies_to(v)
@@ -625,6 +723,7 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
                 limit: 1,
                 exclusions: current.exclude_roots.clone(),
                 queued_run: true,
+                grant:Some(current.clone()),
                 legacy_queue: plan.revision_version == 0,
                 ..Default::default()
             };
@@ -636,13 +735,14 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
                 if offset >= j.turns.len() as u64 { return Err("invalid review checkpoint".into()); }
                 stats.review_offset = Some(offset as usize);
             }
-            let result = match process(v, &current, j, &paths, &existing, &mut stats, false) {
+            let result = match process(v, &current, j, &paths, &existing, &mut stats, cli_ov, false) {
                 Ok(s) => s,
+                Err(e) if e.starts_with("deferred:") => {break;}
                 Err(e) => {
                     eprintln!("history {} {}: {}", j.agent, &j.id[..12], redact_secrets_always(&e));
                     if stats.received_revision.is_some() {
                         "received"
-                    } else if stats.sessions > 0 {
+                    } else if stats.request_id.is_some() {
                         "unknown"
                     } else {
                         "failed"
@@ -652,6 +752,11 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
             if stats.prior_unknown > 0 || stats.prior_received > 0 {
                 continue;
             }
+            let _unclaimed=if stats.model_lease.is_none(){
+                let Some(guard)=try_acquire_named_lock(&format!("history-{}",j.id)).map_err(|e|e.to_string())? else{continue};
+                if !matches!(status_with_lock(v,j,&plan,true)?.as_str(),"pending"|"deferred"|"failed"){continue;}
+                Some(guard)
+            }else{None};
             record(v, &j.id, &plan.generation, result, &stats)?;
             attempted += 1;
             processed += 1;
@@ -691,8 +796,8 @@ fn run(v: &Path, op: &str, dry: bool) -> Result<Value, String> {
     )
 }
 
-pub(super) fn command(v: &Path, op: &str, dry: bool, summary: &mut Value) -> i32 {
-    match run(v, op, dry) {
+pub(super) fn command(v: &Path, op: &str, dry: bool, cli_ov: Option<&str>, summary: &mut Value) -> i32 {
+    match run(v, op, dry, cli_ov) {
         Ok(row) => {
             *summary = row;
             i32::from(summary["import"] == "partial" && op != "--queue-status")
@@ -730,4 +835,137 @@ fn acknowledged_input_is_not_an_ambiguous_send() {
     assert!(!blocks_submission(&root, &id, &revision, 0, true, "next").unwrap());
     assert!(blocks_submission(&root, &id, &token, 0, false, "").unwrap());
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn stage_b_unheld_cli_running_unlocks_while_held_or_paid_blocks() {
+    use crate::import::admission::{Attempt, Outcome, Permit};
+    let _lock = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env = crate::tests::TestEnvGuard::new();
+    let root = std::env::temp_dir().join(format!("lmemory-stage-b-q-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(2)));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    env.set("LMEMORY_STATE_DIR", &root);
+    env.set("LMEMORY_API_MAX", "20");
+
+    // 1) Unheld CLI running receipt does NOT block or report unknown, EXCEPT while OS lock is held.
+    let cli_id = sha256_hex(b"cli-session-day");
+    let mut cli_stats = ImportProgress { cli_only: true, request_id: Some("req-cli-1".into()), ..Default::default() };
+    record(&root, &cli_id, "g1", "running", &cli_stats).unwrap();
+    assert!(!uncertain(&root, &cli_id).unwrap());
+    assert!(!blocks_submission(&root, &cli_id, "rev1", 0, false, "g1").unwrap());
+    {
+        let _held = crate::config::acquire_named_lock(&format!("history-{cli_id}")).unwrap();
+        // Another process sees it as held, while the lock owner itself passes caller_owns_lock=true without self-flock conflict!
+        assert!(uncertain(&root, &cli_id).unwrap());
+        assert!(blocks_submission(&root, &cli_id, "rev1", 0, false, "g1").unwrap());
+        assert!(!uncertain_with_lock(&root, &cli_id, true).unwrap());
+        assert!(!blocks_submission_with_lock(&root, &cli_id, "rev1", 0, false, "g1", true).unwrap());
+    }
+    let qst = run(&root, "--queue-status", false, None).unwrap();
+    assert_eq!(qst["unknown"], 0);
+
+    // Failed CLI receipt marks not_submitted_to_paid_api and allows retry.
+    cli_stats.sessions = 1;
+    record(&root, &cli_id, "g1", "failed", &cli_stats).unwrap();
+    assert!(!blocks_submission(&root, &cli_id, "rev1", 0, false, "g1").unwrap());
+
+    // 2) Paid HTTP API running receipt remains fail-closed even if mislabeled cli_only before key migration; page key is detected up front.
+    let key_page = root.join("90 系统文件/自动化/自进化钥匙.md");
+    fs::create_dir_all(key_page.parent().unwrap()).unwrap();
+    fs::write(&key_page, "OPENAI_API_KEY=sk-proj-testkey1234567890abcdef\n").unwrap();
+    assert!(!crate::llm::cli_only_configured(Some(&root), None));
+    let api_id = sha256_hex(b"api-session-day");
+    let ok = || Ok(());
+    let p_api = Permit::Maintenance { request: "req-api-1", verify: &ok };
+    let (att, pol) = Attempt::reserve("OPENAI_API_KEY", Some(&p_api)).unwrap();
+    drop(pol);
+    att.finish(Outcome::Unknown).unwrap();
+    let api_stats = ImportProgress { cli_only: true, request_id: Some("req-api-1".into()), ..Default::default() };
+    record(&root, &api_id, "g1", "running", &api_stats).unwrap();
+    assert!(uncertain(&root, &api_id).unwrap());
+    assert!(blocks_submission(&root, &api_id, "rev1", 0, false, "g1").unwrap());
+    assert!(blocks_submission_with_lock(&root, &api_id, "rev1", 0, false, "g1", true).unwrap());
+
+    // 3) Stage C: unheld CLI-only received/unknown (with CLI reservation and zero paid API reservations) unlock cleanly,
+    //    whereas receipts lacking CLI proof or touching a paid API stay fail-closed.
+    let cli_recv_id = sha256_hex(b"cli-received-session");
+    let p_cli_r = Permit::Maintenance { request: "req-cli-recv", verify: &ok };
+    let (att_r, pol_r) = Attempt::reserve("cli", Some(&p_cli_r)).unwrap();
+    drop(pol_r);
+    att_r.finish(Outcome::Received).unwrap();
+    let mut cli_recv_stats = ImportProgress { request_id: Some("req-cli-recv".into()), received_revision: Some("rev-cr".into()), ..Default::default() };
+    record(&root, &cli_recv_id, "g1", "received", &cli_recv_stats).unwrap();
+    assert_eq!(received(&root, &cli_recv_id).unwrap(), None);
+    assert_eq!(received_with_lock(&root, &cli_recv_id, true).unwrap(), None);
+    assert!(!uncertain(&root, &cli_recv_id).unwrap());
+    assert!(!blocks_submission(&root, &cli_recv_id, "rev-cr", 0, false, "g1").unwrap());
+    let qst2 = run(&root, "--queue-status", false, None).unwrap();
+    assert_eq!(qst2["unpublished"].as_array().unwrap().len(), 0);
+    // channel=cli WITHOUT request-level ledger proof on unknown/received stays fail-closed!
+    let unprov_id = sha256_hex(b"unproven-cli-unknown");
+    let unprov_stats = ImportProgress { cli_only: true, request_id: Some("req-missing-ledger".into()), ..Default::default() };
+    record(&root, &unprov_id, "g1", "unknown", &unprov_stats).unwrap();
+    assert!(uncertain(&root, &unprov_id).unwrap());
+    assert!(blocks_submission(&root, &unprov_id, "rev-u", 0, false, "g1").unwrap());
+    let no_req_id = sha256_hex(b"cli-no-req-received");
+    let no_req_stats = ImportProgress { cli_only: true, received_revision: Some("rev-nr".into()), ..Default::default() };
+    record(&root, &no_req_id, "g1", "received", &no_req_stats).unwrap();
+    assert_eq!(received(&root, &no_req_id).unwrap().as_deref(), Some("rev-nr"));
+    // Corrupt/unproven unknown (no channel, no request_id) stays fail-closed.
+    let orphan_id = sha256_hex(b"orphan-unknown");
+    cli_recv_stats.request_id = None;
+    cli_recv_stats.received_revision = None;
+    record(&root, &orphan_id, "g1", "unknown", &cli_recv_stats).unwrap();
+    assert!(uncertain(&root, &orphan_id).unwrap());
+    assert!(blocks_submission(&root, &orphan_id, "rev-o", 0, false, "g1").unwrap());
+    // Mixed CLI + paid API reservation stays fail-closed.
+    let mix_id = sha256_hex(b"mixed-cli-paid");
+    let p_mix = Permit::Maintenance { request: "req-mixed", verify: &ok };
+    let (am1, pm1) = Attempt::reserve("cli", Some(&p_mix)).unwrap();
+    drop(pm1);
+    am1.finish(Outcome::Rejected).unwrap();
+    let (am2, pm2) = Attempt::reserve("OPENAI_API_KEY", Some(&p_mix)).unwrap();
+    drop(pm2);
+    am2.finish(Outcome::Unknown).unwrap();
+    let mix_stats = ImportProgress { request_id: Some("req-mixed".into()), ..Default::default() };
+    record(&root, &mix_id, "g1", "unknown", &mix_stats).unwrap();
+    assert!(uncertain(&root, &mix_id).unwrap());
+    assert!(blocks_submission(&root, &mix_id, "rev-m", 0, false, "g1").unwrap());
+    // Corrupt receipt JSON fails closed (Err).
+    let bad_id = sha256_hex(b"corrupt-receipt");
+    fs::write(receipt(&root, &bad_id), b"{not json").unwrap();
+    assert!(uncertain(&root, &bad_id).is_err());
+    assert!(blocks_submission(&root, &bad_id, "rev-b", 0, false, "g1").is_err());
+    // Lock order smoke: concurrent reserve & unheld_unbilled_cli do not deadlock.
+    let r_cl = root.clone();
+    let t1 = std::thread::spawn(move || {
+        let _p = crate::import::privacy::policy_lock().unwrap();
+        let _ = blocks_submission(&r_cl, &cli_recv_id, "rev-cr", 0, false, "g1");
+    });
+    let t2 = std::thread::spawn(move || {
+        let p = Permit::Maintenance { request: "req-order", verify: &ok };
+        if let Ok((a, pol)) = Attempt::reserve("cli", Some(&p)) {
+            drop(pol);
+            let _ = a.finish(Outcome::Rejected);
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+#[test]
+fn effective_cli_preserves_saved_pin_and_allows_auto_override() {
+    let mut st = ImportState::default();
+    st.cli = "auto".into();
+    assert_eq!(effective_cli(&st, Some("pi")), Some("pi"));
+    assert_eq!(effective_cli(&st, None), Some("auto"));
+    assert_eq!(effective_cli(&st, Some("  ")), Some("auto"));
+    st.cli = String::new();
+    assert_eq!(effective_cli(&st, Some("pi")), Some("pi"));
+    st.cli = "claude".into();
+    assert_eq!(effective_cli(&st, Some("pi")), Some("claude"));
 }

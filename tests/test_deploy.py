@@ -38,7 +38,8 @@ def test_systemd_unit_is_hardened_and_reads_the_vault_only():
     svc = cp["Service"]
     assert svc["User"] == "lmemory" and svc["NoNewPrivileges"] == "yes" and svc["ProtectSystem"] == "strict"
     assert "/srv/lmemory" in svc["ReadOnlyPaths"] and svc["Restart"] == "on-failure"
-    assert "mcp_server.py --http" in svc["ExecStart"] and "--bank-token" in svc["ExecStart"]
+    assert shlex.split(svc["ExecStart"])[:3] == ["/usr/local/bin/lmemory", "mcp", "--http"]
+    assert "--bank-token" in svc["ExecStart"]
 
 
 def test_kubernetes_manifest_shape():
@@ -48,6 +49,7 @@ def test_kubernetes_manifest_shape():
     assert set(kinds) == {"Deployment", "Service"}
     pod = kinds["Deployment"]["spec"]["template"]["spec"]
     server = next(c for c in pod["containers"] if c["name"] == "lmemory")
+    assert server["command"][:3] == ["/usr/local/bin/lmemory", "mcp", "--http"]
     assert server["readinessProbe"]["httpGet"]["path"] == "/healthz"
     assert all(m.get("readOnly") for m in server["volumeMounts"] if m["mountPath"] == "/vault")
     assert server["securityContext"]["readOnlyRootFilesystem"] is True and pod["securityContext"]["runAsNonRoot"]

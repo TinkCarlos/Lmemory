@@ -1,16 +1,19 @@
-use crate::config::{env_flag_on, expand_tilde, home_dir, keys_file, sha256_hex, vault_path, without_query_log};
+use crate::config::{env_flag_on, expand_tilde, home_dir, keys_file, vault_path, vault_state_dir, without_query_log};
 use crate::index;
 use crate::kb;
-use crate::markdown::split_frontmatter;
+use crate::markdown::{in_force, split_frontmatter};
 use crate::route;
 use crate::zones;
+use chrono::{Local, NaiveDate, NaiveDateTime};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use walkdir::WalkDir;
 
 const LEGACY_SKILL_DIR: &str = "lmemory-obsidian";
 
@@ -22,7 +25,7 @@ fn has_mcp_lmemory(path: &Path) -> bool {
     read_json_obj(path).and_then(|m| m.get("mcpServers")?.as_object().map(|s| s.contains_key("lmemory"))).unwrap_or(false)
 }
 
-fn claude_desktop_dir(home: &Path) -> PathBuf {
+pub(crate) fn claude_desktop_dir(home: &Path) -> PathBuf {
     if cfg!(target_os = "macos") { home.join("Library/Application Support/Claude") }
     else if cfg!(target_os = "windows") {
         env::var("APPDATA").ok().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join("AppData/Roaming")).join("Claude")
@@ -89,23 +92,9 @@ fn nightly_installed(home: &Path) -> bool {
     false
 }
 
-fn bootstrap_hint_for(home: &Path, exe: Option<&Path>, lm_home_opt: Option<&Path>) -> String {
-    let lm_home = lm_home_opt.map(Path::to_path_buf).unwrap_or_else(|| home.join(".dsh-lmemory"));
-    let c1 = lm_home.join("current").join("scripts").join("bootstrap.py");
-    if c1.is_file() { return format!("python3 \"{}\"", c1.display()); }
-    if let Some(ex) = exe {
-        if let Some(root) = ex.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-            let c2 = root.join("scripts").join("bootstrap.py");
-            if c2.is_file() { return format!("python3 \"{}\"", c2.display()); }
-        }
-    }
-    "npx --yes dsh-lmemory".into()
-}
-
-fn bootstrap_hint(home: &Path) -> String {
-    let lm_home = env::var("LMEMORY_HOME").ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s));
-    let exe = env::current_exe().ok();
-    bootstrap_hint_for(home, exe.as_deref(), lm_home.as_deref())
+fn bootstrap_hint() -> String {
+    let exe=env::current_exe().unwrap_or_else(|_|PathBuf::from("lmemory"));
+    format!("\"{}\" repair",exe.display())
 }
 
 fn has_usable_keys_file(kf: &Path) -> bool {
@@ -216,6 +205,21 @@ fn check_sqlite_index(vault: &Path, zh: bool) -> DoctorCheck {
             reason_code: "EMBED_DIRTY_BACKLOG",
             message: if zh { format!("索引：{schema}，{docs} 页，完整性正常（有待补向量队列）") } else { format!("index: {schema}, {docs} pages, integrity ok (embedding backlog pending)") },
             fix: "lmemory recall --rebuild".into(),
+            details,
+        };
+    }
+    if env_flag_on("LMEMORY_EMBED", true)
+        && crate::embed::model_tag() == crate::embed::DEFAULT_MODEL_ID
+        && !crate::embed::align_questions()
+        && !crate::embed::remote_embedding_configured()
+        && vector_profile != index::ask_profile()
+    {
+        return DoctorCheck {
+            id: "sqlite_index",
+            status: "note",
+            reason_code: "EMBED_DIRTY_BACKLOG",
+            message: if zh { format!("索引：{schema}，{docs} 页，完整性正常（待补齐独立问句向量，当前 {vector_profile}）") } else { format!("index: {schema}, {docs} pages, integrity ok (ask vectors pending, current {vector_profile})") },
+            fix: "lmemory recall --stats".into(),
             details,
         };
     }
@@ -338,7 +342,7 @@ fn check_shared_mcp_bridge(home: &Path, zh: bool) -> Option<DoctorCheck> {
     };
     let live_sha = resp.pointer("/result/sha256").and_then(Value::as_str).unwrap_or("").to_string();
     let bin_path = home.join(".local/bin/lmemory");
-    let disk_sha = fs::read(&bin_path).ok().map(|b| sha256_hex(&b)).unwrap_or_default();
+    let disk_sha = fs::read(&bin_path).ok().map(|b| crate::config::sha256_hex(&b)).unwrap_or_default();
     let details = json!({
         "socket": sock.display().to_string(),
         "reachable": true,
@@ -428,7 +432,7 @@ fn check_host_hooks(home: &Path, zh: bool) -> DoctorCheck {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             collect_managed_hook_scripts(&val, &mut scripts);
         }
-        if !scripts.is_empty() || raw.contains("lmemory_capture") || raw.contains("lmemory-agy") || raw.contains("lmemory@lmemory") {
+        if !scripts.is_empty() || raw.contains("lmemory_capture") || raw.contains("lmemory-agy") || raw.contains("lmemory@lmemory") || (raw.contains("lmemory") && (raw.contains(" capture ") || raw.contains(" agy-hook "))) {
             managed += 1;
             for sp in scripts {
                 let p = expand_tilde(&sp);
@@ -504,6 +508,214 @@ fn check_host_hooks(home: &Path, zh: bool) -> DoctorCheck {
     }
 }
 
+fn has_percent_escape(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.windows(3).any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+        || (name.len() >= 12 && b.windows(2).last().is_some_and(|w| w[0] == b'%' && w[1].is_ascii_hexdigit()))
+}
+
+fn check_nightly_health(vault: &Path, hmeta: &BTreeMap<String, String>, job_installed: bool, zh: bool) -> DoctorCheck {
+    let timing = crate::nightly::maintenance_status(vault, hmeta, false);
+    let open = crate::nightly::open_receipts(vault);
+    let open_steps = open.as_object().map_or(0, |m| m.len());
+    let open_inputs: usize = open.as_object().map_or(0, |m| {
+        m.values().map(|v| v["inputs"].as_u64().unwrap_or(1) as usize).sum()
+    });
+    let state = timing["state"].as_str().unwrap_or("unknown");
+    let last_ok_at = timing["last_ok_at"].as_str().unwrap_or("");
+    let now_naive = Local::now().naive_local();
+    let fallback_attempt = ["nightly_started_at", "nightly_at", "daily_seal_at"]
+        .into_iter()
+        .find_map(|k| hmeta.get(k).map(String::as_str).filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    let ref_ts = if !last_ok_at.is_empty() { last_ok_at } else { fallback_attempt };
+    let stale_nightly_hours = NaiveDateTime::parse_from_str(ref_ts, "%Y-%m-%dT%H:%M:%S")
+        .ok()
+        .map(|dt| (now_naive - dt).num_hours());
+    let seal_status = hmeta.get("daily_seal_status").map(String::as_str).unwrap_or("");
+    let seal_last_ok = hmeta.get("daily_seal_last_ok").map(String::as_str).unwrap_or("");
+    let stale_seal_days = NaiveDate::parse_from_str(seal_last_ok, "%Y-%m-%d")
+        .ok()
+        .map(|d| (crate::ops::effective_today() - d).num_days());
+    let active_schedule = job_installed || hmeta.get("lamp").map(String::as_str) == Some("running");
+    let details = json!({
+        "state": state,
+        "last_ok_at": last_ok_at,
+        "stale_nightly_hours": stale_nightly_hours,
+        "daily_seal_status": seal_status,
+        "daily_seal_last_ok": seal_last_ok,
+        "stale_seal_days": stale_seal_days,
+        "open_receipt_steps": open_steps,
+        "open_receipt_inputs": open_inputs,
+        "open_receipts": open,
+    });
+    if matches!(state, "failed" | "interrupted" | "degraded") || seal_status == "failed" {
+        return DoctorCheck {
+            id: "nightly_health",
+            status: "fail",
+            reason_code: "NIGHTLY_FAILED",
+            message: if zh {
+                format!("夜间维护健康：异常（nightly={state}，封账={seal_status}，上次成功={}，未决回执={open_inputs}）", if last_ok_at.is_empty() { "未知" } else { last_ok_at })
+            } else {
+                format!("nightly health: failed (nightly={state}, seal={seal_status}, last_ok={}, open_receipts={open_inputs})", if last_ok_at.is_empty() { "unknown" } else { last_ok_at })
+            },
+            fix: "lmemory nightly --status".into(),
+            details,
+        };
+    }
+    if open_steps > 0 {
+        return DoctorCheck {
+            id: "nightly_health",
+            status: "fail",
+            reason_code: "OPEN_RECEIPTS",
+            message: if zh {
+                format!("夜间维护健康：存在未决回执积压（{open_steps} 个步骤，共 {open_inputs} 项）")
+            } else {
+                format!("nightly health: {open_inputs} open receipt(s) across {open_steps} step(s)")
+            },
+            fix: "lmemory nightly --status".into(),
+            details,
+        };
+    }
+    let nightly_lag = stale_nightly_hours.is_some_and(|h| h > 48);
+    let seal_lag = stale_seal_days.is_some_and(|d| d > 2);
+    if active_schedule && (nightly_lag || seal_lag) {
+        return DoctorCheck {
+            id: "nightly_health",
+            status: "fail",
+            reason_code: "NIGHTLY_STALE",
+            message: if zh {
+                format!("夜间维护健康：超过 48 小时未成功完成（上次维护={}，上次封账={}）", if last_ok_at.is_empty() { "未知" } else { last_ok_at }, if seal_last_ok.is_empty() { "未知" } else { seal_last_ok })
+            } else {
+                format!("nightly health: stale >48h (last_ok={}, seal_last_ok={})", if last_ok_at.is_empty() { "unknown" } else { last_ok_at }, if seal_last_ok.is_empty() { "unknown" } else { seal_last_ok })
+            },
+            fix: "lmemory daily-evolution --dry-run".into(),
+            details,
+        };
+    }
+    if hmeta.is_empty() && !active_schedule {
+        return DoctorCheck {
+            id: "nightly_health",
+            status: "note",
+            reason_code: "NIGHTLY_NOT_RUN",
+            message: if zh { "夜间维护健康：尚无运行记录".into() } else { "nightly health: no run recorded yet".into() },
+            fix: String::new(),
+            details,
+        };
+    }
+    DoctorCheck {
+        id: "nightly_health",
+        status: "ok",
+        reason_code: "OK",
+        message: if zh {
+            format!("夜间维护健康：正常（状态 {state}，未决回执 0 项）")
+        } else {
+            format!("nightly health: ok (state={state}, open_receipts=0)")
+        },
+        fix: String::new(),
+        details,
+    }
+}
+
+fn check_guardrail_hygiene(vault: &Path, zh: bool) -> DoctorCheck {
+    let g_root = zones::path(vault, &zones::guardrails_rel(vault));
+    let today = crate::ops::effective_today().to_string();
+    let mut percent_dirs = Vec::new();
+    let mut unscoped_active = 0usize;
+    for sub in ["项目", "Projects"] {
+        let pdir = g_root.join(sub);
+        if !pdir.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&pdir).ok().into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if has_percent_escape(&name) && !percent_dirs.contains(&name) {
+                percent_dirs.push(name.clone());
+            }
+            if matches!(name.as_str(), "未归类" | "unscoped") {
+                for f in WalkDir::new(&path).into_iter().flatten() {
+                    if f.file_type().is_file() && f.path().extension().and_then(|s| s.to_str()) == Some("md") {
+                        if let Ok(raw) = fs::read_to_string(f.path()) {
+                            let meta = split_frontmatter(&raw).0;
+                            if in_force(&meta, &today) {
+                                unscoped_active += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    percent_dirs.sort();
+    let review_dir = vault_state_dir(vault).join("rule-review");
+    let mut pending_reviews = 0usize;
+    let mut conflict_reviews = 0usize;
+    if review_dir.is_dir() {
+        for f in WalkDir::new(&review_dir).into_iter().flatten() {
+            if f.file_type().is_file() && f.path().extension().and_then(|s| s.to_str()) == Some("json") {
+                pending_reviews += 1;
+                let fname = f.file_name().to_string_lossy();
+                let in_intent = f.path().parent().and_then(|p| p.file_name()).is_some_and(|n| n == "intent");
+                if !in_intent && !fname.starts_with("unscoped-")
+                    && fs::read_to_string(f.path()).ok().is_some_and(|s| s.contains("\"conflict\""))
+                {
+                    conflict_reviews += 1;
+                }
+            }
+        }
+    }
+    let details = json!({
+        "percent_encoded_dirs": percent_dirs,
+        "unscoped_active_rules": unscoped_active,
+        "pending_rule_reviews": pending_reviews,
+        "conflict_rule_reviews": conflict_reviews,
+    });
+    if !percent_dirs.is_empty() || unscoped_active > 0 {
+        return DoctorCheck {
+            id: "guardrail_hygiene",
+            status: "fail",
+            reason_code: "MISFILED_GUARDRAILS",
+            message: if zh {
+                format!("防错规则卫生：发现 {} 个 URL 编码错位目录、{} 条未归类活跃规则", percent_dirs.len(), unscoped_active)
+            } else {
+                format!("guardrail hygiene: {} percent-encoded dir(s), {} unscoped active rule(s)", percent_dirs.len(), unscoped_active)
+            },
+            fix: "lmemory checkup --dry-run".into(),
+            details,
+        };
+    }
+    if conflict_reviews > 0 || pending_reviews > 500 {
+        return DoctorCheck {
+            id: "guardrail_hygiene",
+            status: "note",
+            reason_code: "GUARDRAIL_REVIEW_BACKLOG",
+            message: if zh {
+                format!("防错规则卫生：存在待审规则积压（冲突候选 {conflict_reviews} 条，待审候选共 {pending_reviews} 条）")
+            } else {
+                format!("guardrail hygiene: review backlog ({conflict_reviews} conflict(s), {pending_reviews} pending total)")
+            },
+            fix: "lmemory guardrails list".into(),
+            details,
+        };
+    }
+    DoctorCheck {
+        id: "guardrail_hygiene",
+        status: "ok",
+        reason_code: "OK",
+        message: if zh {
+            format!("防错规则卫生：正常（0 个乱码目录，0 条未归类活跃规则，待审候选 {pending_reviews} 条）")
+        } else {
+            format!("guardrail hygiene: ok (0 percent-encoded dirs, 0 unscoped active rules, {pending_reviews} pending review(s))")
+        },
+        fix: String::new(),
+        details,
+    }
+}
+
 fn check_backup_health(zh: bool) -> DoctorCheck {
     let st = crate::ops::backup_status_json();
     if st["backup"].as_str() != Some("on") {
@@ -544,7 +756,7 @@ pub fn cli_doctor(vault_opt: Option<&Path>, as_json: bool) -> i32 {
     let vault = vault_opt.map(Path::to_path_buf).or_else(|| vault_path(None));
     let zh = vault.as_ref().filter(|v| v.is_dir()).is_some_and(|v| zones::lang(v) == "zh");
     let t = |zh_s: String, en_s: String| if zh { zh_s } else { en_s };
-    let boot = bootstrap_hint(&home);
+    let boot = bootstrap_hint();
     let mut checks: Vec<DoctorCheck> = Vec::new();
     let push = |list: &mut Vec<DoctorCheck>, id: &'static str, status: &'static str, reason_code: &'static str, message: String, fix: String, details: Value| {
         list.push(DoctorCheck { id, status, reason_code, message, fix, details });
@@ -602,9 +814,27 @@ pub fn cli_doctor(vault_opt: Option<&Path>, as_json: bool) -> i32 {
             let hmeta = fs::read_to_string(zones::path(v, "90 系统文件/自动化/日更健康.md")).ok().map(|s| split_frontmatter(&s).0).unwrap_or_default();
             let kf = keys_file();
             if hmeta.get("self_evolution_key").map(String::as_str) == Some("present") || has_usable_keys_file(&kf) {
-                push(&mut checks, "model_lane", "ok", "OK", t("模型：已接上（提炼和夜间整理可运行）".into(), "model: connected".into()), String::new(), json!({"connected": true}));
+                push(&mut checks,"model_lane","ok","OK",t("找到模型配置记录，未测试网络与凭据有效性".into(),"Model configuration found. Credentials and network have not been tested.".into()),String::new(),json!({"connected": true,"probed":false}));
             } else {
                 push(&mut checks, "model_lane", "note", "NO_EXTERNAL_KEY", t(format!("模型：未配置外部 key（本地语义向量/词法召回照常）；可登录 CLI 或配置 {}", kf.display()), format!("model: no external key (local embeddings/lexical still active); configure {}", kf.display())), String::new(), json!({"connected": false, "keys_file": kf.display().to_string()}));
+            }
+            let info=crate::import::live::status(v);
+            let needs_review=["unknown","invalid","received","retry"].iter().any(|k|info["queue"][*k].as_u64().unwrap_or(0)>0);
+            push(&mut checks,"live_capture",if needs_review{"note"}else{"ok"},if needs_review{"CAPTURE_REVIEW"}else{"OK"},
+                 t(format!("会话归档队列 {}",info["queue"]),format!("Capture queue {}",info["queue"])),
+                 if needs_review{"lmemory capture status".into()}else{String::new()},info);
+            match crate::import::admission::daily_usage(){
+                Ok(info)=>{
+                    let held=info["unresolved"].as_u64().unwrap_or(0)>0;
+                    let paused=info["api"]["remaining"].as_u64().unwrap_or(0)==0;
+                    let issue=if held{"BUDGET_HELD"}else if paused{"API_BUDGET_PAUSED"}else{"OK"};
+                    let limit=info["api"]["limit"].as_u64().map(|n|n.to_string()).unwrap_or_else(||"–".into());
+                    let msg=format!("API {}/{limit} · CLI {}/{} · {} {}",info["api"]["occupied"],info["cli"]["occupied"],info["cli"]["limit"],if zh{"未决"}else{"unresolved"},info["unresolved"]);
+                    let fix=if held{t("先核对未决回执，保留原预算占用".into(),"Reconcile pending receipts before retrying.".into())}
+                        else if paused{t("API 暂停发送，检查 LMEMORY_API_MAX 和当日占用".into(),"API submissions paused. Check LMEMORY_API_MAX and daily usage.".into())}else{String::new()};
+                    push(&mut checks,"model_budget",if held||paused{"note"}else{"ok"},issue,msg,fix,info);
+                }
+                Err(_)=>push(&mut checks,"model_budget","fail","BUDGET_UNREADABLE",t("无法核实今日模型额度".into(),"Cannot verify daily model usage".into()),t("核对 model-usage 与 host-calls.jsonl，保留原账本".into(),"Inspect model-usage and host-calls.jsonl. Preserve the ledger.".into()),json!({})),
             }
             checks.push(check_embedding_runtime(zh));
             let kbs = kb::declared(v);
@@ -619,10 +849,12 @@ pub fn cli_doctor(vault_opt: Option<&Path>, as_json: bool) -> i32 {
             if job {
                 push(&mut checks, "nightly_job", "ok", "OK", t("夜间任务：已装".into(), "nightly job: installed".into()), String::new(), json!({"installed": true}));
             } else if lamp == "running" {
-                push(&mut checks, "nightly_job", "fail", "NIGHTLY_MISSING", t(format!("夜间任务：健康页显示 running 但未安装。修复：{boot} --timer"), format!("nightly job: missing. Fix: {boot} --timer")), format!("{boot} --timer"), json!({"installed": false, "lamp": lamp}));
+                push(&mut checks, "nightly_job", "fail", "NIGHTLY_MISSING", t("夜间任务：健康页显示运行中，但系统没有任务。请核对原计划。".into(), "nightly job: missing; verify the previous schedule".into()), "lmemory nightly --status".into(), json!({"installed": false, "lamp": lamp}));
             } else {
-                push(&mut checks, "nightly_job", "note", "NIGHTLY_NOT_INSTALLED", t(format!("夜间任务：未装。开启：{boot} --timer"), format!("nightly job: not installed. Enable: {boot} --timer")), format!("{boot} --timer"), json!({"installed": false}));
+                push(&mut checks, "nightly_job", "note", "NIGHTLY_NOT_INSTALLED", t("夜间任务：未启用。可先预览每日维护。".into(), "nightly job: not installed. Preview maintenance first.".into()), "lmemory daily-evolution --dry-run".into(), json!({"installed": false}));
             }
+            checks.push(check_nightly_health(v, &hmeta, job, zh));
+            checks.push(check_guardrail_hygiene(v, zh));
             checks.push(check_backup_health(zh));
         }
     }
@@ -660,6 +892,7 @@ pub fn cli_doctor(vault_opt: Option<&Path>, as_json: bool) -> i32 {
     if as_json {
         let payload = json!({
             "schema_version": "doctor-v1",
+            "sqlite_version": rusqlite::version(),
             "verdict": if fail_cnt > 0 { "fail" } else { "ok" },
             "lang": if zh { "zh" } else { "en" },
             "vault": vault.as_ref().map(|p| p.display().to_string()),
@@ -672,7 +905,7 @@ pub fn cli_doctor(vault_opt: Option<&Path>, as_json: bool) -> i32 {
 
     let lbl = |st: &'static str| -> &'static str { if st == "fail" { "FAIL" } else { st } };
     let width = checks.iter().map(|c| lbl(c.status).len()).max().unwrap_or(4);
-    println!("lmemory doctor");
+    println!("lmemory doctor · SQLite {}", rusqlite::version());
     for c in &checks { println!("  {:<width$}  {}", lbl(c.status), c.message); }
     if fail_cnt > 0 {
         println!("{}", t(format!("结论：有问题，{fail_cnt} 处"), format!("verdict: NOT OK, {fail_cnt} problem(s)")));
@@ -688,20 +921,10 @@ mod tests {
 
     #[test]
     fn bootstrap_hint_never_suggests_nonexistent_setup_subcommand() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("lmemory-doc-hint-{nanos}"));
-        let standalone = root.join("bin").join("lmemory");
-        fs::create_dir_all(standalone.parent().unwrap()).unwrap();
-        let fallback = bootstrap_hint_for(&root, Some(&standalone), Some(&root.join("missing-home")));
-        assert_eq!(fallback, "npx --yes dsh-lmemory");
-        assert!(!fallback.contains(" setup"));
-
-        let cur_boot = root.join("dsh").join("current").join("scripts").join("bootstrap.py");
-        fs::create_dir_all(cur_boot.parent().unwrap()).unwrap();
-        fs::write(&cur_boot, "#!/usr/bin/env python3\n").unwrap();
-        let with_boot = bootstrap_hint_for(&root, Some(&standalone), Some(&root.join("dsh")));
-        assert_eq!(with_boot, format!("python3 \"{}\"", cur_boot.display()));
-        let _ = fs::remove_dir_all(&root);
+        let cmd=bootstrap_hint();
+        assert!(cmd.ends_with(" repair"));
+        assert!(cmd.contains(&env::current_exe().unwrap().to_string_lossy().to_string()));
+        assert!(!cmd.contains(" setup"));
     }
 
     #[test]
@@ -740,6 +963,22 @@ mod tests {
         let c_dirty = check_sqlite_index(&vault, true);
         assert_eq!(c_dirty.status, "note");
         assert_eq!(c_dirty.reason_code, "EMBED_DIRTY_BACKLOG");
+
+        // 2b) Cleared embed_dirty without ask vector_profile still flags EMBED_DIRTY_BACKLOG when default local E5 is active.
+        let con = rusqlite::Connection::open(index::cache_path(&vault)).unwrap();
+        con.execute("DELETE FROM meta WHERE k = 'embed_dirty'", []).unwrap();
+        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('vector_profile', 'multilingual-e5-small')", []).unwrap();
+        drop(con);
+        let c_ask_miss = check_sqlite_index(&vault, true);
+        assert_eq!(c_ask_miss.status, "note");
+        assert_eq!(c_ask_miss.reason_code, "EMBED_DIRTY_BACKLOG");
+        assert_eq!(c_ask_miss.fix, "lmemory recall --stats");
+        let con = rusqlite::Connection::open(index::cache_path(&vault)).unwrap();
+        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('vector_profile', ?1)", [index::ask_profile()]).unwrap();
+        drop(con);
+        let c_ask_ok = check_sqlite_index(&vault, true);
+        assert_eq!(c_ask_ok.status, "ok");
+        assert_eq!(c_ask_ok.reason_code, "OK");
         _env.set("LMEMORY_EMBED", "0");
 
         // 3) Corrupted SQLite file -> fail SQLITE_INTEGRITY_FAILED.
@@ -766,6 +1005,107 @@ mod tests {
         assert_eq!(e_ok.details["cached_models"], 1);
         _env.set("LMEMORY_EMBED", "0");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stage_b_doctor_nightly_and_guardrail_hygiene_readonly() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-stage-b-doc-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(5)));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let state = base.join("state");
+        let cache = base.join("cache");
+        fs::create_dir_all(vault.join("90 系统文件/自动化")).unwrap();
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/项目/%E6%A1%88%E4%BE%8B")).unwrap();
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/项目/未归类")).unwrap();
+        fs::write(vault.join("Agent第二大脑.md"), "---\ntitle: Agent第二大脑\nstatus: active\n---\n\n# Agent第二大脑\n").unwrap();
+        fs::write(
+            vault.join("02 经验与方法/防错规则/项目/未归类/2026-12-30｜未归类规则.md"),
+            "---\ntitle: 未归类规则\ntype: guardrail\nstatus: active\n---\n\n- 正确规则：测试\n",
+        ).unwrap();
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_CACHE_DIR", &cache);
+        _env.set("LMEMORY_EMBED", "0");
+
+        // 1) Misfiled %XX dir + unscoped active rule -> MISFILED_GUARDRAILS; failed nightly -> NIGHTLY_FAILED.
+        let h_fail = BTreeMap::from([
+            ("lamp".into(), "running".into()),
+            ("nightly".into(), "failed".into()),
+            ("nightly_at".into(), "2026-12-31T09:10:00".into()),
+            ("nightly_last_ok_at".into(), "2026-12-16T09:57:36".into()),
+            ("daily_seal_status".into(), "deferred".into()),
+        ]);
+        let nh1 = check_nightly_health(&vault, &h_fail, true, true);
+        assert_eq!(nh1.status, "fail");
+        assert_eq!(nh1.reason_code, "NIGHTLY_FAILED");
+        let gh1 = check_guardrail_hygiene(&vault, true);
+        assert_eq!(gh1.status, "fail");
+        assert_eq!(gh1.reason_code, "MISFILED_GUARDRAILS");
+
+        // 2) Clean dirs + retired unscoped rule -> guardrail_hygiene OK; open receipt -> OPEN_RECEIPTS; clean recent run -> OK.
+        fs::remove_dir_all(vault.join("02 经验与方法/防错规则/项目/%E6%A1%88%E4%BE%8B")).unwrap();
+        fs::write(
+            vault.join("02 经验与方法/防错规则/项目/未归类/2026-12-30｜未归类规则.md"),
+            "---\ntitle: 未归类规则\ntype: guardrail\nstatus: superseded\n---\n",
+        ).unwrap();
+        assert_eq!(check_guardrail_hygiene(&vault, true).status, "ok");
+
+        let now_s = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let today_s = crate::ops::effective_today().to_string();
+        fs::write(
+            vault.join("90 系统文件/自动化/夜间维护.md"),
+            format!("---\nnightly: ok\nnightly_at: {now_s}\nnightly_run_id: r1\nnightly_last_ok_at: {now_s}\n---\n"),
+        ).unwrap();
+        let h_ok = BTreeMap::from([
+            ("lamp".into(), "running".into()),
+            ("nightly".into(), "ok".into()),
+            ("nightly_at".into(), now_s.clone()),
+            ("nightly_completed_at".into(), now_s.clone()),
+            ("nightly_run_id".into(), "r1".into()),
+            ("nightly_last_ok_at".into(), now_s),
+            ("daily_seal_status".into(), "sealed".into()),
+            ("daily_seal_last_ok".into(), today_s.clone()),
+        ]);
+        let mut reqs = crate::nightly::NightlyRequests::load(&vault, "skills").unwrap();
+        let bid = reqs.begin(&[crate::config::sha256_hex(b"pending")]).unwrap();
+        let nh_open = check_nightly_health(&vault, &h_ok, true, true);
+        assert_eq!(nh_open.status, "fail");
+        assert_eq!(nh_open.reason_code, "OPEN_RECEIPTS");
+        reqs.finish(&bid).unwrap();
+        let nh_ok = check_nightly_health(&vault, &h_ok, true, true);
+        assert_eq!(nh_ok.status, "ok");
+        assert_eq!(nh_ok.reason_code, "OK");
+
+        // 3) degraded nightly & never-succeeded >48h schedule both trigger fail; conflict review triggers note.
+        let mut h_deg = h_ok.clone();
+        h_deg.insert("nightly".into(), "degraded".into());
+        fs::write(
+            vault.join("90 系统文件/自动化/夜间维护.md"),
+            format!("---\nnightly: degraded\nnightly_at: {today_s}T09:00:00\nnightly_run_id: r1\nnightly_last_ok_at: {today_s}T09:00:00\n---\n"),
+        ).unwrap();
+        h_deg.insert("nightly_at".into(), format!("{today_s}T09:00:00"));
+        h_deg.insert("nightly_completed_at".into(), format!("{today_s}T09:00:00"));
+        h_deg.insert("nightly_last_ok_at".into(), format!("{today_s}T09:00:00"));
+        assert_eq!(check_nightly_health(&vault, &h_deg, true, true).reason_code, "NIGHTLY_FAILED");
+
+        let h_never = BTreeMap::from([
+            ("lamp".into(), "running".into()),
+            ("nightly".into(), "skipped".into()),
+            ("nightly_started_at".into(), "2026-12-20T09:10:00".into()),
+            ("nightly_at".into(), "2026-12-20T09:10:00".into()),
+        ]);
+        assert_eq!(check_nightly_health(&vault, &h_never, true, true).reason_code, "NIGHTLY_STALE");
+
+        let conflict_p = vault_state_dir(&vault).join("rule-review/conflict-1.json");
+        fs::create_dir_all(conflict_p.parent().unwrap()).unwrap();
+        fs::write(&conflict_p, "{\"status\":\"pending_review\",\"conflict\":true}").unwrap();
+        assert_eq!(check_guardrail_hygiene(&vault, true).reason_code, "GUARDRAIL_REVIEW_BACKLOG");
+
+        // Zero SQLite cache or query log created by read-only checks.
+        assert!(!index::cache_path(&vault).exists());
+        assert!(!vault_state_dir(&vault).join("queries.jsonl").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

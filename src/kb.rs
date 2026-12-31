@@ -217,9 +217,13 @@ pub fn cli_kb(vault_opt: Option<&Path>, args: &[String]) -> i32 {
                     }
                     _ => {
                         let ss = src.to_string_lossy().into_owned();
+                        let converter = std::env::var("LMEMORY_CONVERTER").unwrap_or_default();
+                        if !matches!(converter.as_str(), "markitdown" | "pandoc" | "pdftotext") {
+                            eprintln!("select an installed converter with LMEMORY_CONVERTER=pandoc, pdftotext or markitdown (external Python)"); return 1;
+                        }
                         let Some(pair) = [("markitdown", vec![ss.clone()]), ("pandoc", vec!["-t".into(), "gfm".into(), ss.clone()]), ("pdftotext", vec![ss, "-".into()])]
-                            .into_iter().find_map(|(b, a)| Command::new(b).args(&a).output().ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| (s, b)))
-                        else { eprintln!("no converter (markitdown/pandoc/pdftotext) for {}", src.display()); return 1; };
+                            .into_iter().filter(|(name,_)|*name==converter).find_map(|(b, a)| Command::new(b).args(&a).output().ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| (s, b)))
+                        else { eprintln!("converter {converter} unavailable or failed for {}", src.display()); return 1; };
                         pair
                     }
                 };

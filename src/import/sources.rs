@@ -68,20 +68,19 @@ fn session(agent: &str, id: &str, cwd: &str) -> Result<RawSession, String> {
         project_hint: String::new(),
         custom_title: String::new(),
         turns: Vec::new(),
-        nocapture: false,
+        marker:CaptureMark::None,
     })
 }
 
 fn user_message(s: &mut RawSession, parts: &[String], ts: &str) -> Result<bool, String> {
-    s.nocapture |= parts.iter().any(|p| has_no_capture_marker(p));
-    let (asks, _) = import_questions(parts, &mut s.nocapture);
-    if asks.is_empty() || s.nocapture {
+    let (asks,_)=s.marker.parse(parts);
+    if asks.is_empty() || s.marker.blocked() {
         return Ok(false);
     }
     let timestamp = DateTime::parse_from_rfc3339(ts).map_err(|_| "invalid user message timestamp")?;
     let ts = timestamp.with_timezone(&Utc).to_rfc3339();
     let (day, hm) = parse_ts_local(&ts, timestamp.date_naive());
-    s.turns.push(RawTurn { ts, day, hm, ask: asks.join("\n"), answer: String::new(), actions: Vec::new() });
+    s.turns.push(RawTurn { ts, day, hm, ask: asks.join("\n"), answer: String::new(), actions: Vec::new(),outcomes:Vec::new(),complete:true, prior_answers: Vec::new() });
     Ok(true)
 }
 
@@ -192,11 +191,11 @@ pub(super) fn read_opencode_rows(path:&Path,only:Option<&str>,final_only:bool)->
         if role == "user" {
             let display = msg["metadata"]["displayText"].as_str().filter(|s| !s.trim().is_empty());
             if let Some(raw) = msg["text"].as_str() {
-                s.nocapture |= has_no_capture_marker(raw);
+                s.marker.parse(&[raw]);
                 texts = vec![display.unwrap_or(raw).into()];
             }
             if reverted {
-                s.nocapture |= texts.iter().any(|text| has_no_capture_marker(text));
+                s.marker.parse(&texts);
                 continue;
             }
             let ts = DateTime::<Utc>::from_timestamp_millis(millis).ok_or("invalid message time")?;
@@ -220,7 +219,7 @@ pub(super) fn read_opencode_rows(path:&Path,only:Option<&str>,final_only:bool)->
             }
         }
     }
-    sessions.retain(|s| s.nocapture || !s.turns.is_empty());
+    sessions.retain(|s| s.marker.blocked() || !s.turns.is_empty());
     Ok(sessions)
 }
 
@@ -238,9 +237,6 @@ fn gemini_parts(v: &Value) -> Vec<String> {
     }
 }
 
-fn has_marker(v: &Value) -> bool {
-    gemini_parts(v).iter().any(|p| has_no_capture_marker(p))
-}
 
 // The registry owner, not a directory mentioned in an assistant reply, identifies the project.
 fn gemini_cwd(path: &Path, hash: &str) -> Result<String, String> {
@@ -295,7 +291,7 @@ struct GeminiLog {
     hash: String,
     order: Vec<String>,
     messages: HashMap<String, Value>,
-    nocapture: bool,
+    marker:CaptureMark,
     subagent: bool,
 }
 
@@ -303,7 +299,8 @@ impl GeminiLog {
     fn message(&mut self, msg: Value) -> Result<(), String> {
         let id = msg["id"].as_str().ok_or("missing message id")?.to_owned();
         if msg["type"] == "user" {
-            self.nocapture |= has_marker(&msg["content"]) || has_marker(&msg["displayContent"]);
+            self.marker.parse(&gemini_parts(&msg["content"]));
+            self.marker.parse(&gemini_parts(&msg["displayContent"]));
         }
         if self.messages.insert(id.clone(), msg).is_none() {
             self.order.push(id);
@@ -327,7 +324,7 @@ impl GeminiLog {
                     continue;
                 };
                 if let (Some(msg), Some(content)) = (self.messages.get_mut(id), update.get("content")) {
-                    self.nocapture |= msg["type"] == "user" && has_marker(content);
+                    if msg["type"]=="user"{self.marker.parse(&gemini_parts(content));}
                     msg["content"] = content.clone();
                 }
             }
@@ -398,8 +395,8 @@ fn read_gemini(path: &Path) -> Result<Vec<RawSession>, String> {
         return Ok(Vec::new());
     }
     let mut s = session("gemini-cli", &log.id, &gemini_cwd(path, &log.hash)?)?;
-    if log.nocapture {
-        s.nocapture = true;
+    if log.marker.blocked(){
+        s.marker=log.marker;
         return Ok(vec![s]);
     }
     let mut accepting = false;
@@ -431,7 +428,7 @@ fn read_gemini(path: &Path) -> Result<Vec<RawSession>, String> {
             _ => {}
         }
     }
-    if s.nocapture || !s.turns.is_empty() {
+    if s.marker.blocked() || !s.turns.is_empty() {
         Ok(vec![s])
     } else {
         Ok(Vec::new())

@@ -2,7 +2,7 @@
 # current by your own pull job, or a synced folder). The server only reads them.
 #
 #   sudo useradd --system --home /var/lib/lmemory --shell /usr/sbin/nologin lmemory
-#   sudo git clone https://github.com/TinkCarlos/Lmemory /opt/lmemory     # or unpack a release tarball
+#   sudo install -m 0755 ./lmemory /usr/local/bin/lmemory    # verified native release
 #   sudo install -d -o lmemory -m 700 /etc/lmemory
 #   openssl rand -hex 24 | sudo tee /etc/lmemory/team.token >/dev/null; sudo chown lmemory /etc/lmemory/team.token
 #   sudo chmod 600 /etc/lmemory/team.token
@@ -21,8 +21,8 @@ Group=lmemory
 Environment=LMEMORY_CACHE_DIR=/var/cache/lmemory
 Environment=LMEMORY_STATE_DIR=/var/lib/lmemory
 Environment=LMEMORY_NO_QUERY_LOG=1
-ExecStart=/usr/bin/python3 /opt/lmemory/skill/lmemory/scripts/mcp_server.py --http 0.0.0.0:8787 \
-    --bank team=/srv/lmemory/team --bank-token team=/etc/lmemory/team.token --workers 4 --refresh-every 2
+ExecStart=/usr/local/bin/lmemory mcp --http 0.0.0.0:8787 \
+    --bank team=/srv/lmemory/team --bank-token team=/etc/lmemory/team.token --refresh-every 2
 Restart=on-failure
 RestartSec=2
 CacheDirectory=lmemory

@@ -207,7 +207,7 @@ impl Relations {
         Some(out)
     }
 
-    fn checked_sides(&self, con: &Connection, vault: &Path, rel: &str) -> Option<Sides> {
+    pub(crate) fn checked_sides(&self, con: &Connection, vault: &Path, rel: &str) -> Option<Sides> {
         if let Some(sides) = self.sides.borrow().get(rel) { return sides.clone(); }
         let sides = self.check(con,vault,rel);
         self.sides.borrow_mut().insert(rel.to_owned(),sides.clone());

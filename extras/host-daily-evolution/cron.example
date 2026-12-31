@@ -1,3 +1,3 @@
 # Installed only on your yes (one-line install) or by install.sh. Key lives on the vault page, or an already-logged-in CLI.
-# Replace __RUN_SH__ and __VAULT__. No API key slot. No writer pin.
-10 9 * * * OBSIDIAN_VAULT=__VAULT__ __RUN_SH__
+# Supply absolute paths for the executable, vault, private state and keys file.
+10 9 * * * OBSIDIAN_VAULT='__VAULT__' LMEMORY_KEYS_ENV='__KEYS_ENV__' '__ENGINE__' --vault '__VAULT__' --state-dir '__STATE_DIR__' daily-evolution >>'__STATE_DIR__/daily.log' 2>&1 # dsh-lmemory-daily

@@ -14,7 +14,9 @@ static INDIRECT: Lazy<Regex> = Lazy::new(|| {
     r"(?ix)(?:例如|比如|举例|示例|假设|假如|引用|举个例子|原话是|待确认|不要记住|别记住|无需记住|不用记住|取消这条|不再适用|只读.{0,12}(?:审查|审计|review)|你是.{0,16}(?:审查|审计|助手|代理|agent)|\[TIME\s+BUDGET\]|(?:^|\n)\s*(?:>|user:|assistant:|agent:|system:)|\b(?:for\s+example|example|hypothetical|suppose|just\s+this|this\s+time|do\s+not\s+remember|as\s+an?\s+(?:agent|reviewer)|read.only\s+(?:review|audit))\b)"
 ).unwrap()
 });
-static LOCAL_CONTEXT: Lazy<Regex> = Lazy::new(|| Regex::new(r"是否|能否|可否|为什么|暂时|本轮|本次|这次|仅限今天|现在先").unwrap());
+static LOCAL_CONTEXT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"是否|能否|可否|为什么|暂时|本轮|本次|这次|仅限今天|现在先|完成后(?:仅|只)返回|我?看+下效果|看看效果|先不改|暂不(?:改|发布|提交)").unwrap()
+});
 // A plan often mixes background facts with work delegated to the assistant.
 static PLAN_REQUEST: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?ix)^(?:
@@ -37,8 +39,9 @@ fn plan_request(s: &str) -> bool {
         !STATE_PREDICATE.is_match(tail) || tail.starts_with(['并', '到', '后', '前'])
     })
 }
-static PROHIBITION: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^(?:严禁|禁止|不得|不可|不要直接|never\s+|must\s+not\s+)").unwrap());
+static PROHIBITION: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^(?:严禁|禁止|不得|不可|不要直接|never\s+|must\s+not\s+)|[，,：:\s](?:否则\s*)?(?:严禁|禁止|不得|never\s+|must\s+not\s+))").unwrap()
+});
 static STANDING: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
     r"(?ix)(?:以后|今后|将来|每次|每当|每轮|始终|总是|下次|不要再|别再|一律|统一规定|长期遵守|今後は|必ず|앞으로|절대|\b(?:always|never|from\s+now\s+on|whenever|every\s+time|don'?t\s+ever|immer|niemals|il\s+faut\s+toujours|ne\s+jamais|nunca|siempre|никогда|всегда)\b)"
@@ -46,7 +49,7 @@ static STANDING: Lazy<Regex> = Lazy::new(|| {
 });
 static REMINDER: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:请|务必)?记住[：:，,\s]*").unwrap());
 static RECURRENT_ACTION: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:[前后时][，,：:\s]*(?:要|先|需|须|请|应|都|不得|不要|必须)|(?:以后|今后|下次|每次|每轮|始终|总是)(?:请|都|先|要|用|按|做|检查)|不要再|别再|今後は必ず|以后统一|\bdon'?t\s+ever\b)").unwrap()
+    Regex::new(r"(?i)(?:[前后时][，,：:\s]*(?:要|先|需|须|请|应|都|不得|不要|必须)|(?:以后|今后|下次|每次|每轮|始终|总是)(?:请|都|先|要|用|按|做|检查|[^。！？!?\n]{0,48}[，,：:\s]+(?:要|先|需|须|请|应|都|不得|不要|必须))|不要再|别再|今後は必ず|以后统一|\bdon'?t\s+ever\b)").unwrap()
 });
 static ASSISTANT_ERROR: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?ix)(?:你(?:们)?[^，。！？\n]{0,20}(?:错|不对|改坏|删|没|漏|忘)|^(?:改错了?|改坏了?|删错了?|建议不对|方案不对)[，,！!。:：\s]|\b(?:you\s+(?:got|forgot|didn't|modified|edited|skipped)|your\s+(?:suggestion|advice)|that'?s\s+wrong)\b)").unwrap()
@@ -171,6 +174,120 @@ fn quoted_statement(text: &str, quote: &str, anchor: &str) -> bool {
     !quote.is_empty() && (sentence(text) == quote || text.split(['\n', '。', '！', '!']).any(|s| sentence(s) == quote))
 }
 
+fn ground_rule_when(raw_when: &str, prev_ask: &str, cur_ask: &str) -> String {
+    let w = verbatim(raw_when);
+    if !(4..=100).contains(&w.chars().count())
+        || w.contains("<!--")
+        || w.contains("-->")
+        || crate::redact::contains_raw_secret(raw_when)
+        || crate::import::has_no_capture_marker(raw_when)
+    {
+        return String::new();
+    }
+    let generic = |t: &str| {
+        matches!(
+            t,
+            "执行" | "运行" | "进行" | "使用" | "检查" | "处理" | "修改" | "操作" | "需要"
+                | "可以" | "必须" | "时候" | "场景" | "当前" | "任务" | "相关" | "问题"
+                | "修复" | "开发" | "编写" | "调整" | "所有" | "项目" | "任意" | "每个"
+                | "run" | "use" | "when" | "do" | "fix" | "edit" | "check" | "update" | "task"
+        )
+    };
+    let ctx_toks: HashSet<String> = crate::tokenize::tokens(&format!("{prev_ask} {cur_ask}"))
+        .into_iter()
+        .filter(|t| t.chars().count() >= 2)
+        .collect();
+    let variants: Vec<&str> = w.split(['|', '｜']).map(str::trim).filter(|s| !s.is_empty()).collect();
+    if variants.is_empty() {
+        return String::new();
+    }
+    let all_grounded = variants.iter().all(|var| {
+        if var.chars().count() < 3 {
+            return false;
+        }
+        let wtoks: HashSet<String> = crate::tokenize::tokens(var)
+            .into_iter()
+            .filter(|t| t.chars().count() >= 2)
+            .collect();
+        let specific: HashSet<String> = wtoks.iter().filter(|t| !generic(t)).cloned().collect();
+        !specific.is_empty() && ctx_toks.intersection(&specific).count() >= specific.len().min(2)
+    });
+    if all_grounded { variants.join("|") } else { String::new() }
+}
+
+static FENCED_OR_QUOTED_SPAN_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?s)```.*?```|~~~.*?~~~|(?:```|~~~).*$|“[^”]*”|「[^」]*」|『[^』]*』").unwrap()
+});
+static CLAUSE_NUMBER_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^(?:\d+[.)）、]|（\d+）|\(\d+\)|[①②③④⑤⑥⑦⑧⑨⑩]|[-*•])\s*").unwrap()
+});
+static CLAUSE_DISCOURSE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^(?:另外|此外|还有|顺便(?:说一下)?)[，,：:\s]*").unwrap()
+});
+static CLAUSE_PREVIEW_TAIL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"[，,\s]*(?:我?看+下效果|看看效果)\s*$").unwrap()
+});
+
+fn has_explicit_standing_cue(s: &str) -> bool {
+    STANDING.is_match(s)
+        || RULE_DECL_HEADER_RE.is_match(s)
+        || RULE_NOUN_PHRASE_RE.is_match(s)
+        || BARE_GLOBAL_SCOPE_RE.is_match(s)
+        || REMINDER.is_match(s)
+        || BETTER_SUGGESTION_CUE_RE.is_match(s)
+}
+
+fn unsupported_clause_parent(ask: &str) -> bool {
+    is_scheduled_sop_template_session(&[RawTurnRef { hm: "", ask, answer: "", actions: &[] }])
+        || INDIRECT.is_match(&URL_TOKEN_RE.replace_all(ask, "<url>"))
+        || ask.trim_start().starts_with(['“', '「', '『', '"', '‘', '«'])
+        || crate::redact::is_machine_noise(ask)
+        || crate::import::has_no_capture_marker(ask)
+        || crate::redact::contains_raw_secret(ask)
+}
+
+pub(crate) fn match_rule_clause(ask: &str, candidate: &str) -> Option<(String, String)> {
+    let norm = |s: &str| verbatim(s).trim_matches(['。', '.', '！', '!', '；', ';', ' ']).to_owned();
+    let cand = norm(candidate);
+    if cand.is_empty() {
+        return None;
+    }
+    if cand == norm(ask) {
+        return automatic_rule_category(ask).map(|cat| (verbatim(ask), cat));
+    }
+    if unsupported_clause_parent(ask) {
+        return None;
+    }
+    let parent_one_off = is_non_guardrail_one_off_prompt(ask);
+    let scrubbed = FENCED_OR_QUOTED_SPAN_RE.replace_all(ask, "\n");
+    for raw_sent in scrubbed.split(['\n', '。', '！', '!', '；', ';']) {
+        let trimmed = raw_sent.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let no_tail = CLAUSE_PREVIEW_TAIL_RE.replace(trimmed, "");
+        let unnumbered = if has_explicit_standing_cue(no_tail.trim()) {
+            CLAUSE_NUMBER_PREFIX_RE.replace(no_tail.trim(), "")
+        } else {
+            std::borrow::Cow::Borrowed(no_tail.trim())
+        };
+        let stripped = CLAUSE_DISCOURSE_PREFIX_RE.replace(unnumbered.trim(), "");
+        let no_zai = stripped.trim().strip_prefix('在').unwrap_or(stripped.trim());
+        for variant in [trimmed, no_tail.trim(), unnumbered.trim(), stripped.trim(), no_zai.trim()] {
+            let v_norm = norm(variant);
+            if !v_norm.is_empty() && v_norm == cand {
+                if parent_one_off && !has_explicit_standing_cue(variant) {
+                    return None;
+                }
+                if let Some(cat) = automatic_rule_category(variant) {
+                    return Some((verbatim(variant), cat));
+                }
+            }
+        }
+    }
+    None
+}
+
 // Bind every accepted item to exactly one in-segment turn. An explicit index never falls back to another turn.
 pub(crate) fn bind_item(
     it: &mut MemoryItem,
@@ -199,8 +316,8 @@ pub(crate) fn bind_item(
         let t = &turns[i];
         let value = it.value.trim();
         if rule {
-            let category = automatic_rule_category(t.ask)?;
-            return (value == verbatim(t.ask)).then_some((i, "user", category));
+            let (matched, category) = match_rule_clause(t.ask, value)?;
+            return Some((i, "user", category, matched));
         }
         // Antigravity prepends /plan to the whole turn, including unrelated factual
         // statements. Keep the original text for rules, skills and provenance.
@@ -220,14 +337,14 @@ pub(crate) fn bind_item(
             return None;
         }
         if user && it.source_role != "assistant" {
-            Some((i, "user", String::new()))
+            Some((i, "user", String::new(), String::new()))
         } else if assistant {
-            Some((i, "assistant", String::new()))
+            Some((i, "assistant", String::new(), String::new()))
         } else {
             None
         }
     });
-    let Some((idx, role, category)) = candidates.next() else {
+    let Some((idx, role, category, matched_rule)) = candidates.next() else {
         return false;
     };
     if candidates.next().is_some() || (!it.source_role.is_empty() && it.source_role != role) {
@@ -242,16 +359,30 @@ pub(crate) fn bind_item(
     it.entity = verbatim(&it.entity);
     it.value = verbatim(&it.value);
     if rule {
-        it.value = verbatim(t.ask);
-        it.scope = rule_scope(t.ask, project);
+        it.value = matched_rule;
+        it.scope = rule_scope(&it.value, project);
         it.category = category;
         it.old_value = idx
             .checked_sub(1)
             .filter(|_| is_correction(&it.category))
-            .map(|i| previous_mistake(turns[i].answer, t.ask))
+            .map(|i| previous_mistake(turns[i].answer, &it.value))
             .unwrap_or_default();
-        if !it.when.is_empty() && !it.value.contains(it.when.trim()) {
-            it.when.clear();
+        let prev_ask = idx.checked_sub(1).map(|i| i.to_owned()).and_then(|i| turns.get(i)).map(|p| p.ask).unwrap_or("");
+        it.when = ground_rule_when(&it.when, prev_ask, &it.value);
+        if it.when.is_empty()
+            && is_correction(&it.category)
+            && !STANDING.is_match(&it.value)
+            && !PROHIBITION.is_match(it.value.trim())
+            && !RULE_DECL_HEADER_RE.is_match(it.value.trim())
+            && !has_explicit_global_scope(&it.value)
+        {
+            let pa = prev_ask.trim();
+            if (4..=80).contains(&pa.chars().count())
+                && !unsupported_context(pa)
+                && detect_correction_cue(pa).is_none()
+            {
+                it.when = ground_rule_when(pa, prev_ask, "");
+            }
         }
     } else {
         let source = if role == "user" { t.ask } else { t.answer };

@@ -224,8 +224,14 @@ pub fn project_root(cwd: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let resolved = fs::canonicalize(expand_tilde(trimmed))
-        .unwrap_or_else(|_| expand_tilde(trimmed));
+    let decoded = if trimmed.contains('%') && !Path::new(trimmed).exists() {
+        crate::ops::decode_percent_lossless(trimmed)
+    } else {
+        String::new()
+    };
+    let effective = if !decoded.is_empty() && !decoded.contains('\0') { decoded.as_str() } else { trimmed };
+    let resolved = fs::canonicalize(expand_tilde(effective))
+        .unwrap_or_else(|_| expand_tilde(effective));
     let start_dir = if resolved.is_file() {
         resolved.parent().unwrap_or(&resolved).to_path_buf()
     } else {
@@ -550,28 +556,26 @@ pub struct FileGuard {
     _file: File,
 }
 
-pub fn acquire_named_lock(lock_name: &str) -> std::io::Result<FileGuard> {
-    let dir = state_dir().join("locks");
+fn lock_file(name:&str)->std::io::Result<File>{
+    let dir=state_dir().join("locks");
     fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{lock_name}.lock"));
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(path)?;
-    file.lock_exclusive()?;
-    Ok(FileGuard { _file: file })
+    OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join(format!("{name}.lock")))
+}
+
+pub fn acquire_named_lock(lock_name: &str) -> std::io::Result<FileGuard> {
+    let file=lock_file(lock_name)?;
+    FileExt::lock_exclusive(&file)?;
+    Ok(FileGuard{_file:file})
+}
+
+pub(crate) fn shared_lock(name:&str)->std::io::Result<FileGuard>{
+    let file=lock_file(name)?;
+    FileExt::lock_shared(&file)?;
+    Ok(FileGuard{_file:file})
 }
 
 pub fn try_acquire_named_lock(lock_name: &str) -> std::io::Result<Option<FileGuard>> {
-    let dir = state_dir().join("locks");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{lock_name}.lock"));
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(path)?;
+    let file=lock_file(lock_name)?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(Some(FileGuard { _file: file })),
         Err(e) if e.kind() == fs2::lock_contended_error().kind() => Ok(None),
@@ -611,7 +615,7 @@ fn unique_sibling_path(path: &Path, tag: &str) -> PathBuf {
     path.with_file_name(format!(".{fname}.{tag}-{}-{seq}-{nanos}", std::process::id()))
 }
 
-fn create_synced_temp(path: &Path, tag: &str, content: &[u8], mode_0600: bool) -> std::io::Result<PathBuf> {
+fn create_synced_temp(path: &Path, tag: &str, content: &[u8], mode: Option<u32>) -> std::io::Result<PathBuf> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -619,12 +623,12 @@ fn create_synced_temp(path: &Path, tag: &str, content: &[u8], mode_0600: bool) -
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    if mode_0600 {
+    if let Some(mode) = mode {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(mode);
     }
     #[cfg(not(unix))]
-    let _ = mode_0600;
+    let _ = mode;
     let write_res = (|| -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(content)?;
@@ -639,7 +643,7 @@ fn create_synced_temp(path: &Path, tag: &str, content: &[u8], mode_0600: bool) -
 }
 
 pub fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    let tmp = create_synced_temp(path, "tmp", content, false)?;
+    let tmp = create_synced_temp(path, "tmp", content, None)?;
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -674,6 +678,8 @@ impl fmt::Display for CasWriteError {
         }
     }
 }
+
+impl std::error::Error for CasWriteError {}
 
 impl From<std::io::Error> for CasWriteError {
     fn from(e: std::io::Error) -> Self { Self::Io(e) }
@@ -746,6 +752,7 @@ fn cas_write_file_inner<F: FnOnce()>(
     path: &Path,
     expected_sha256: Option<&str>,
     content: &[u8],
+    mode: Option<u32>,
     before_swap: F,
 ) -> Result<(), CasWriteError> {
     if let Ok(smeta) = fs::symlink_metadata(path) {
@@ -757,7 +764,7 @@ fn cas_write_file_inner<F: FnOnce()>(
         }
     }
     let Some(exp) = expected_sha256 else {
-        let tmp = create_synced_temp(path, "cas", content, false)?;
+        let tmp = create_synced_temp(path, "cas", content, mode)?;
         match fs::hard_link(&tmp, path) {
             Ok(()) => {
                 let _ = fs::remove_file(&tmp);
@@ -781,7 +788,7 @@ fn cas_write_file_inner<F: FnOnce()>(
         return Err(CasWriteError::Conflict { expected: exp.to_string(), actual });
     }
     let proposal_sha = sha256_hex(content);
-    let tmp = create_synced_temp(path, "cas", content, false)?;
+    let tmp = create_synced_temp(path, "cas", content, mode)?;
     before_swap();
     match atomic_exchange_files(&tmp, path) {
         Ok(true) => {
@@ -792,7 +799,7 @@ fn cas_write_file_inner<F: FnOnce()>(
                 return Ok(());
             }
             // External concurrent edit happened between pre-check and kernel swap: preserve displaced bytes and swap back.
-            let recovery = create_synced_temp(path, "recovery", &displaced, true)?;
+            let recovery = create_synced_temp(path, "recovery", &displaced, Some(0o600))?;
             let restored = match atomic_exchange_files(&tmp, path) {
                 Ok(true) => {
                     // Only remove `tmp` if it holds our own proposal bytes; if a second external edit landed between swaps, preserve it cleanly.
@@ -804,7 +811,7 @@ fn cas_write_file_inner<F: FnOnce()>(
                             true
                         }
                         Ok(second_bytes) => {
-                            match create_synced_temp(path, "recovery2", &second_bytes, true) {
+                            match create_synced_temp(path, "recovery2", &second_bytes, Some(0o600)) {
                                 Ok(r2) => {
                                     let _ = fs::remove_file(&tmp);
                                     eprintln!("lmemory: second concurrent edit preserved at {}", r2.display());
@@ -861,7 +868,33 @@ fn cas_write_file_inner<F: FnOnce()>(
 }
 
 pub fn cas_write_file(path: &Path, expected_sha256: Option<&str>, content: &[u8]) -> Result<(), CasWriteError> {
-    cas_write_file_inner(path, expected_sha256, content, || {})
+    cas_write_file_inner(path, expected_sha256, content, None, || {})
+}
+
+pub(crate) fn install_file(path: &Path, old: Option<&str>, bytes: &[u8], mode:u32) -> Result<(), CasWriteError> {
+    cas_write_file_inner(path, old, bytes, Some(mode), || {})
+}
+
+/// Remove only the version checked by the caller, retaining any competing edit.
+pub(crate) fn remove_verified(path: &Path, expected: &str) -> std::io::Result<()> {
+    remove_to_stage(path, expected, &unique_sibling_path(path,"removing"))
+}
+
+/// A caller with a durable removal intent uses a stable sibling so recovery can find it.
+pub(crate) fn remove_to_stage(path:&Path, expected:&str, saved:&Path)->std::io::Result<()> {
+    if path.parent()!=saved.parent() || saved==path || saved.try_exists()? || saved.is_symlink()
+        || !fs::symlink_metadata(path)?.is_file() || sha256_hex(&fs::read(path)?) != expected {
+        return Err(std::io::Error::other("managed file changed"));
+    }
+    fs::rename(path, saved)?;
+    if !fs::symlink_metadata(saved)?.is_file() || !fs::read(saved).is_ok_and(|b|sha256_hex(&b)==expected) {
+        if fs::hard_link(saved,path).is_ok() {fs::remove_file(saved)?;}
+        else { return Err(std::io::Error::other(format!("concurrent edit retained at {}",saved.display()))); }
+        return Err(std::io::Error::other("concurrent edit preserved"));
+    }
+    fs::remove_file(saved)?;
+    sync_parent_dir(path);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -964,7 +997,7 @@ mod tests {
         // 4) Simulate external concurrent edit between pre-check and kernel swap.
         let sha_v2 = sha256_hex(b"v2\n");
         let target_clone = target.clone();
-        let err = cas_write_file_inner(&target, Some(&sha_v2), b"agent-v3\n", move || {
+        let err = cas_write_file_inner(&target, Some(&sha_v2), b"agent-v3\n", None, move || {
             fs::write(&target_clone, b"obsidian-external-edit\n").unwrap();
         })
         .unwrap_err();

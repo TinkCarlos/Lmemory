@@ -1,4 +1,5 @@
-use crate::config::{acquire_named_lock, atomic_write, expand_tilde, home_dir, keys_file, state_dir};
+use crate::import::admission::{self,Attempt,Outcome,Permit};
+use crate::config::{try_acquire_named_lock, atomic_write, expand_tilde, home_dir, keys_file, state_dir};
 use crate::zones;
 use chrono::Local;
 use once_cell::sync::Lazy;
@@ -183,10 +184,14 @@ pub(crate) fn host_cli_on() -> bool {
         .or_else(|| read_keys_file_only().get("LMEMORY_HOST_CLI").map(|s| s.trim().to_lowercase()))
         .is_none_or(|l| !matches!(l.as_str(), "0" | "off" | "false" | "no"))
 }
+pub(crate) fn api_max()->Option<usize>{
+    env::var("LMEMORY_API_MAX").ok().or_else(||read_keys_file_only().get("LMEMORY_API_MAX").cloned())?
+        .trim().parse().ok()
+}
 pub(crate) fn host_cli_max() -> usize {
     env::var("LMEMORY_HOST_CLI_MAX").ok().filter(|s| !s.trim().is_empty())
         .or_else(|| read_keys_file_only().get("LMEMORY_HOST_CLI_MAX").cloned())
-        .and_then(|s| s.trim().parse().ok()).unwrap_or(HOST_CLI_MAX_DEFAULT)
+        .map_or(HOST_CLI_MAX_DEFAULT,|s|s.trim().parse().unwrap_or(0))
 }
 
 fn is_executable_file(p: &Path) -> bool {
@@ -287,16 +292,16 @@ fn wait_for_cli(mut child: Child, seconds: u64) -> Result<Output, String> {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(if result.is_err() {
-                    format!("{UNKNOWN} CLI result unavailable")
+                    format!("{CLI_FAILED} CLI result unavailable")
                 } else {
-                    format!("{UNKNOWN} CLI timed out after {seconds}s")
+                    format!("{CLI_FAILED} CLI timed out after {seconds}s")
                 });
             }
         }
     };
     let collect = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
         rx.recv_timeout(timeout.saturating_sub(start.elapsed())).ok().and_then(Result::ok)
-            .ok_or_else(|| format!("{UNKNOWN} incomplete CLI output"))
+            .ok_or_else(|| format!("{CLI_FAILED} incomplete CLI output"))
     };
     Ok(Output { status, stdout: collect(stdout)?, stderr: collect(stderr)? })
 }
@@ -373,13 +378,13 @@ pub(crate) fn host_calls_today() -> usize {
         .filter(|r| r["at"].as_str().is_some_and(|s| s.starts_with(&today)) && r["ok"].as_bool() == Some(true)).count()
 }
 
-fn record_host_cli_call(vault: Option<&Path>, cli_path: &str, step: &str, started_iso: &str, chars_in: usize, chars_out: usize, ok: bool) {
+fn record_host_cli_call(vault: Option<&Path>, cli_path: &str, step: &str, started_iso: &str, chars_in: usize, chars_out: usize, ok: bool, attempt:&str) {
     let (kind, _) = cli_kind_and_probe(cli_path);
     let eff = if step.trim().is_empty() { "lmemory" } else { step.trim() };
     let lp = state_dir().join("host-calls.jsonl");
     if let Some(par) = lp.parent() { let _ = fs::create_dir_all(par); }
     if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&lp) {
-        let _ = writeln!(fh, "{}", json!({"at": started_iso, "cli": kind, "step": eff, "chars_in": chars_in, "chars_out": chars_out, "ok": ok}));
+        let _ = writeln!(fh, "{}", json!({"at": started_iso, "cli": kind, "step": eff, "chars_in": chars_in, "chars_out": chars_out, "ok": ok, "attempt":attempt}));
     }
     if let Some(v) = vault {
         let pg = zones::path(v, HOST_LOG_PAGE);
@@ -466,7 +471,7 @@ fn recent_failure(circuits: &BTreeMap<String, Value>, kind: &str) -> bool {
 // channel can still be tried, but it should not lead each new daily run.
 fn unconfirmed_cli(circuits: &BTreeMap<String, Value>, path: &Path) -> bool {
     let kind = cli_kind_and_probe(&path.to_string_lossy()).0;
-    circuits.get(&kind).and_then(|v| v["last_error"].as_str()).is_some_and(outcome_unknown)
+    circuits.get(&kind).and_then(|v| v["last_error"].as_str()).is_some_and(|e| outcome_unknown(e) || is_cli_failure(e))
 }
 
 fn auto_candidates(circuits: &BTreeMap<String, Value>) -> Vec<PathBuf> {
@@ -577,6 +582,27 @@ pub fn has_model_lane(vault: Option<&Path>) -> (bool, String) {
     }
 }
 
+pub(crate) fn cli_only_configured(vault: Option<&Path>, cli_ov: Option<&str>) -> bool {
+    let mut keys = collect_keys();
+    if let Some(v) = vault {
+        let page = zones::path(v, "90 系统文件/自动化/自进化钥匙.md");
+        if let Ok(raw) = fs::read_to_string(page) {
+            for line in raw.lines() {
+                let (found, leftover) = extract_keys_in_line(line);
+                if !leftover {
+                    for (name, value) in found {
+                        if !name.is_empty() {
+                            keys.entry(name).or_insert(value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pin = channel_pin(cli_ov, &keys);
+    api_specs_from_keys(&keys, pin).is_empty()
+}
+
 pub(crate) fn preview_model_lane(vault: &Path, cli_override: Option<&str>) -> (bool, String) {
     let mut keys = collect_keys();
     let page = zones::path(vault, "90 系统文件/自动化/自进化钥匙.md");
@@ -640,7 +666,9 @@ fn fetch_catalog_ids(spec: &ApiSpec, key: &str) -> Vec<String> {
 }
 
 const UNKNOWN: &str = "outcome_unknown:";
+const CLI_FAILED: &str = "cli_failed:";
 pub(crate) fn outcome_unknown(error: &str) -> bool { error.starts_with(UNKNOWN) }
+pub(crate) fn is_cli_failure(error: &str) -> bool { error.starts_with(CLI_FAILED) }
 
 fn http_failure(code: u16) -> String {
     // Never include a provider response body: errors can echo the submitted transcript.
@@ -650,7 +678,7 @@ fn http_failure(code: u16) -> String {
     }
 }
 
-fn call_http_provider(spec: &ApiSpec, key: &str, model: &str, prompt: &str) -> Result<(String, Option<u64>, Option<u64>), String> {
+fn call_http_provider(spec: &ApiSpec, key: &str, model: &str, prompt: &str, permit:Option<&Permit<'_>>) -> Result<(String, Option<u64>, Option<u64>), String> {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(20)).timeout(Duration::from_secs(900)).build();
     let (req, payload) = match spec.style.as_str() {
         "anthropic" => (agent.post(&spec.url).set("x-api-key", key).set("anthropic-version", "2023-06-01"), json!({"model": model, "max_tokens": 8000, "messages": [{"role": "user", "content": prompt}]})),
@@ -661,12 +689,38 @@ fn call_http_provider(spec: &ApiSpec, key: &str, model: &str, prompt: &str) -> R
             (r, json!({"model": model, "messages": [{"role": "user", "content": prompt}]}))
         }
     };
-    let resp_str = match req.set("Content-Type", "application/json").set("Accept", "application/json").send_string(&payload.to_string()) {
-        Ok(r) if r.status() == 200 => r.into_string().map_err(|_| format!("{UNKNOWN} incomplete API response"))?,
-        Ok(r) => return Err(http_failure(r.status())),
-        Err(ureq::Error::Status(code, _)) => return Err(http_failure(code)),
-        Err(_) => return Err(format!("{UNKNOWN} API transport failed")),
+    let request=req.set("Content-Type","application/json").set("Accept","application/json");
+    let body=payload.to_string();
+    // The rendezvous hands off the request while the policy lock is held. IO waits outside.
+    let (attempt,result)=std::thread::scope(|scope|->Result<_,String>{
+        let (tx,rx)=mpsc::sync_channel::<ureq::Request>(0);
+        let transport=scope.spawn(move||rx.recv().map(|r|r.send_string(&body)));
+        let (attempt,policy)=Attempt::reserve(&spec.name,permit).map_err(|e|format!("deferred: {e}"))?;
+        let start=Instant::now();
+        let handed=tx.send(request);
+        drop(policy);
+        if handed.is_err(){
+            attempt.finish(Outcome::Rejected)?;
+            return Err("deferred: API not submitted".into());
+        }
+        let result=transport.join().map_err(|_|format!("{UNKNOWN} API transport stopped"))?
+            .map_err(|_|format!("{UNKNOWN} API dispatch failed"))?;
+        record_elapsed(start);
+        Ok((attempt,result))
+    })?;
+    let result=match result {
+        Ok(r) if r.status()==200=>r.into_string().map_err(|_|format!("{UNKNOWN} incomplete API response")),
+        Ok(r)=>Err(http_failure(r.status())),
+        Err(ureq::Error::Status(code,_))=>Err(http_failure(code)),
+        Err(_)=>Err(format!("{UNKNOWN} API transport failed"))
     };
+    let state=match &result{
+        Err(e) if outcome_unknown(e)=>Outcome::Unknown,
+        Err(_)=>Outcome::Rejected,
+        Ok(_)=>Outcome::Received
+    };
+    attempt.finish(state).map_err(|_|format!("{UNKNOWN} cannot confirm API charge"))?;
+    let resp_str=result?;
     let d: Value = serde_json::from_str(&resp_str).map_err(|_| format!("{UNKNOWN} invalid API response"))?;
     let (txt, ti, to) = match spec.style.as_str() {
         "anthropic" => (d["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("")).unwrap_or_default(), d["usage"]["input_tokens"].as_u64(), d["usage"]["output_tokens"].as_u64()),
@@ -686,8 +740,13 @@ fn build_cli_text_argv(cli_path: &str, prompt_file: &Path, prompt: &str, model_o
         "claude" => { a.extend(["--print", "--tools", "", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config"].map(String::from)); push_m(&mut a, "--model"); if prompt.len() > 8000 { (a, true) } else { a.push(prompt.into()); (a, false) } }
         "grok" => { push_m(&mut a, "--model"); a.extend(["--prompt-file".into(), prompt_file.to_string_lossy().into(), "--max-turns".into(), "1".into(), "--cwd".into(), prompt_file.parent().unwrap_or_else(|| Path::new(".")).to_string_lossy().into()]); (a, false) }
         "opencode" => { a.extend(["run".into(), prompt.into()]); (a, false) }
-        "pi" => { a.extend(["--print", "--no-tools", "--no-session"].map(String::from)); push_m(&mut a, "--model"); a.push(prompt.into()); (a, false) }
-        "antigravity" => { a.extend(["--disable-slash-commands", "--output-format", "text", "--sandbox"].map(String::from)); push_m(&mut a, "--model"); a.extend(["-p".into(), prompt.into()]); (a, false) }
+        "pi" => { a.extend(["--print", "--no-tools", "--no-session", "--no-context-files", "--no-skills", "--no-mcp"].map(String::from)); push_m(&mut a, "--model"); a.push(prompt.into()); (a, false) }
+        "antigravity" => {
+            a.extend(["--disable-slash-commands", "--output-format", "text", "--sandbox"].map(String::from));
+            if model.is_empty() { a.extend(["--effort".into(), "low".into()]); } else { push_m(&mut a, "--model"); }
+            a.extend(["-p".into(), prompt.into()]);
+            (a, false)
+        }
         _ => { a.extend(["--print".into(), prompt.into()]); (a, false) }
     }
 }
@@ -744,6 +803,18 @@ pub(crate) fn pi_output_looks_like_error(text: &str) -> bool {
 
 enum CliCallOutcome { Ok(String), Deferred(String), Failed(String) }
 
+// A worker handles one synchronous request at a time. Exclude discovery and lock waits.
+thread_local! {
+    static REQUEST_TIMING: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+pub(crate) fn request_timing() -> (usize, u64) {
+    REQUEST_TIMING.get()
+}
+fn record_elapsed(start: Instant) {
+    let (n, ms) = request_timing();
+    REQUEST_TIMING.set((n + 1, ms + start.elapsed().as_millis() as u64));
+}
+
 fn cli_failure(text: &str) -> String {
     let msg = text.trim().to_ascii_lowercase();
     if !msg.contains('\n') && !msg.contains("timeout") && !msg.contains("timed out") {
@@ -753,32 +824,137 @@ fn cli_failure(text: &str) -> String {
         if msg.contains("connectionrefused") || msg.starts_with("connection refused") {
             return "CLI connection refused".into();
         }
+        if msg.contains("model")
+            && (msg.contains("not supported") || msg.contains("not found") || msg.contains("unknown model") || msg.contains("does not exist"))
+        {
+            return format!("{CLI_FAILED} CLI model not supported");
+        }
         if ["authentication failed", "unauthorized", "rate limit", "insufficient_quota",
             "you have run out of credits", "you've hit your usage limit"].iter().any(|p| msg.starts_with(p))
             || [400, 401, 402, 403, 404, 413, 422, 429].iter().any(|n| msg.contains(&format!("api error ({n})"))) {
             return "CLI request rejected".into();
         }
     }
-    format!("{UNKNOWN} CLI did not return a verifiable result")
+    format!("{CLI_FAILED} CLI did not return a verifiable result")
 }
 
-fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str, model_ov: &str, keys: &BTreeMap<String, String>, pinned: bool) -> CliCallOutcome {
+fn launch_checked(cmd:&mut Command,permit:Option<&Permit<'_>>)->Result<(Child,Attempt,Instant),String> {
+    let (attempt,policy)=Attempt::reserve("cli",permit)?;
+    let start=Instant::now();
+    let launched=cmd.spawn();
+    drop(policy);
+    match launched {
+        Ok(child)=>Ok((child,attempt,start)),
+        Err(_)=>{attempt.finish(Outcome::Rejected)?;Err("CLI could not start".into())}
+    }
+}
+
+fn pi_agent_dir() -> PathBuf {
+    env::var("PI_CODING_AGENT_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|| home_dir().join(".pi/agent"))
+}
+
+fn pi_model_uses_api_key(model: &str) -> bool {
+    let agent_dir = pi_agent_dir();
+    let trimmed = model.trim();
+    let prov = if !trimmed.is_empty() {
+        let Some((p, _)) = trimmed.split_once('/') else {
+            // Bare model IDs or :thinking shorthands can resolve to paid api_key providers.
+            return true;
+        };
+        p.trim().to_ascii_lowercase()
+    } else {
+        fs::read_to_string(agent_dir.join("settings.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("defaultProvider").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()))
+            .unwrap_or_default()
+    };
+    if prov.is_empty() { return true; }
+    if matches!(
+        prov.as_str(),
+        "openai" | "anthropic" | "deepseek" | "openrouter" | "groq" | "moonshot" | "kimi"
+            | "dashscope" | "zhipuai" | "glm" | "siliconflow" | "together" | "fireworks"
+            | "mistral" | "cerebras" | "nvidia" | "perplexity" | "google" | "gemini" | "cursor"
+    ) {
+        return true;
+    }
+    fs::read_to_string(agent_dir.join("auth.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| {
+            v.as_object()?.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&prov))
+                .and_then(|(_, p)| p.get("type"))
+                .and_then(Value::as_str)
+                .map(|t| t == "api_key")
+        })
+        .unwrap_or(false)
+}
+
+fn load_pi_auth_json() -> Option<Value> {
+    fs::read_to_string(pi_agent_dir().join("auth.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+}
+
+fn pi_model_oauth_expired(model: &str, auth: &Value) -> bool {
+    let Some((p, _)) = model.trim().split_once('/') else { return false; };
+    let prov = p.trim();
+    if prov.is_empty() { return false; }
+    let Some(entry) = auth.as_object().and_then(|m| {
+        m.iter().find(|(k, _)| k.eq_ignore_ascii_case(prov)).map(|(_, v)| v)
+    }) else { return false; };
+    if !entry.get("type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("oauth")) {
+        return false;
+    }
+    let Some(exp) = ["expires", "expires_at", "expiresAt"]
+        .into_iter()
+        .find_map(|k| entry.get(k).and_then(Value::as_f64).filter(|&n| n > 0.0))
+    else { return false; };
+    let exp_secs = if exp > 1e12 { exp / 1000.0 } else { exp };
+    exp_secs <= now_epoch_secs()
+}
+
+fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str, model_ov: &str, keys: &BTreeMap<String, String>, pinned: bool, permit:Option<&Permit<'_>>) -> CliCallOutcome {
     if !host_cli_on() { return CliCallOutcome::Deferred("deferred: agent CLI is disabled by LMEMORY_HOST_CLI=0".into()); }
-    let Ok(_guard) = acquire_named_lock("cli") else {
-        return CliCallOutcome::Deferred("deferred: could not lock CLI usage counter".into());
+    let _guard = {
+        let wait_ms = if permit.is_some() { admission::channel_wait_ms().min(2_000) } else { 0 };
+        let start = Instant::now();
+        loop {
+            match try_acquire_named_lock("cli") {
+                Ok(Some(g)) => break g,
+                Ok(None) if start.elapsed().as_millis() < u128::from(wait_ms) => std::thread::sleep(Duration::from_millis(50)),
+                _ => return CliCallOutcome::Deferred("deferred: could not lock CLI usage counter".into()),
+            }
+        }
     };
     let (kind, _) = cli_kind_and_probe(cli_path);
     let open = circuit_open_until(cli_path);
     if open > 0.0 { return CliCallOutcome::Deferred(format!("deferred: {kind} CLI circuit open after repeated failures ({}s remaining)", ((open - now_epoch_secs()) as i64).max(1))); }
     let limit = host_cli_max();
-    if host_calls_today() >= limit { return CliCallOutcome::Deferred(format!("deferred: today's {limit} calls through the agent's CLI are used up (LMEMORY_HOST_CLI_MAX)")); }
-    let allow_pi_fallback = !pinned && !matches!(step, "answer_cards" | "skills")
+    if admission::cli_occupied().map_or(true,|n|n>=limit) { return CliCallOutcome::Deferred(format!("deferred: today's {limit} calls through the agent's CLI are used up (LMEMORY_HOST_CLI_MAX)")); }
+    let zero_paid_api = api_max() == Some(0);
+    let explicit_pi_model = if kind == "pi" {
+        (!model_ov.trim().is_empty()).then(|| model_ov.trim().to_string())
+            .or_else(|| env::var("LMEMORY_PI_MODEL").ok().filter(|v| is_usable_value(v)).map(|v| v.trim().to_string()))
+            .or_else(|| keys.get("LMEMORY_PI_MODEL").filter(|v| is_usable_value(v)).map(|v| v.trim().to_string()))
+    } else {
+        None
+    };
+    let has_explicit_pi_model = explicit_pi_model.is_some();
+    let reuse_pi_model = kind == "pi"
+        && (!pinned || !has_explicit_pi_model)
         && !crate::config::env_flag_on("LMEMORY_NO_MODEL_FALLBACK", false);
+    // Keep one-request-per-batch steps free of in-call fallback retries while still reusing a warmed model.
+    let allow_pi_fallback = reuse_pi_model && !matches!(step, "answer_cards" | "skills");
     let init_m = if kind == "pi" {
-        (!model_ov.trim().is_empty()).then(|| model_ov.trim().into())
-            .or_else(|| env::var("LMEMORY_PI_MODEL").ok().filter(|v| is_usable_value(v)).map(|v| v.trim().into()))
-            .or_else(|| keys.get("LMEMORY_PI_MODEL").filter(|v| is_usable_value(v)).map(|v| v.trim().into()))
-            .or_else(|| if allow_pi_fallback { PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None }).unwrap_or_default()
+        explicit_pi_model
+            .or_else(|| if reuse_pi_model { PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None })
+            .unwrap_or_default()
     } else { model_ov.into() };
     let mut attempts = vec![init_m.clone()];
     let mut fallbacks_loaded = false;
@@ -791,7 +967,11 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
         cmd.arg("--list-models");
         for (k, v) in build_cli_env(keys) { cmd.env(k, v); }
         if let Some(o) = probe_output(&mut cmd).filter(|o| o.status.success()) {
-            let avail = parse_pi_models_output(&String::from_utf8_lossy(&o.stdout));
+            let mut avail = parse_pi_models_output(&String::from_utf8_lossy(&o.stdout));
+            if zero_paid_api { avail.retain(|m| !pi_model_uses_api_key(m)); }
+            if let Some(auth) = load_pi_auth_json() {
+                avail.retain(|m| !pi_model_oauth_expired(m, &auth));
+            }
             for fb in select_pi_fallback_models(primary, &avail, 2) {
                 if !attempts.contains(&fb) { attempts.push(fb); }
             }
@@ -803,6 +983,13 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
     let mut idx = 0usize;
     while idx < attempts.len() {
         let em = &attempts[idx];
+        if kind == "pi" && zero_paid_api && pi_model_uses_api_key(em) {
+            if !has_explicit_pi_model {
+                load_pi_fallbacks(&mut attempts, &mut fallbacks_loaded, &init_m);
+                if idx + 1 < attempts.len() { idx += 1; continue; }
+            }
+            return CliCallOutcome::Deferred("deferred: API request budget unavailable (LMEMORY_API_MAX)".into());
+        }
         let tmp = env::temp_dir().join(format!("lmemory-llm-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
         if let Err(e) = fs::create_dir_all(&tmp) { return CliCallOutcome::Failed(format!("tempdir failed: {e}")); }
         let pf = tmp.join("prompt.md");
@@ -822,17 +1009,19 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
         };
         cmd.args(&argv[1..]).current_dir(&tmp).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(input);
         for (k, v) in &env_p { cmd.env(k, v); }
-        let res = match cmd.spawn() {
-            Ok(ch) => wait_for_cli(ch, tout).map(|o| (
-                o.status.success(),
-                String::from_utf8_lossy(&o.stdout).into_owned(),
-                String::from_utf8_lossy(&o.stderr).into_owned(),
-            )),
-            Err(_) => {
-                let _ = fs::remove_dir_all(&tmp);
-                return CliCallOutcome::Deferred("deferred: CLI could not start".into());
+        let (child,attempt,submitted)=match launch_checked(&mut cmd,permit){
+            Ok(started)=>started,
+            Err(e)=>{
+                if let Err(err)=fs::remove_dir_all(&tmp){eprintln!("cleanup: {err}");}
+                return CliCallOutcome::Deferred(format!("deferred: {e}"));
             }
         };
+        let res=wait_for_cli(child, tout).map(|o| (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        ));
+        record_elapsed(submitted);
         let _ = fs::remove_dir_all(&tmp);
         match res {
             Ok((true, so, _)) if pi_output_looks_like_error(&so) => {
@@ -841,7 +1030,10 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
             Ok((true, so, _)) => {
                 if kind == "pi" && allow_pi_fallback && !em.is_empty() { *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(em.clone()); }
                 let co = so.chars().count();
-                record_host_cli_call(vault, cli_path, step, &started, ci, co, true); record_circuit(cli_path, None);
+                if attempt.finish(Outcome::Received).is_err(){
+                    return CliCallOutcome::Failed(format!("{UNKNOWN} cannot confirm CLI quota"));
+                }
+                record_host_cli_call(vault, cli_path, step, &started, ci, co, true,&attempt.id); record_circuit(cli_path, None);
                 record_usage_log("cli", Path::new(cli_path).file_name().map(|s| s.to_string_lossy()).unwrap_or_else(|| cli_path.into()).as_ref(), em, ci, co, None, None);
                 return CliCallOutcome::Ok(so);
             }
@@ -853,17 +1045,20 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
                     && se.trim().starts_with("OAuth refresh failed for ") && !se.trim().contains('\n')
                 {
                     let reason = "OAuth refresh failed before generation";
-                    record_host_cli_call(vault, cli_path, step, &started, ci, 0, false);
+                    if attempt.finish(Outcome::Rejected).is_err(){return CliCallOutcome::Deferred("deferred: CLI quota reconciliation needed".into());}
+                    record_host_cli_call(vault, cli_path, step, &started, ci, 0, false,&attempt.id);
                     record_circuit(cli_path, Some(reason));
                     return CliCallOutcome::Deferred(format!("deferred: {reason}"));
                 }
                 last_err = if !so.trim().is_empty() && !se.trim().is_empty() {
-                    format!("{UNKNOWN} mixed CLI output on failure")
+                    format!("{CLI_FAILED} mixed CLI output on failure")
                 } else { cli_failure(raw) };
             }
             Err(e) => last_err = e,
         }
-        record_host_cli_call(vault, cli_path, step, &started, ci, 0, false);
+        let charge=if outcome_unknown(&last_err){Outcome::Unknown}else if last_err=="NON_MONOTONIC_NATIVE_RESPONSE"{Outcome::Received}else{Outcome::Rejected};
+        if attempt.finish(charge).is_err(){return CliCallOutcome::Failed(format!("{UNKNOWN} cannot confirm CLI quota"));}
+        record_host_cli_call(vault, cli_path, step, &started, ci, 0, false,&attempt.id);
         if !outcome_unknown(&last_err) {
             load_pi_fallbacks(&mut attempts, &mut fallbacks_loaded, &init_m);
             if idx + 1 < attempts.len() { idx += 1; continue; }
@@ -875,10 +1070,21 @@ fn call_host_cli(vault: Option<&Path>, cli_path: &str, prompt: &str, step: &str,
 }
 
 pub fn complete(vault: Option<&Path>, prompt: &str, step: &str, cli_ov: Option<&str>, model_ov: Option<&str>) -> Result<String, String> {
-    complete_for_agent(vault, prompt, step, None, cli_ov, model_ov)
+    complete_for_agent(vault, prompt, step, None, cli_ov, model_ov,None)
 }
 
-pub fn complete_for_agent(vault: Option<&Path>, prompt: &str, step: &str, agent_opt: Option<&str>, cli_ov: Option<&str>, model_ov: Option<&str>) -> Result<String, String> {
+pub(crate) fn maintenance(vault:&Path,prompt:&str,step:&str,agent:Option<&str>,cli:Option<&str>,model:Option<&str>,
+    request:&str,verify:&dyn Fn()->Result<(),String>)->Result<String,String>{
+    let permit=Permit::Maintenance{request,verify};
+    complete_for_agent(Some(vault),prompt,step,agent,cli,model,Some(&permit))
+}
+
+pub(crate) fn complete_for_agent(vault: Option<&Path>, prompt: &str, step: &str, agent_opt: Option<&str>, cli_ov: Option<&str>, model_ov: Option<&str>,permit:Option<&Permit<'_>>) -> Result<String, String> {
+    let _channel = match permit {
+        Some(Permit::Session(_)) => None,
+        Some(Permit::Maintenance { .. }) => Some(admission::maintenance_channel(vault)?),
+        None => Some((admission::channel()?, None)),
+    };
     let prompt = crate::redact::redact_secrets_always(prompt);
     if let Some(v) = vault { move_page_keys(v); }
     let keys = collect_keys();
@@ -896,16 +1102,18 @@ pub fn complete_for_agent(vault: Option<&Path>, prompt: &str, step: &str, agent_
         if let Lane::Api(spec) = lane {
             let Some(ak) = keys.get(&spec.name) else { continue; };
             let model = if !mov.is_empty() { mov.clone() } else {
+                admission::before_catalog(&spec.name,permit).map_err(|e|format!("deferred: {e}"))?;
                 let mut locked = LOCKED_MODELS.lock().unwrap_or_else(|e| e.into_inner());
                 locked.get(&spec.name).cloned().unwrap_or_else(|| { let ch = lock_flagship(&fetch_catalog_ids(spec, ak), &spec.default_model); locked.insert(spec.name.clone(), ch.clone()); ch })
             };
-            match call_http_provider(spec, ak, &model, &prompt) {
+            let reply = call_http_provider(spec, ak, &model, &prompt,permit);
+            match reply {
                 Ok((txt, ti, to)) => { record_usage_log("api", &spec.name, &model, prompt.chars().count(), txt.chars().count(), ti, to); return Ok(txt); }
-                Err(e) if outcome_unknown(&e) => return Err(e),
+                Err(e) if outcome_unknown(&e) || e.starts_with("deferred:") => return Err(e),
                 Err(e) => errors.push(format!("api:{}: {}", spec.name, e.chars().take(160).collect::<String>())),
             }
         } else if let Lane::Cli(path) = lane {
-            match call_host_cli(vault, &path.to_string_lossy(), &prompt, step, &mov, &keys, pin.is_some()) {
+            match call_host_cli(vault, &path.to_string_lossy(), &prompt, step, &mov, &keys, pin.is_some(),permit) {
                 CliCallOutcome::Ok(t) => {
                     if let Some(scope) = reuse_for {
                         *CACHED_AUTO_CLI.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -933,6 +1141,33 @@ pub(crate) fn force_init_regexes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Native subprocess entry for the existing four-process test_cli_budget.py.
+    #[test]
+    fn cli_budget_probe() {
+        let _serial=crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let mut guard=crate::tests::TestEnvGuard::new();
+        let local=env::temp_dir().join(format!("lmemory-cli-budget-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let runner=env::var("LMEMORY_BUDGET_TEST_EXECUTABLE").unwrap_or_else(|_|{
+            guard.set("LMEMORY_STATE_DIR",local.to_string_lossy().into_owned());
+            guard.set("LMEMORY_HOST_CLI_MAX","1");
+            "rustc".into()
+        });
+        let _cli=crate::config::acquire_named_lock("cli").unwrap();
+        let at=Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        match launch_checked(Command::new(&runner).arg("--version").stdout(Stdio::null()),None){
+            Ok((mut child,attempt,_))=>{
+                assert!(child.wait().unwrap().success());
+                attempt.finish(Outcome::Received).unwrap();
+                record_host_cli_call(None,&runner,"version",&at,0,0,true,&attempt.id);
+                assert_eq!(admission::cli_occupied().unwrap(),1);
+            }
+            Err(e) if e=="daily cli request limit reached"=>std::process::exit(10),
+            Err(e)=>panic!("{e}"),
+        }
+        drop(_cli);
+        if state_dir()==local {fs::remove_dir_all(local).unwrap();}
+    }
 
     #[cfg(unix)]
     #[test]
@@ -992,8 +1227,8 @@ mod tests {
     fn unconfirmed_outcomes_must_not_fall_back() {
         for code in [408, 500, 502, 503, 504] { assert!(outcome_unknown(&http_failure(code))); }
         for code in [400, 401, 402, 403, 404, 413, 422, 429] { assert!(!outcome_unknown(&http_failure(code))); }
-        assert!(outcome_unknown(&cli_failure("")));
-        assert!(outcome_unknown(&cli_failure("CLI timed out")));
+        assert!(!outcome_unknown(&cli_failure("")) && is_cli_failure(&cli_failure("")));
+        assert!(!outcome_unknown(&cli_failure("CLI timed out")) && is_cli_failure(&cli_failure("CLI timed out")));
         assert!(!outcome_unknown(&cli_failure("API Error: Unable to connect to API (ConnectionRefused)")));
     }
 
@@ -1013,10 +1248,13 @@ mod tests {
         let p = Path::new("/tmp/prompt.md");
         let (pa, ps) = build_cli_text_argv("/opt/homebrew/bin/pi", p, "hello", "gemini-app/gemini-hydrogen");
         assert!(!ps);
-        assert_eq!(pa, vec!["/opt/homebrew/bin/pi", "--print", "--no-tools", "--no-session", "--model", "gemini-app/gemini-hydrogen", "hello"]);
+        assert_eq!(pa, vec!["/opt/homebrew/bin/pi", "--print", "--no-tools", "--no-session", "--no-context-files", "--no-skills", "--no-mcp", "--model", "gemini-app/gemini-hydrogen", "hello"]);
         let (aa, as_) = build_cli_text_argv("/usr/local/bin/agy", p, "hello", "gemini-4-hydrogen-low");
         assert!(!as_);
         assert_eq!(aa, vec!["/usr/local/bin/agy", "--disable-slash-commands", "--output-format", "text", "--sandbox", "--model", "gemini-4-hydrogen-low", "-p", "hello"]);
+        let (ad, ads) = build_cli_text_argv("/usr/local/bin/agy", p, "hello", "");
+        assert!(!ads);
+        assert_eq!(ad, vec!["/usr/local/bin/agy", "--disable-slash-commands", "--output-format", "text", "--sandbox", "--effort", "low", "-p", "hello"]);
     }
 
     #[test]
@@ -1079,7 +1317,7 @@ mod tests {
         let pi_str = mock_pi.to_string_lossy().into_owned();
         let keys = BTreeMap::new();
         // 1) Explicit primary model fails with NON_MONOTONIC_NATIVE_RESPONSE -> lazy-loads --list-models and succeeds via cursor/default
-        match call_host_cli(None, &pi_str, "reflect prompt", "distill", "gemini-app/gemini-hydrogen", &keys, false) {
+        match call_host_cli(None, &pi_str, "reflect prompt", "distill", "gemini-app/gemini-hydrogen", &keys, false,None) {
             CliCallOutcome::Ok(txt) => assert!(txt.contains("fallback ok"), "txt={txt}"),
             CliCallOutcome::Deferred(m) => panic!("unexpected deferred: {m}"),
             CliCallOutcome::Failed(e) => panic!("expected fallback success, got failed: {e}"),
@@ -1089,7 +1327,7 @@ mod tests {
 
         // Explicit CLI selection prohibits switching even when global fallback is enabled.
         for &(name, ..) in CHAT_SPECS { _env.remove(name); }
-        let result = complete_for_agent(None, "reflect prompt", "distill", Some("pi"), Some(&pi_str), Some("gemini-app/gemini-hydrogen"));
+        let result = complete_for_agent(None, "reflect prompt", "distill", Some("pi"), Some(&pi_str), Some("gemini-app/gemini-hydrogen"),None);
         assert!(result.unwrap_err().contains("NON_MONOTONIC_NATIVE_RESPONSE"));
         let pinned_log = fs::read_to_string(&log_file).unwrap();
         let calls = pinned_log.strip_prefix(&logged).unwrap();
@@ -1100,12 +1338,213 @@ mod tests {
         let _ = fs::remove_file(&log_file);
         *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         _env.set("LMEMORY_NO_MODEL_FALLBACK", "1");
-        match call_host_cli(None, &pi_str, "reflect prompt", "distill", "gemini-app/gemini-hydrogen", &keys, false) {
+        match call_host_cli(None, &pi_str, "reflect prompt", "distill", "gemini-app/gemini-hydrogen", &keys, false,None) {
             CliCallOutcome::Failed(e) => assert!(e.contains("NON_MONOTONIC_NATIVE_RESPONSE"), "e={e}"),
             other => panic!("expected failure when fallback disabled, got {}", match other { CliCallOutcome::Ok(s) => s, CliCallOutcome::Deferred(s) => s, CliCallOutcome::Failed(s) => s }),
         }
         let logged_no_fb = fs::read_to_string(&log_file).unwrap();
         assert!(!logged_no_fb.contains("--list-models") && !logged_no_fb.contains("cursor/default"), "logged_no_fb={logged_no_fb}");
+
+        *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pi_pinned_fallback_zero_paid_filter_and_maintenance_channel() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let base = env::temp_dir().join(format!("lmemory-pi-zero-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(9)));
+        let _ = fs::remove_dir_all(&base);
+        let state = base.join("state");
+        let pi_dir = base.join("pi-agent");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::write(pi_dir.join("settings.json"), r#"{"defaultProvider":"openai-codex","defaultModel":"gpt-6.2-sol"}"#).unwrap();
+        fs::write(pi_dir.join("auth.json"), r#"{"cursor":{"type":"api_key"},"openai-codex":{"type":"oauth"},"gemini-app":{"type":"oauth"}}"#).unwrap();
+
+        let mock_pi = base.join("pi");
+        let log_file = base.join("calls.log");
+        fs::write(
+            &mock_pi,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  *--list-models*)\n    printf 'provider    model          context  max-out  thinking  images\\ncursor      default        200K     64K      no        yes\\nopenai      gpt-4.1        128K     16K      no        no\\ngemini-app  gemini-auto    128K     8.2K     no        yes\\n'\n    exit 0\n    ;;\n  *--model\\ gemini-app/gemini-auto*)\n    case \"$*\" in\n      *--no-context-files*--no-skills*--no-mcp*) echo '{{\"P1\":[]}}'; exit 0 ;;\n      *) echo 'missing isolation flags' >&2; exit 2 ;;\n    esac\n    ;;\n  *--model\\ cursor/default*|*--model\\ openai/gpt-4.1*)\n    echo 'paid model must not be called' >&2\n    exit 9\n    ;;\n  *)\n    echo \"Codex error: The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.\" >&2\n    exit 1\n    ;;\nesac\n",
+                log_file.display()
+            ),
+        ).unwrap();
+        fs::set_permissions(&mock_pi, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let empty_env = base.join("empty.env");
+        fs::write(&empty_env, "").unwrap();
+        _env.set("LMEMORY_KEYS_ENV", &empty_env);
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("PI_CODING_AGENT_DIR", &pi_dir);
+        _env.set("LMEMORY_HOST_CLI", "1");
+        _env.set("LMEMORY_HOST_CLI_MAX", "20");
+        _env.set("LMEMORY_API_MAX", "0");
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+        _env.remove("LMEMORY_NO_MODEL_FALLBACK");
+        _env.remove("LMEMORY_PI_MODEL");
+        _env.remove("LMEMORY_LEARN_MODEL");
+        for &(name, ..) in CHAT_SPECS { _env.remove(name); }
+
+        assert!(cli_failure("Codex error: The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.").contains("CLI model not supported"));
+        assert!(pi_model_uses_api_key("cursor/default"));
+        assert!(pi_model_uses_api_key("openai/gpt-4.1"));
+        assert!(pi_model_uses_api_key("openai/gpt-4.1:high"));
+        assert!(pi_model_uses_api_key("OpenAI / gpt-4.1"));
+        assert!(pi_model_uses_api_key("gpt-4.1"));
+        assert!(pi_model_uses_api_key("sonnet:high"));
+        assert!(!pi_model_uses_api_key("gemini-app/gemini-auto"));
+        assert!(!pi_model_uses_api_key(""));
+
+        // Case-insensitive auth.json provider lookup + missing defaultProvider fails closed.
+        let mixed_dir = base.join("pi-mixed");
+        fs::create_dir_all(&mixed_dir).unwrap();
+        fs::write(mixed_dir.join("auth.json"), r#"{"CustomPaid":{"type":"api_key"}}"#).unwrap();
+        _env.set("PI_CODING_AGENT_DIR", &mixed_dir);
+        assert!(pi_model_uses_api_key("custompaid/m1"));
+        assert!(pi_model_uses_api_key(""));
+        _env.set("PI_CODING_AGENT_DIR", &pi_dir);
+
+        let pi_str = mock_pi.to_string_lossy().into_owned();
+        // Pinned --cli pi without explicit model falls back to zero-paid gemini-app/gemini-auto.
+        let r1 = complete_for_agent(None, "prompt", "daily_evolution", None, Some(&pi_str), None, None).unwrap();
+        assert!(r1.contains("\"P1\":[]"), "r1={r1}");
+        let log1 = fs::read_to_string(&log_file).unwrap();
+        assert!(log1.contains("gemini-app/gemini-auto") && !log1.contains("--model cursor/") && !log1.contains("--model openai/"), "log1={log1}");
+
+        // Subsequent answer_cards and skills steps reuse PI_WORKING_MODEL directly without hitting default failure.
+        for step in ["answer_cards", "skills"] {
+            let before_len = fs::read_to_string(&log_file).unwrap().len();
+            let r = complete_for_agent(None, "prompt", step, None, Some(&pi_str), None, None).unwrap();
+            assert!(r.contains("\"P1\":[]"), "step={step} r={r}");
+            let delta = &fs::read_to_string(&log_file).unwrap()[before_len..];
+            assert_eq!(delta.lines().count(), 1, "step={step} delta={delta}");
+            assert!(delta.contains("gemini-app/gemini-auto"), "step={step} delta={delta}");
+        }
+
+        // Explicit api_key model is blocked under LMEMORY_API_MAX=0 without launching pi (even unpinned).
+        let before_len = fs::read_to_string(&log_file).unwrap().len();
+        let err = complete_for_agent(None, "prompt", "daily_evolution", None, Some(&pi_str), Some("cursor/default"), None).unwrap_err();
+        assert!(err.contains("LMEMORY_API_MAX"), "err={err}");
+        assert_eq!(fs::read_to_string(&log_file).unwrap().len(), before_len);
+        _env.set("LMEMORY_PI_MODEL", "cursor/default");
+        match call_host_cli(None, &pi_str, "prompt", "daily_evolution", "", &BTreeMap::new(), false, None) {
+            CliCallOutcome::Deferred(msg) => assert!(msg.contains("LMEMORY_API_MAX"), "msg={msg}"),
+            _ => panic!("expected explicit api_key LMEMORY_PI_MODEL to defer"),
+        }
+        _env.remove("LMEMORY_PI_MODEL");
+        assert_eq!(fs::read_to_string(&log_file).unwrap().len(), before_len);
+
+        // Cold answer_cards must NOT invoke --list-models fallback retries.
+        *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let cold_err = complete_for_agent(None, "prompt", "answer_cards", None, Some(&pi_str), None, None).unwrap_err();
+        assert!(cold_err.contains("CLI model not supported"), "cold_err={cold_err}");
+        let cold_delta = &fs::read_to_string(&log_file).unwrap()[before_len..];
+        assert_eq!(cold_delta.lines().count(), 1, "cold_delta={cold_delta}");
+        assert!(!cold_delta.contains("--list-models"), "cold_delta={cold_delta}");
+
+        // maintenance_channel waits for model-channel lock to clear and returns (lock, Some(turn)).
+        _env.remove("LMEMORY_NO_QUERY_LOG");
+        _env.remove("LMEMORY_NO_CAPTURE");
+        _env.remove("ZEROGROK_CHILD_RUN");
+        _env.set("LMEMORY_CHANNEL_WAIT_MS", "600");
+        let holder = crate::config::acquire_named_lock("model-channel").unwrap();
+        let jh = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(holder);
+        });
+        let (_mc_lock, turn) = admission::maintenance_channel(None).unwrap();
+        assert!(turn.is_some());
+        jh.join().unwrap();
+
+        *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pi_fallback_skips_expired_oauth_providers() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let base = env::temp_dir().join(format!("lmemory-pi-exp-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(11)));
+        let _ = fs::remove_dir_all(&base);
+        let state = base.join("state");
+        let pi_dir = base.join("pi-agent");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&pi_dir).unwrap();
+        let now_s = now_epoch_secs();
+        let past_ms = ((now_s - 3600.0) * 1000.0) as u64;
+        let past_s = (now_s - 3600.0) as u64;
+        let future_ms = ((now_s + 86_400.0) * 1000.0) as u64;
+        fs::write(
+            pi_dir.join("auth.json"),
+            format!(
+                r#"{{"Google-AI-Ultra":{{"type":"oauth","expires":{past_ms}}},"xai":{{"type":"oauth","expires":{past_s}}},"openai-codex":{{"type":"oauth","expires":{future_ms}}},"no-exp":{{"type":"oauth"}},"cursor":{{"type":"api_key","expires":{past_ms}}},"null-exp-expired":{{"type":"oauth","expires":null,"expires_at":{past_ms}}},"zero-exp-expired":{{"type":"oauth","expires":0,"expiresAt":{past_s}}},"null-exp-valid":{{"type":"oauth","expires":null,"expires_at":{future_ms}}}}}"#
+            ),
+        ).unwrap();
+        _env.set("PI_CODING_AGENT_DIR", &pi_dir);
+
+        let auth = load_pi_auth_json().unwrap();
+        assert!(pi_model_oauth_expired("google-ai-ultra/gemini-3.5-flash-lite", &auth));
+        assert!(pi_model_oauth_expired("xai/grok-4.6", &auth));
+        assert!(pi_model_oauth_expired("null-exp-expired/model-a", &auth));
+        assert!(pi_model_oauth_expired("zero-exp-expired/model-a", &auth));
+        assert!(!pi_model_oauth_expired("null-exp-valid/model-a", &auth));
+        assert!(!pi_model_oauth_expired("openai-codex/gpt-5.6-luna", &auth));
+        assert!(!pi_model_oauth_expired("no-exp/model-a", &auth));
+        assert!(!pi_model_oauth_expired("cursor/default", &auth));
+        assert!(!pi_model_oauth_expired("antigravity/gemini-helium", &auth));
+        assert!(!pi_model_oauth_expired("bare-model", &auth));
+
+        let mock_pi = base.join("pi");
+        let log_file = base.join("calls.log");
+        fs::write(
+            &mock_pi,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  *--list-models*)\n    printf 'provider         model                   context  max-out  thinking  images\\nantigravity      gemini-helium           1M       65.5K    yes       yes\\ngoogle-ai-ultra  gemini-3.5-flash-lite   1M       65.5K    yes       yes\\nopenai-codex     gpt-5.6-luna            500K     128K     yes       yes\\ncursor           default                 200K     64K      no        yes\\n'\n    exit 0\n    ;;\n  *antigravity/gemini-helium*)\n    echo 'CLI bridge error' >&2; exit 1\n    ;;\n  *openai-codex/gpt-5.6-luna*)\n    echo '{{\"items\":[],\"skill_actions\":[]}}'; exit 0\n    ;;\n  *google-ai-ultra/gemini-3.5-flash-lite*)\n    echo 'OAuth refresh failed for google-ai-ultra' >&2; exit 1\n    ;;\n  *cursor/default*)\n    echo 'paid model must not be called' >&2; exit 9\n    ;;\nesac\nexit 1\n",
+                log_file.display()
+            ),
+        ).unwrap();
+        fs::set_permissions(&mock_pi, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let empty_env = base.join("empty.env");
+        fs::write(&empty_env, "").unwrap();
+        _env.set("LMEMORY_KEYS_ENV", &empty_env);
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_HOST_CLI", "1");
+        _env.set("LMEMORY_HOST_CLI_MAX", "20");
+        _env.set("LMEMORY_API_MAX", "0");
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+        _env.remove("LMEMORY_NO_MODEL_FALLBACK");
+        _env.remove("LMEMORY_PI_MODEL");
+
+        let pi_str = mock_pi.to_string_lossy().into_owned();
+        let keys = BTreeMap::new();
+        match call_host_cli(None, &pi_str, "prompt", "distill", "antigravity/gemini-helium", &keys, false, None) {
+            CliCallOutcome::Ok(txt) => assert!(txt.contains("\"items\":[]"), "txt={txt}"),
+            other => panic!("expected codex fallback ok, got {}", match other { CliCallOutcome::Ok(s) => s, CliCallOutcome::Deferred(s) => s, CliCallOutcome::Failed(s) => s }),
+        }
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("openai-codex/gpt-5.6-luna"), "logged={logged}");
+        assert!(!logged.contains("google-ai-ultra/") && !logged.contains("cursor/default"), "logged={logged}");
+
+        // Explicit primary model is NOT blocked by fallback-only expired-OAuth filter.
+        let _ = fs::remove_file(&log_file);
+        *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        _env.set("LMEMORY_NO_MODEL_FALLBACK", "1");
+        match call_host_cli(None, &pi_str, "prompt", "distill", "google-ai-ultra/gemini-3.5-flash-lite", &keys, false, None) {
+            CliCallOutcome::Deferred(msg) => assert!(msg.contains("OAuth refresh failed"), "msg={msg}"),
+            other => panic!("expected explicit primary invocation to hit oauth error, got {}", match other { CliCallOutcome::Ok(s) => s, CliCallOutcome::Deferred(s) => s, CliCallOutcome::Failed(s) => s }),
+        }
+        assert!(fs::read_to_string(&log_file).unwrap().contains("google-ai-ultra/gemini-3.5-flash-lite"));
 
         *PI_WORKING_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = fs::remove_dir_all(&base);

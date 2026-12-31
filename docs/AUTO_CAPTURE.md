@@ -8,7 +8,8 @@ Antigravity uses its existing PreInvocation and Stop integration. OpenCode 2.x u
 one session from the host database. Enable it only for an already authorized vault.
 
 ```sh
-python3 scripts/enable_opencode_live.py --vault "$LMEMORY_VAULT"
+lmemory --vault "$LMEMORY_VAULT" install --apps opencode
+lmemory --vault "$LMEMORY_VAULT" capture enable-opencode-local
 lmemory --vault "$LMEMORY_VAULT" capture status
 lmemory --vault "$LMEMORY_VAULT" capture drain
 ```
@@ -95,18 +96,69 @@ when captured again from a compatible source. Avoid alternating writers on a vau
 that scan just the first 2,500 characters can miss a large header. A changed prompt in an approved history
 manifest still blocks replay.
 
-## Safe restart of the macOS shared service
+## Local history, capture progress and handoff
 
-Use the maintenance command from the matching checkout or installed package.
+Run `lmemory capture status --agent codex --session ID` for a single session.
+`days` reports verified searchable turns, continuous digest coverage and the
+remaining gap. A null count means the source needs verification. Manual supplements
+remain searchable and do not advance digest coverage. `tail` and
+`interrupted_progress` identify an unfinished request. The recorded exit code describes
+the command only. Confirm the actual external state before continuing. Unknown usage
+is reported as unknown. `index_wait_ms`, `queue_ms`, `request_ms` and `publish_ms`
+are separate durations. A missing measurement means there was no verified sample.
+
+For an already authorized project, from its real working directory, the following
+commands show or set local preferences. Each option defaults to off. The read option
+allows local CLI search. The send option lets local stdio MCP show a bounded extract
+to the current AI. Backfill also requires explicit background model consent. A new
+grant invalidates earlier opt-ins. No setting grants HTTP clients access to local logs.
 
 ```sh
-python3 extras/shared-mcp/install.py check
-python3 extras/shared-mcp/install.py restart --wait 120
+lmemory assist history --project "$PWD"
+lmemory assist history --project "$PWD" --read on
+lmemory assist history --project "$PWD" --send on
+lmemory assist history --project "$PWD" --backfill off --reminders off
 ```
 
-For the first upgrade, install the new engine and run `python3 extras/shared-mcp/install.py install`.
-The installer protects the old worker with its existing file locks before upgrading the bridge.
-Check, restart and uninstall use the current user's private service directory.
+Search checks current rules and approved archived evidence first. The fallback reads
+at most three registered Codex or Antigravity transcripts, at most 2 MiB in total,
+with a 200 ms additional time budget. It returns up to three untrusted historical
+quotes. A partial notice means the caller cannot conclude that the history is empty.
+Backfill stores positions and version checks, never the query text in the work item.
+Use `--read off --backfill off --reminders off` to disable all optional paths.
+
+Reminders use the latest request and the host's available window. Local task
+preparation starts at 200K input tokens. The 300K and 400K warnings are deduplicated
+until compression. A resumed long session can also receive an overnight warning.
+A handoff is only injected for an explicit, unique resumption with read and send
+permission. A prompt-time hint cannot guarantee savings on the first request.
+
+Set `LMEMORY_API_MAX` to an explicit daily request cap before using API
+distillation. Missing, malformed and zero API caps prevent new API submissions.
+`LMEMORY_HOST_CLI_MAX` controls the CLI budget. Reservations count physical
+attempts. `lmemory doctor --json` reports the budget separately from credentials.
+Never clear a pending request to work around a limit. Use
+`lmemory import --confirm-unexecuted JOB REVISION` only with authoritative
+confirmation that the request did not execute.
+
+## Safe restart of the macOS shared service
+
+Use the unpacked candidate from the matching release. The shared service requires
+the user's default Pi vault, state and cache. Preview the upgrade before activation.
+
+```sh
+./lmemory repair --shared --timer --dry-run
+./lmemory repair --shared --timer
+"$HOME/.local/bin/lmemory" shared check
+```
+
+Omit `--timer` on systems with no existing scheduled job. The installer saves
+verified previous versions and rejects unknown commands, mismatched vaults,
+independent writers, a failed lease or an unverified prior worker exit.
+A repair with no changed service or binary keeps the healthy worker running.
+Use `./lmemory rollback` from the unpacked candidate to reverse the last managed
+change. `uninstall` reverses all managed batches, preserving the vault. Resolve
+unconfirmed model outcomes, pending removals and user edits before downgrading.
 
 During a slow call the bridge answers startup probes, protocol negotiation, catalog requests
 and ping from the running worker's discovery metadata. Each tool call still carries that
@@ -114,14 +166,14 @@ client's initialization to the same worker. The bridge never caches tool results
 Error `-32001` means the queue wait expired before submission. If the transport reports an
 unknown outcome, check the receipt before retrying a write.
 
-The supervisor watches foreground requests, capture and reflection. A busy restart waits up to
-120 seconds by default. Use `--wait 0` for an immediate refusal when busy. A timeout leaves the
-service running. A successful drain reserves a 30-second window to stop the process. During this
+The supervisor watches foreground requests, capture and reflection. A busy worker
+refuses the switch. After it becomes idle, repeat the repair. A successful drain
+reserves a 30-second window for stopping the process. During this
 window new calls receive error -32002 before submission, and queued events stay on disk for the next
 worker. If maintenance is abandoned, the same worker resumes automatically after the window.
 Direct process kills and forced launchctl restarts bypass this protocol.
 
-For an isolated regression run, use `python3 tests/verify_shared_restart.py --help` and supply
+For an isolated regression run, use `python3 tests/verify_shared_restart.py --help` with the `--native` option and supply
 a real multi-turn Codex transcript that qualifies for local reflection. The test uses local-only
 processing, temporary storage and real locks. It never changes the registered service.
 

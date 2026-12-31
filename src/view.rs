@@ -178,6 +178,7 @@ impl ViewStore {
         if let Ok(bytes) = fs::read(self.vault.join(rel)) {
             let txt = String::from_utf8_lossy(&bytes[..bytes.len().min(BODY_MAX)]);
             let (pm, _) = split_frontmatter(&txt);
+            if crate::import::privacy::hidden_page(&self.vault,&pm,&txt) {return Ok(None);}
             secret = is_secret_page(&zones::canon(&self.vault, rel), &pm);
             if !secret { body_text = redact(&txt); meta = pm; }
         }

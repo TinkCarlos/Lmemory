@@ -315,44 +315,16 @@ function configureHosts(plan) {
   return result;
 }
 
-function isOursMcpEntry(entry, env) {
-  if (!entry || typeof entry !== "object") return false;
-  const base = path.posix.basename(String(entry.command || "").replace(/\\/g, "/")).toLowerCase();
-  const args = entry.args;
-  if (!Array.isArray(args)) return false;
-  if (/^python(?:[23](?:\.\d+)?)?(?:\.exe)?$/.test(base)) {
-    const roots = [hostPaths(getHome(env), env).skillHome, path.join(getHome(env), ".agents/skills/lmemory-obsidian"),
-      path.join(PKG_ROOT, "skill/lmemory")];
-    return roots.some((root) => args[0] === path.join(root, "scripts/mcp_server.py")) &&
-      (args.length === 1 || (args.length === 3 && args[1] === "--vault"));
-  }
-  const home = getHome(env);
-  const exe = process.platform === "win32" ? "lmemory.exe" : "lmemory";
-  const managed = [path.join(home, ".local/share/lmemory/bin", exe), path.join(home, ".local/bin", exe),
-    path.join(PKG_ROOT, "target/release", exe)];
-  return managed.includes(entry.command) &&
-    ((args.length === 1 && args[0] === "mcp") ||
-      (args.length === 3 && ((args[0] === "--vault" && args[2] === "mcp") || (args[0] === "mcp" && args[1] === "--vault"))));
-}
-
 function hostConfig(data, env, context) {
-  const py = process.platform === "win32" ? "python" : "python3";
-  const result = spawnSync(py, ["-B", path.join(PKG_ROOT, "scripts/host_config.py")], {
-    env: {...env, PYTHONUTF8: "1"}, encoding: "utf8", timeout: 15000, input: JSON.stringify(data),
+  const engine = data.engine;
+  const result = spawnSync(engine, ["host-config"], {
+    env, encoding: "utf8", timeout: 15000, maxBuffer: 16 * 1024 * 1024, input: JSON.stringify(data),
   });
   if (result.status !== 0) {
-    const reason = result.stderr?.trim().split("\n").pop() || result.error?.message || "Python unavailable";
+    const reason = result.stderr?.trim().split("\n").pop() || result.error?.message || "native engine unavailable";
     throw new Error(`${context}: could not verify host settings (${reason})`);
   }
   return result.stdout;
-}
-
-function ownedHooks(groups, agent, engine, vault) {
-  const hooks = Object.values(groups).filter(Array.isArray).flat()
-    .flatMap((item) => agent === "codex" && Array.isArray(item?.hooks) ? item.hooks : [item])
-    .map((hook) => hook?.command).filter((cmd) => typeof cmd === "string" && cmd.includes("lmemory"));
-  const data = {hooks, agent, vault, state: engine.stateDir, previous: engine.previous};
-  return new Set(hooks.length ? JSON.parse(hostConfig(data, engine.env, agent)) : []);
 }
 
 function hostPaths(home, env = process.env) {
@@ -722,7 +694,9 @@ function safeReleaseUrl(value) {
 
 function nativeVersion(bin, env) {
   const probe = spawnSync(bin, ["--version"], { encoding: "utf8", env, timeout: 15_000 });
-  return probe.status === 0 ? probe.stdout?.trim() : "";
+  if (probe.status !== 0) return "";
+  const help = spawnSync(bin, ["--help"], {encoding: "utf8", env, timeout: 15000});
+  return help.status === 0 && help.stdout.includes("install [--apps") ? probe.stdout.trim() : "";
 }
 
 async function tryDownloadRustBinary(destBin, env, onStatus) {
@@ -790,12 +764,15 @@ async function tryDownloadRustBinary(destBin, env, onStatus) {
 export async function ensureBinary(opts, env = process.env, onStatus = null) {
   const home = getHome(env);
   const exeName = process.platform === "win32" ? "lmemory.exe" : "lmemory";
-  const localBin = path.join(home, ".local", "share", "lmemory", "bin", exeName);
+  // Preserve both installed engines until the native supervisor has acquired its drain lease.
+  const managedBin = path.join(home, ".local", "share", "lmemory", "bin", exeName);
+  const staging = sharedRequested(home, env);
+  const localBin = staging ? path.join(home, ".local", "share", "lmemory", "staging", exeName) : managedBin;
   const expected = `lmemory ${readPkgVersion()}`;
   const pinned = expandTilde(opts.rustBin || env.LMEMORY_RUST_BIN, env);
   const directCandidates = pinned ? [path.resolve(pinned)] : [
     path.join(PKG_ROOT, "target", "release", exeName),
-    localBin,
+    managedBin,
     process.platform === "win32" ? "" : path.join(home, ".local", "bin", exeName),
   ].filter(Boolean);
 
@@ -844,188 +821,49 @@ function mcpLaunch(home, vaultDir, engine, stateDir, env) {
       physicalPath(vaultDir) !== physicalPath(path.join(home, ".pi/agent/lmemory")))) {
     throw new Error("Shared MCP requires macOS, the Pi vault and the default state directory");
   }
-  return { client, native, useShared, env, previous: engine.previous };
+  return { client, nativeClient: true, native, useShared, env, previous: engine.previous };
 }
 
 function prepareBridge(launch) {
   if (!launch.useShared) return;
   const { env, native } = launch;
   const action = env.LMEMORY_SHARED === "1" ? "install" : "check";
-  const result = spawnSync("python3", [path.join(PKG_ROOT, "extras/shared-mcp/install.py"), action,
-    "--vault", native.args[1], "--engine", native.command], { env, stdio: "inherit", timeout: action === "install" ? 420000 : 90000 });
+  const args = action === "install" ? ["repair", "--shared"] : ["shared", "check"];
+  const result = spawnSync(native.command, ["--vault", native.args[1], ...args],
+    {env, stdio: "inherit", timeout: action === "install" ? 420000 : 90000});
   if (result.status !== 0) throw new Error("Shared MCP unavailable. Use --shared to repair it. No direct server was registered.");
 }
 
+function renderHost(cfgPath, agent, engine, vault, dryRun, hooks) {
+  const {env, stateDir: state, previous} = engine;
+  const original = fs.lstatSync(cfgPath, {throwIfNoEntry: false});
+  if (original && !original.isFile()) throw new Error(`Not a regular file: ${cfgPath}`);
+  const raw = original ? new TextDecoder("utf-8", {fatal: true}).decode(fs.readFileSync(cfgPath)) : "";
+  if (dryRun && !fs.existsSync(engine.bin) && !raw.trim()) return {status: "ok", file: cfgPath};
+  const next = hostConfig({agent, engine: engine.bin, raw, hooks, vault, state, previous,
+    shared: sharedRequested(getHome(env), env)}, env, cfgPath);
+  if (!next.trim()) throw new Error(`Empty configuration: ${cfgPath}`);
+  if (!dryRun && raw !== next) {
+    backupOnce(cfgPath, false);
+    writeAtomic(cfgPath, next);
+  }
+  return {status: "ok", file: cfgPath};
+}
+
 export function upsertJsonMcp(cfgPath, launch, stateDir, dryRun) {
-  const parsed = readJsonSafe(cfgPath);
-  if (parsed === null) {
-    return { status: "skipped-invalid-json", file: cfgPath };
-  }
-  const servers = parsed.mcpServers;
-  if (servers !== undefined && (typeof servers !== "object" || Array.isArray(servers))) {
-    return { status: "skipped-invalid-schema", file: cfgPath };
-  }
-  const nextServers = { ...(servers || {}) };
-  const old = nextServers.lmemory;
-  const ours = old?.command === launch.client && (old.args === undefined || (Array.isArray(old.args) && !old.args.length));
-  if (old !== undefined && !ours && !isOursMcpEntry(old, launch.env)) {
-    return { status: "skipped-foreign-entry", file: cfgPath };
-  }
-  const flag = old?.args?.indexOf("--vault") ?? -1;
-  if (flag >= 0) {
-    const value = old.args[flag + 1];
-    const target = typeof value === "string" ? expandTilde(value, launch.env) : "";
-    if (!path.isAbsolute(target) || ![launch.native.args[1], launch.previous].includes(physicalPath(target))) {
-      throw new Error(`${cfgPath}: separate --vault target preserved`);
+  // Older callers can only keep an already registered legacy bridge.
+  if (launch.useShared && launch.client && !launch.nativeClient) {
+    const old = readJsonSafe(cfgPath)?.mcpServers?.lmemory;
+    if (old?.command !== launch.client || (old.args ?? []).length) throw new Error("Repair the shared client first");
+    for (const [key, value] of Object.entries(old.env || {})) {
+      if (key === "LMEMORY_STATE_DIR" && value === stateDir) continue;
+      if (key === "LMEMORY_AUTO_SKILL_SYNC" && ["0", "1"].includes(value)) continue;
+      throw new Error("The shared worker cannot inherit custom environment variables");
     }
+    return {status: "ok", file: cfgPath};
   }
-  const existingEnv = old?.env ?? {};
-  if (typeof existingEnv !== "object" || Array.isArray(existingEnv)) return { status: "skipped-invalid-schema", file: cfgPath };
-  const targets = {LMEMORY_STATE_DIR: stateDir, LMEMORY_VAULT: launch.native.args[1], OBSIDIAN_VAULT: launch.native.args[1]};
-  for (const [k, v] of Object.entries(existingEnv)) {
-    if (Object.hasOwn(targets, k)) {
-      if (typeof v !== "string" || physicalPath(path.resolve(expandTilde(v, launch.env))) !== physicalPath(targets[k])) {
-        throw new Error(`${cfgPath}: existing ${k} differs from the requested target`);
-      }
-    } else if (launch.useShared && !(k === "LMEMORY_AUTO_SKILL_SYNC" && (v === "0" || v === "1"))) {
-      throw new Error(`${cfgPath}: the shared worker cannot inherit custom environment variables`);
-    }
-  }
-  if (ours && !launch.useShared) throw new Error(`${cfgPath}: service missing. Repair with --shared`);
-  if (ours) return {status: "ok", file: cfgPath};
-  const mcpEntry = {
-    ...old,
-    ...(launch.useShared ? {command: launch.client, args: []} : launch.native),
-    env: { LMEMORY_STATE_DIR: stateDir, ...existingEnv },
-  };
-
-  if (!dryRun) {
-    backupOnce(cfgPath, dryRun);
-    nextServers.lmemory = mcpEntry;
-    parsed.mcpServers = nextServers;
-    writeAtomic(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`);
-  }
-  return { status: "ok", file: cfgPath };
-}
-
-function upsertCodexToml(cfgPath, launch, stateDir, dryRun) {
-  let raw = "";
-  try {
-    if (fs.existsSync(cfgPath)) raw = fs.readFileSync(cfgPath, "utf8");
-  } catch {
-    return { status: "skipped-read-error", file: cfgPath };
-  }
-  const command = launch.useShared ? [launch.client] : [launch.native.command, ...launch.native.args];
-  let nextRaw;
-  if (raw.trim()) {
-    nextRaw = hostConfig({raw, command, state: stateDir, shared: launch.useShared, vault: launch.native.args[1],
-      previous: launch.previous}, launch.env, cfgPath);
-    if (!nextRaw.trim()) throw new Error(`${cfgPath}: empty Codex configuration`);
-  } else {
-    nextRaw = `${raw.trimEnd()}\n\n[mcp_servers.lmemory]\ncommand = ${JSON.stringify(command[0])}\n` +
-      `args = ${JSON.stringify(command.slice(1))}\n\n[mcp_servers.lmemory.env]\nLMEMORY_STATE_DIR = ${JSON.stringify(stateDir)}\n`;
-  }
-  if (!dryRun) {
-    backupOnce(cfgPath, dryRun);
-    writeAtomic(cfgPath, nextRaw);
-  }
-  return { status: "ok", file: cfgPath };
-}
-
-function hookCommand(engine, vaultDir, nativeCommand, ...args) {
-  const argv = [engine.bin, "--vault", vaultDir, nativeCommand, ...args];
-  if (engine.stateDir && process.platform !== "win32") argv.unshift("env", `LMEMORY_STATE_DIR=${engine.stateDir}`);
-  return argv.map((arg) => {
-    if (/^[A-Za-z0-9_./:-]+$/.test(arg)) return arg;
-    if (process.platform === "win32") return `"${arg.replace(/(\\+)$/, "$1$1")}"`;
-    return `'${arg.replaceAll("'", "'\\''")}'`;
-  }).join(" ");
-}
-
-function upsertCodexOrCursorHooks(appId, cfgPath, engine, vaultDir, dryRun) {
-  const parsed = readJsonSafe(cfgPath);
-  if (parsed === null) return { status: "skipped-invalid-json", file: cfgPath };
-  if (parsed.hooks !== undefined && (typeof parsed.hooks !== "object" || Array.isArray(parsed.hooks))) {
-    return { status: "skipped-invalid-schema", file: cfgPath };
-  }
-  if (appId === "codex") {
-    const extraKeys = Object.keys(parsed).filter((k) => k !== "hooks" && k !== "description");
-    if (extraKeys.length > 0) return { status: "skipped-incompatible-codex-shape", file: cfgPath };
-  } else {
-    parsed.version = parsed.version || 1;
-  }
-
-  const hooks = { ...(parsed.hooks || {}) };
-  const owned = ownedHooks(hooks, appId, engine, vaultDir);
-  for (const ev of Object.keys(hooks)) {
-    const arr = hooks[ev];
-    if (!Array.isArray(arr)) continue;
-    const filtered = [];
-    for (const item of arr) {
-      if (appId === "codex" && item && typeof item === "object" && Array.isArray(item.hooks)) {
-        const inner = item.hooks.filter((h) => !owned.has(h?.command));
-        if (inner.length > 0) filtered.push({ ...item, hooks: inner });
-      } else if (!owned.has(item?.command)) {
-        filtered.push(item);
-      }
-    }
-    if (filtered.length > 0) hooks[ev] = filtered;
-    else delete hooks[ev];
-  }
-
-  const events =
-    appId === "codex"
-      ? [
-          ["SessionStart", "start", 10],
-          ["UserPromptSubmit", "prompt", 10],
-          ["Stop", "turn", 5],
-          ["SessionEnd", "end", 3],
-        ]
-      : [
-          ["sessionStart", "start", 10],
-          ["beforeSubmitPrompt", "prompt", 10],
-          ["stop", "turn", 5],
-          ["sessionEnd", "end", 5],
-        ];
-  for (const [ev, sub, timeout] of events) {
-    if (hooks[ev] !== undefined && !Array.isArray(hooks[ev])) {
-      return { status: "skipped-invalid-schema", file: cfgPath };
-    }
-    const cmd = hookCommand(engine, vaultDir, "capture", sub, "--agent", appId);
-    const entry = appId === "codex" ? { hooks: [{ type: "command", command: cmd, timeout }] } : { command: cmd, timeout };
-    hooks[ev] = [...(Array.isArray(hooks[ev]) ? hooks[ev] : []), entry];
-  }
-
-  if (!dryRun) {
-    backupOnce(cfgPath, dryRun);
-    parsed.hooks = hooks;
-    writeAtomic(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`);
-  }
-  return { status: "ok", file: cfgPath };
-}
-
-function upsertAntigravityHooks(cfgPath, engine, vaultDir, dryRun) {
-  const parsed = readJsonSafe(cfgPath);
-  if (parsed === null) return { status: "skipped-invalid-json", file: cfgPath };
-  const owned = ownedHooks(parsed.lmemory || {}, "antigravity", engine, vaultDir);
-  if (parsed.lmemory !== undefined && (!parsed.lmemory || typeof parsed.lmemory !== "object" ||
-      Object.entries(parsed.lmemory).some(([key, items]) =>
-        !["SessionStart", "PreInvocation", "Stop"].includes(key) || !Array.isArray(items) ||
-        items.some((hook) => !owned.has(hook?.command))))) {
-    return { status: "skipped-foreign-entry", file: cfgPath };
-  }
-  const mkCmd = (sub) => hookCommand(engine, vaultDir, "agy-hook", sub);
-  const entry = {
-    SessionStart: [{ type: "command", command: mkCmd("start"), timeout: 10 }],
-    PreInvocation: [{ type: "command", command: mkCmd("prompt"), timeout: 10 }],
-    Stop: [{ type: "command", command: mkCmd("stop"), timeout: 5 }],
-  };
-  if (!dryRun) {
-    backupOnce(cfgPath, dryRun);
-    parsed.lmemory = entry;
-    writeAtomic(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`);
-  }
-  return { status: "ok", file: cfgPath };
+  return renderHost(cfgPath, "json", {bin: launch.native.command, stateDir, env: launch.env,
+    previous: launch.previous}, launch.native.args[1], dryRun, false);
 }
 
 function syncSymlinkOrCopySkill(srcSkillDir, dstSkillDir, dryRun) {
@@ -1066,18 +904,7 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
 
   if (hostId === "antigravity") {
     const mcpR = upsertJsonMcp(path.join(p.agyDir, "mcp_config.json"), launch, p.stateDir, dryRun);
-    const adapterSrc = path.join(PKG_ROOT, "extras", "antigravity", "lmemory-agy.py");
-    const adapterDst = path.join(p.skillHome, "scripts", "lmemory-agy.py");
-    if (!dryRun && fs.existsSync(adapterSrc)) {
-      fs.mkdirSync(path.dirname(adapterDst), { recursive: true });
-      fs.copyFileSync(adapterSrc, adapterDst);
-      try {
-        fs.chmodSync(adapterDst, 0o755);
-      } catch {
-        // ignore
-      }
-    }
-    const hooksR = upsertAntigravityHooks(path.join(p.agyDir, "hooks.json"), engine, vaultDir, dryRun);
+    const hooksR = renderHost(path.join(p.agyDir, "hooks.json"), hostId, engine, vaultDir, dryRun, true);
     const skillSrc = path.join(PKG_ROOT, "plugin", "skills", "lmemory", "SKILL.md");
     const skillDst = path.join(p.agyDir, "skills", "lmemory", "SKILL.md");
     if (!dryRun && fs.existsSync(skillSrc)) {
@@ -1092,7 +919,7 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
         if (fs.existsSync(cfgDir)) {
           const mcp = upsertJsonMcp(path.join(cfgDir, "mcp_config.json"), launch, p.stateDir, dryRun);
           if (mcp.status !== "ok") return { host: hostId, ...mcp };
-          const hooks = upsertAntigravityHooks(path.join(cfgDir, "hooks.json"), engine, vaultDir, dryRun);
+          const hooks = renderHost(path.join(cfgDir, "hooks.json"), hostId, engine, vaultDir, dryRun, true);
           if (hooks.status !== "ok") return { host: hostId, ...hooks };
         }
       }
@@ -1101,9 +928,9 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
   }
 
   if (hostId === "codex") {
-    const mcpR = upsertCodexToml(path.join(p.codexDir, "config.toml"), launch, p.stateDir, dryRun);
+    const mcpR = renderHost(path.join(p.codexDir, "config.toml"), hostId, engine, vaultDir, dryRun, false);
     if (mcpR.status !== "ok") return { host: hostId, ...mcpR, hooks: "skipped" };
-    const hooksR = upsertCodexOrCursorHooks("codex", path.join(p.codexDir, "hooks.json"), engine, vaultDir, dryRun);
+    const hooksR = renderHost(path.join(p.codexDir, "hooks.json"), hostId, engine, vaultDir, dryRun, true);
     return { host: hostId, status: mcpR.status, hooks: hooksR.status, file: mcpR.file };
   }
 
@@ -1114,7 +941,7 @@ export function wireHost(hostId, vaultDir, engine, env = process.env, dryRun = f
 
   if (hostId === "cursor") {
     const mcpR = upsertJsonMcp(path.join(p.cursorDir, "mcp.json"), launch, p.stateDir, dryRun);
-    const hooksR = upsertCodexOrCursorHooks("cursor", path.join(p.cursorDir, "hooks.json"), engine, vaultDir, dryRun);
+    const hooksR = renderHost(path.join(p.cursorDir, "hooks.json"), hostId, engine, vaultDir, dryRun, true);
     const ruleSrc = path.join(PKG_ROOT, "extras", "cursor", "lmemory.mdc");
     const askSrc = path.join(PKG_ROOT, "extras", "cursor", "lmemory-ask-product.mdc");
     const ruleDst = expandTilde(env.LMEMORY_CURSOR_RULE || path.join(p.cursorDir, "rules", "lmemory.mdc"), env);
@@ -2130,11 +1957,12 @@ export async function runInstaller(opts, env = process.env) {
     try {
       const recorded = fs.existsSync(p.vaultFile) ? fs.readFileSync(p.vaultFile, "utf8").split(/\r?\n/)[0]?.trim() : "";
       const current = recorded ? physicalPath(path.resolve(expandTilde(recorded, env))) : "";
+      const preview = await ensureBinary({...opts, dryRun: true}, env);
       const switching = current && current !== vaultDir;
       const previous = switching && opts.vault ? current : undefined;
       if (switching) {
         const hosts = selectedHosts.filter((id) => !HISTORY_ONLY.has(id));
-        hostConfig({hosts, vault: vaultDir, shared, previous}, env, "Cannot switch vaults");
+        hostConfig({hosts, engine: preview.bin, vault: vaultDir, shared, previous}, env, "Cannot switch vaults");
       }
       const wire = (engine, dryRun) => selectedHosts.map((id) => {
         const result = wireHost(id, vaultDir, {...engine, previous}, env, dryRun);
@@ -2143,7 +1971,8 @@ export async function runInstaller(opts, env = process.env) {
         }
         return result;
       });
-      wire({bin: path.join(home, ".local/share/lmemory/bin/lmemory")}, true);
+      const preflightReady = fs.existsSync(preview.bin);
+      if (preflightReady || opts.dryRun) wire(preview, true);
       // [1] Resolve the engine before touching host settings or vault files.
       progress.start(1, totalSteps, t.stepEngine);
       if (!opts.dryRun && shared && env.LMEMORY_SHARED !== "1") {
@@ -2158,6 +1987,7 @@ export async function runInstaller(opts, env = process.env) {
           throw new Error("This engine lacks background distillation. Update the native engine first.");
         }
       }
+      if (!opts.dryRun && !preflightReady) wire(engine, true);
       progress.done(1, totalSteps, t.stepEngine, `${engine.mode} (${engine.source})`);
 
       // [2] Skill files
@@ -2173,7 +2003,11 @@ export async function runInstaller(opts, env = process.env) {
       // [3] Vault & shared symlinks
       progress.start(3, totalSteps, t.stepVault);
       const vaultRes = initVault(vaultDir, lang, env, opts.dryRun, !vaultPlan.reused, false);
-      if (!opts.dryRun && shared) prepareBridge(mcpLaunch(home, vaultDir, engine, p.stateDir, env));
+      if (!opts.dryRun && shared) {
+        prepareBridge(mcpLaunch(home, vaultDir, engine, p.stateDir, env));
+        engine.bin = path.join(home, ".local/bin/lmemory");
+        if (nativeVersion(engine.bin, env) !== `lmemory ${readPkgVersion()}`) throw new Error("Shared native client was not activated");
+      }
       const vaultLinks = vaultPlan.linkTargets.map((it) => ({
         host: it.host,
         ...ensureVaultLink(vaultDir, it.path, opts.dryRun),

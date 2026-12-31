@@ -366,6 +366,7 @@ pub(super) fn page(scope: &Scope, rel: &str) -> Option<String> {
         || !field("forked_from").is_empty()
         || !markdown::in_force(&m, &ops::effective_today().to_string())
         || !eligible(field("date"))
+        || import::privacy::hidden(scope.vault,&m)
         || !markdown::model_source_allowed(&canon, &m, true)
         || import::has_no_capture_marker(&raw)
     {

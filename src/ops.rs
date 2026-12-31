@@ -552,8 +552,63 @@ fn is_real_project_name(name: &str) -> bool {
         && !crate::config::is_container_dir_name(t)
 }
 
+fn is_truncated_utf8_percent_tail(tail: &str) -> bool {
+    let b = tail.as_bytes();
+    if b.is_empty() || b[0] != b'%' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            return false;
+        }
+        match b.len() - i {
+            1 => return true,
+            2 => return b[i + 1].is_ascii_hexdigit(),
+            _ => {
+                let (Some(hi), Some(lo)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16)) else {
+                    return false;
+                };
+                if (((hi << 4) | lo) as u8) < 0x80 {
+                    return false;
+                }
+                i += 3;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn decode_percent_lossless(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.contains('%') {
+        return trimmed.into();
+    }
+    if let Ok(decoded) = crate::mcp::percent_decode_strict(trimmed) {
+        if !decoded.contains('\0') {
+            return decoded;
+        }
+    }
+    // Recover slugs previously truncated mid-UTF-8-percent-escape (e.g. "...%E7%A"), never ordinary "%_foo".
+    let mut cur = trimmed;
+    for _ in 0..4 {
+        let Some(pos) = cur.rfind('%') else { break; };
+        if !is_truncated_utf8_percent_tail(&trimmed[pos..]) {
+            break;
+        }
+        cur = &cur[..pos];
+        if let Ok(decoded) = crate::mcp::percent_decode_strict(cur) {
+            if !decoded.trim().is_empty() && !decoded.contains('\0') {
+                return decoded;
+            }
+        }
+    }
+    trimmed.into()
+}
+
 fn sanitize_project_slug(raw: &str, en: bool) -> String {
-    let cleaned = UNSAFE_SLUG_RE.replace_all(raw.trim(), "").trim().to_string();
+    let decoded = decode_percent_lossless(raw);
+    let cleaned = UNSAFE_SLUG_RE.replace_all(decoded.trim(), "").trim().to_string();
     if cleaned.is_empty()
         || cleaned.chars().all(|c| c == '.')
         || matches!(cleaned.as_str(), "未知" | "unknown" | "general" | "未归类" | "unscoped")
@@ -564,8 +619,22 @@ fn sanitize_project_slug(raw: &str, en: bool) -> String {
 }
 
 pub(crate) fn resolve_proj_pair(project_opt: Option<&str>, project_root_opt: Option<&str>) -> (String, String) {
-    let mut pr = project_root_opt.map(str::trim).filter(|s| !s.is_empty()).map(project_root).unwrap_or_default();
-    let raw_p = project_opt.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    let raw_r_orig = project_root_opt.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    let raw_r_literal_exists = !raw_r_orig.is_empty() && expand_tilde(raw_r_orig).exists();
+    let raw_root_decoded = if raw_r_orig.is_empty() {
+        String::new()
+    } else if raw_r_literal_exists {
+        raw_r_orig.to_string()
+    } else {
+        decode_percent_lossless(raw_r_orig)
+    };
+    let mut pr = if raw_root_decoded.is_empty() { String::new() } else { project_root(&raw_root_decoded) };
+    let raw_p_orig = project_opt.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    let orig_is_path = raw_p_orig.contains('/') || raw_p_orig.contains('\\') || raw_p_orig.starts_with('~');
+    let raw_p_literal_exists = (orig_is_path && expand_tilde(raw_p_orig).exists())
+        || (!orig_is_path && raw_r_literal_exists && Path::new(&pr).file_name().and_then(|s| s.to_str()) == Some(raw_p_orig));
+    let raw_p_decoded = if raw_p_literal_exists { raw_p_orig.to_string() } else { decode_percent_lossless(raw_p_orig) };
+    let raw_p = raw_p_decoded.as_str();
     let orig_leaf = |raw: &str, target: &str| -> String {
         let leaf = Path::new(target).file_name().and_then(|s| s.to_str()).unwrap_or("");
         if !cfg!(windows) || raw.is_empty() || leaf.is_empty() { return leaf.into(); }
@@ -580,9 +649,11 @@ pub(crate) fn resolve_proj_pair(project_opt: Option<&str>, project_root_opt: Opt
         if pr.is_empty() { pr = dr; }
         orig_leaf(raw_p, &pr)
     } else { raw_p.to_string() };
-    if pname.is_empty() && !pr.is_empty() {
-        let raw_r = project_root_opt.map(str::trim).unwrap_or("");
-        pname = orig_leaf(if raw_r.is_empty() { raw_p } else { raw_r }, &pr);
+    if !pr.is_empty() {
+        let leaf = orig_leaf(if raw_root_decoded.is_empty() { raw_p } else { &raw_root_decoded }, &pr);
+        if pname.is_empty() || (!raw_p_literal_exists && raw_p_orig.contains('%') && leaf.starts_with(&pname) && leaf.chars().count() > pname.chars().count()) {
+            pname = leaf;
+        }
     }
     if (raw_is_path || raw_p.is_empty()) && !pr.is_empty() && crate::config::is_container_parent_dir(Path::new(&pr)) {
         pname.clear();
@@ -624,6 +695,185 @@ pub(crate) fn extract_guardrail_fields_from_page(raw: &str) -> (String, String, 
         rule = meta.get("how").cloned().unwrap_or_default().trim_start_matches("现在：").trim_start_matches("Rule:").trim_start_matches("Now:").trim().into();
     }
     (when, wrong, rule, meta.get("occurrences").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).max(1))
+}
+
+pub(crate) fn format_guardrail_with_when(rule: &str, when: &str, en: bool) -> String {
+    let rule_c = rule.split_whitespace().collect::<Vec<_>>().join(" ");
+    let when_c = when.split_whitespace().collect::<Vec<_>>().join(" ");
+    if when_c.is_empty() || rule_c.contains(&when_c) {
+        return rule_c;
+    }
+    let when_short: String = if when_c.chars().count() > 64 {
+        format!("{}…", when_c.chars().take(63).collect::<String>())
+    } else {
+        when_c
+    };
+    if en {
+        format!("(only when: {when_short}) {rule_c}")
+    } else {
+        format!("（仅在：{when_short}）{rule_c}")
+    }
+}
+
+const EVOLUTIONS_FILE: &str = "recent-evolutions.jsonl";
+const EVOLUTIONS_MAX_BYTES: u64 = 262_144;
+const EVOLUTIONS_KEEP_LINES: usize = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EvolutionRecord {
+    pub ts: String,
+    pub kind: String,
+    pub action: String,
+    pub title: String,
+    pub rel: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub when: String,
+    #[serde(default)]
+    pub project_root: String,
+}
+
+fn evo_clean(s: &str, max_chars: usize) -> String {
+    let one = redact_secrets_always(&s.split_whitespace().collect::<Vec<_>>().join(" "));
+    if one.chars().count() > max_chars {
+        format!("{}…", one.chars().take(max_chars.saturating_sub(1)).collect::<String>())
+    } else {
+        one
+    }
+}
+
+fn evo_key(r: &EvolutionRecord) -> String {
+    format!("{}|{}|{}|{}", r.ts, r.kind, r.action, r.rel)
+}
+
+fn evo_safe_agent(agent: &str) -> String {
+    let s: String = agent.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).take(32).collect();
+    if s.is_empty() { "default".into() } else { s }
+}
+
+pub(crate) fn record_evolution(vault: &Path, rec: EvolutionRecord) {
+    let Ok(_lock) = acquire_named_lock(&format!("evolution-log-{}", vault_lock_key(vault))) else { return; };
+    let vstate = crate::config::vault_state_dir(vault);
+    if fs::create_dir_all(&vstate).is_err() { return; }
+    let path = vstate.join(EVOLUTIONS_FILE);
+    if path.is_symlink() { return; }
+    let clean = EvolutionRecord {
+        ts: evo_clean(&rec.ts, 48),
+        kind: evo_clean(&rec.kind, 24),
+        action: evo_clean(&rec.action, 24),
+        title: evo_clean(&rec.title, 120),
+        rel: evo_clean(&rec.rel, 240),
+        scope: evo_clean(&rec.scope, 24),
+        when: evo_clean(&rec.when, 100),
+        project_root: evo_clean(&rec.project_root, 240),
+    };
+    let Ok(line) = serde_json::to_string(&clean) else { return; };
+    let rotate = fs::symlink_metadata(&path).ok().is_some_and(|m| m.is_file() && m.len() >= EVOLUTIONS_MAX_BYTES);
+    if rotate {
+        let Ok(raw) = fs::read_to_string(&path) else { return; };
+        let mut lines: Vec<String> = raw.lines().map(String::from).collect();
+        lines.push(line);
+        let skip = lines.len().saturating_sub(EVOLUTIONS_KEEP_LINES);
+        let kept = format!("{}\n", lines[skip..].join("\n"));
+        let _ = atomic_write(&path, kept.as_bytes());
+    } else if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(fh, "{line}");
+    }
+}
+
+pub fn recent_evolutions(vault: &Path, limit: usize, project_root_opt: Option<&str>) -> Vec<EvolutionRecord> {
+    if limit == 0 { return Vec::new(); }
+    let path = crate::config::vault_state_dir(vault).join(EVOLUTIONS_FILE);
+    if path.is_symlink() || !path.is_file() { return Vec::new(); }
+    let Ok(raw) = fs::read_to_string(&path) else { return Vec::new(); };
+    let filter_root = project_root_opt.map(str::trim).filter(|s| !s.is_empty()).map(project_root).unwrap_or_default();
+    let mut items: Vec<EvolutionRecord> = raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<EvolutionRecord>(l).ok())
+        .filter(|r| filter_root.is_empty() || r.scope == "global" || r.project_root.is_empty() || r.project_root == filter_root)
+        .collect();
+    if items.len() > limit {
+        items = items.split_off(items.len() - limit);
+    }
+    items
+}
+
+pub fn take_unseen_evolutions(vault: &Path, agent: &str, project_root_opt: Option<&str>, limit: usize) -> Vec<EvolutionRecord> {
+    if limit == 0 { return Vec::new(); }
+    let vstate = crate::config::vault_state_dir(vault);
+    let log_path = vstate.join(EVOLUTIONS_FILE);
+    if log_path.is_symlink() || !log_path.is_file() { return Vec::new(); }
+    let Ok(_lock) = acquire_named_lock(&format!("evolution-log-{}", vault_lock_key(vault))) else { return Vec::new(); };
+    let cursor_path = vstate.join(format!("evolution-cursor-{}.json", evo_safe_agent(agent)));
+    if cursor_path.is_symlink() { return Vec::new(); }
+    let mut seen_vec: Vec<String> = fs::read_to_string(&cursor_path).ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v["seen"].clone()).ok())
+        .unwrap_or_default();
+    let mut seen: HashSet<String> = seen_vec.iter().cloned().collect();
+    let all = recent_evolutions(vault, EVOLUTIONS_KEEP_LINES, project_root_opt);
+    let mut unseen: Vec<EvolutionRecord> = all.iter().filter(|r| !seen.contains(&evo_key(r))).cloned().collect();
+    if unseen.is_empty() { return Vec::new(); }
+    unseen.truncate(limit);
+    for r in &unseen {
+        let k = evo_key(r);
+        if seen.insert(k.clone()) { seen_vec.push(k); }
+    }
+    let cap = EVOLUTIONS_KEEP_LINES * 2;
+    if seen_vec.len() > cap {
+        seen_vec = seen_vec.split_off(seen_vec.len() - cap);
+    }
+    let last_ts = unseen.last().map(|r| r.ts.as_str()).unwrap_or("");
+    let _ = atomic_write(&cursor_path, json!({"last_ts": last_ts, "seen": seen_vec}).to_string().as_bytes());
+    unseen
+}
+
+pub fn format_evolutions_block(items: &[EvolutionRecord], en: bool, for_hook: bool) -> String {
+    if items.is_empty() { return String::new(); }
+    let head = if en {
+        "Lmemory recent updates (skills & guardrails):"
+    } else {
+        "Lmemory 对话沉淀更新（新增/更新 Skill 与错误总结）："
+    };
+    let mut lines = vec![head.to_string()];
+    for r in items {
+        let label = match (en, r.kind.as_str(), r.action.as_str()) {
+            (false, "skill", "created") => "新增 Skill",
+            (false, "skill", "updated") => "更新 Skill",
+            (false, "skill", "merged") => "合并 Skill",
+            (false, "skill", "promoted") => "转正 Skill",
+            (false, "skill", "retired") => "退役 Skill",
+            (false, "guardrail", "created") => "新增错误总结/防错规则",
+            (false, "guardrail", _) => "更新错误总结/防错规则",
+            (false, "experience", _) => "新增经验卡",
+            (false, _, _) => "更新",
+            (true, "skill", "created") => "new skill",
+            (true, "skill", "updated") => "updated skill",
+            (true, "skill", "merged") => "merged skill",
+            (true, "skill", "promoted") => "promoted skill",
+            (true, "skill", "retired") => "retired skill",
+            (true, "guardrail", "created") => "new guardrail",
+            (true, "guardrail", _) => "updated guardrail",
+            (true, "experience", _) => "new lesson",
+            (true, _, _) => "update",
+        };
+        let title_disp = if r.kind == "guardrail" && !r.when.is_empty() {
+            format_guardrail_with_when(&r.title, &r.when, en)
+        } else {
+            r.title.clone()
+        };
+        let loc = if r.rel.is_empty() { String::new() } else if en { format!(" ({})", r.rel) } else { format!("（{}）", r.rel) };
+        lines.push(format!("- [{label}] {title_disp}{loc}"));
+    }
+    if for_hook {
+        lines.push(if en {
+            "Briefly show these updates at the end of your reply so the user can review them.".into()
+        } else {
+            "请在回复末尾简明展示以上新增/更新的 Skill 与错误总结供用户查看效果。".into()
+        });
+    }
+    lines.join("\n")
 }
 
 fn upsert_body_line(body: &str, prefixes: &[&str], new_line: &str, after_prefixes: &[&str]) -> String {
@@ -761,6 +1011,67 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
     if !same_scope_supersede.is_empty() && dup_target.is_some() {
         return Err("new rule already active; specify the old page to supersede".into());
     }
+    let mut initial_occurrences = "1";
+    if automatic && dup_target.is_none() && target_path.is_none() && when_clean.is_empty() {
+        let low = new_clean.to_lowercase();
+        let standing_uncond = crate::extract::durable_requirement(&new_clean)
+            || ["严禁", "禁止", "不得", "不可", "never ", "must not "]
+                .iter()
+                .any(|p| low.starts_with(p))
+            || ["严禁", "禁止", "不得直接", "不得擅自", "以后", "今后", "每次", "每轮", "始终", "总是", "一律", "不要再", "别再"]
+                .iter()
+                .any(|p| new_clean.contains(p))
+            || ["never ", "must not ", "don't ever", "do not ever", "from now on", "always "]
+                .iter()
+                .any(|p| low.contains(p));
+        if !standing_uncond {
+            let uid = sha256_hex(format!("unscoped\0{new_clean}\0{scope}\0{proj_root}").as_bytes());
+            let upath = crate::config::vault_state_dir(vault).join("rule-review").join(format!("unscoped-{uid}.json"));
+            let prior_src = fs::read(&upath)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["source"].as_str().map(String::from));
+            let prior_valid = prior_src.as_deref().filter(|ps| {
+                let links = extract_wikilinks(ps);
+                !links.is_empty() && links.iter().all(|lk| {
+                    let rel = if lk.ends_with(".md") { lk.clone() } else { format!("{lk}.md") };
+                    managed_vault_path(vault, &zones::real(vault, &zones::canon(vault, &rel)))
+                        .ok()
+                        .and_then(|p| fs::read_to_string(p).ok())
+                        .is_some_and(|raw| !crate::import::privacy::hidden_page(vault, &split_frontmatter(&raw).0, &raw))
+                })
+            });
+            match prior_valid {
+                Some(ps) if !src_ref.is_empty() && ps != src_ref => {
+                    let _ = fs::remove_file(&upath);
+                    initial_occurrences = "2";
+                }
+                _ => {
+                    let kept_src = prior_valid.unwrap_or(src_ref);
+                    let review = serde_json::json!({
+                        "status": "pending_review",
+                        "reason": "missing_when_context",
+                        "source": kept_src,
+                        "turn": input.evidence_turn,
+                        "evidence_at": input.evidence_at,
+                        "rule": redact_secrets_always(&new_clean),
+                        "scope": scope,
+                    });
+                    crate::import::write_verified(&upath, review.to_string().as_bytes())?;
+                    return Ok(CorrectResult {
+                        changed: false,
+                        written: String::new(),
+                        superseded: Vec::new(),
+                        mode: "candidate".into(),
+                        scope,
+                        conflicts: Vec::new(),
+                        run: uid,
+                        undo: String::new(),
+                    });
+                }
+            }
+        }
+    }
 
     if let (Some((dup_path, dup_raw)), None) = (dup_target.as_ref(), target_path.as_ref()) {
         let (dup_meta, dup_body) = split_frontmatter(dup_raw);
@@ -796,6 +1107,16 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
             let ll = format!("- 合并防错规则（第 {next_occ} 次）：[[{}]]", real_dup.strip_suffix(".md").unwrap_or(&real_dup));
             record_ledger_and_commit(vault, "合并防错规则 1 条", &[ll], &trels, input.who, None)
         } else { (unique_run_id(vault, None), "git commit skipped".into()) };
+        record_evolution(vault, EvolutionRecord {
+            ts: Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+            kind: "guardrail".into(),
+            action: "updated".into(),
+            title: new_clean.clone(),
+            rel: real_dup.clone(),
+            scope: scope.clone(),
+            when: if update_when { when_clean.clone() } else { ex_when },
+            project_root: proj_root.clone(),
+        });
         return Ok(CorrectResult { changed: true, written: real_dup, superseded: Vec::new(), mode: "merged".into(), scope, conflicts: Vec::new(), run: rid, undo });
     }
 
@@ -847,10 +1168,11 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
     let mut fm_fields: Vec<(&str, String)> = vec![
         ("title", q(&format!("{}{}", if zh { "防错规则：" } else { "Guardrail: " }, new_clean.chars().take(40).collect::<String>()))),
         ("type", "guardrail".into()), ("status", "active".into()), ("scope", scope.clone()), ("scope_confidence", scope_conf.clone()),
-        ("category", category.clone()), ("date", day.clone()), ("source", src_tag.into()), ("occurrences", "1".into()),
+        ("category", category.clone()), ("date", day.clone()), ("source", src_tag.into()), ("occurrences", initial_occurrences.into()),
         ("how", q(&format!("{} {new_clean}", if zh { if scope == "global" { "[通用]" } else { "[项目]" } } else if scope == "global" { "[global]" } else { "[project]" }))),
     ];
     if let Some(at) = input.evidence_at { fm_fields.push(("evidence_at", q(&norm_ws(Some(at))))); }
+    if automatic && !src_ref.is_empty() {fm_fields.push(("source_ref",q(src_ref)));}
     if let Some(turn) = input.evidence_turn { fm_fields.push(("evidence_turn", turn.to_string())); }
     if let Some(topic) = input.evidence_topic { fm_fields.push(("evidence_topic", topic.into())); }
     if !when_clean.is_empty() { fm_fields.push(("when", q(&when_clean))); }
@@ -959,6 +1281,17 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
         else if !superseded_list.is_empty() { ll.push_str(&format!("（{what} {} 条）", superseded_list.len())); }
         record_ledger_and_commit(vault, "防错规则 1 条", &[ll], &trels, input.who, None)
     } else { (unique_run_id(vault, None), "git commit skipped".into()) };
+    let evo_action = if !superseded_list.is_empty() { "updated" } else { "created" };
+    record_evolution(vault, EvolutionRecord {
+        ts: Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+        kind: "guardrail".into(),
+        action: evo_action.into(),
+        title: new_clean.clone(),
+        rel: real_new.clone(),
+        scope: scope.clone(),
+        when: when_clean.clone(),
+        project_root: proj_root.clone(),
+    });
     Ok(CorrectResult { changed: true, written: real_new, superseded: superseded_list, mode, scope, conflicts: conflict_msgs, run: rid, undo })
 }
 
@@ -971,6 +1304,9 @@ pub fn list_guardrails(vault: &Path, scope_filter: &str, project_filter: &str) -
 }
 
 fn read_guardrails(vault: &Path, scope_filter: &str, project_filter: &str, for_host: bool) -> Result<Vec<GuardrailRecord>, String> {
+    guardrail_pages(vault,scope_filter,project_filter,for_host,false)
+}
+fn guardrail_pages(vault:&Path,scope_filter:&str,project_filter:&str,for_host:bool,hidden_only:bool)->Result<Vec<GuardrailRecord>,String>{
     let today = effective_today().to_string();
     let root = managed_vault_path(vault, &zones::guardrails_rel(vault))?;
     if !root.try_exists().map_err(|e| e.to_string())? { return Ok(Vec::new()); }
@@ -982,7 +1318,7 @@ fn read_guardrails(vault: &Path, scope_filter: &str, project_filter: &str, for_h
         if !entry.file_type().is_file() || entry.path().extension().and_then(|s| s.to_str()) != Some("md") { continue; }
         let raw = fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
         let (meta, _) = split_frontmatter(&raw);
-        if !in_force(&meta, &today) { continue; }
+        if !in_force(&meta, &today) || crate::import::privacy::hidden_page(vault,&meta,&raw)!=hidden_only { continue; }
         let st = meta.get("status").map(|s| s.to_lowercase()).unwrap_or_default();
         if st != "active" && !st.is_empty() { continue; }
         let rel = rel_from_vault(vault, entry.path());
@@ -1565,6 +1901,16 @@ pub fn learn_experience(vault: &Path, args_json: &Value, who: Option<&str>, comm
     } else { body };
     atomic_write(&dst, body.as_bytes()).map_err(|e| e.to_string())?;
     let (real_rel, canon_rel) = (rel_from_vault(vault, &dst), zones::canon(vault, &rel_from_vault(vault, &dst)));
+    record_evolution(vault, EvolutionRecord {
+        ts: Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+        kind: "experience".into(),
+        action: "created".into(),
+        title: title.clone(),
+        rel: canon_rel.clone(),
+        scope: "global".into(),
+        when: when.clone(),
+        project_root: String::new(),
+    });
     if commit_git {
         let (rid, undo) = record_ledger_and_commit(vault, "MCP 经验卡 1 张", &[format!("- 经验卡：[[{}]]（{src_label}）", canon_rel.strip_suffix(".md").unwrap_or(&canon_rel))], std::slice::from_ref(&real_rel), who, None);
         Ok(format!("learned: {canon_rel}\nrun: {rid}\nundo: {undo}"))
@@ -2034,6 +2380,16 @@ fn skill_lifecycle_step_unlocked(vault: &Path, used: &BTreeMap<String, CardUseSt
                         all_skills[idx].promoted = today_s.clone();
                         let rid = format!("{}-promote-{}", Local::now().format("%Y%m%dT%H%M%S"), s.id);
                         let _ = record_ledger_and_commit(vault, &format!("技能转正：「{}」", s.name), &[format!("- 技能转正〔{}〕{}：被采纳 {ad} 次（门槛 {threshold}），提出 {of} 次，起草 {age} 天。", s.id, canon_wikilink(vault, &s.path))], std::slice::from_ref(&s.rel), None, Some(&rid));
+                        record_evolution(vault, EvolutionRecord {
+                            ts: Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+                            kind: "skill".into(),
+                            action: "promoted".into(),
+                            title: s.name.clone(),
+                            rel: s.rel.clone(),
+                            scope: s.scope.clone(),
+                            when: s.use_when.clone(),
+                            project_root: s.project_root.clone(),
+                        });
                         promoted.push(json!({"id": s.id, "name": s.name, "adopted": ad, "offered": of, "days": age}));
                     }
                     Err(e) => eprintln!("lmemory: failed to promote skill {}: {e}", s.rel),
@@ -2207,6 +2563,7 @@ pub(crate) fn run_skills_nightly(vault: &Path, dry_run: bool, force: bool, cli_o
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (BTreeSet::new(), None),
         Err(_) => return fail("cursor_unreadable"),
     };
+    let initial_policy=crate::import::read_import_state();
     let mut requests = match crate::nightly::NightlyRequests::load(vault, "skills") {
         Ok(s) => s, Err(e) => return fail(e),
     };
@@ -2316,14 +2673,14 @@ pub(crate) fn run_skills_nightly(vault: &Path, dry_run: bool, force: bool, cli_o
     let day_s = effective_today().to_string();
     for (sig, prompt, by_id, sources) in planned {
         let verify_sources = || -> Result<(), &'static str> {
-            if crate::import::read_import_state().is_err() { return Err("permission_changed"); }
+            if initial_policy.is_err() || crate::import::read_import_state()!=initial_policy {return Err("permission_changed");}
             let current = checked_card_usage(vault).map_err(|_| "usage_unavailable")?;
             let evidence = |u: Option<&CardUseStats>| u.map_or((0,0), |u| (u.adopted, u.again));
             if by_id.keys().any(|id| evidence(current.get(*id)) != evidence(used.get(*id))) { return Err("source_changed"); }
             for rel in &sources {
                 let raw = crate::nightly::read_nightly_source(vault, rel)?;
                 let meta = split_frontmatter(&raw).0;
-                if !in_force(&meta, &day_s) || !crate::markdown::model_source_allowed(&zones::canon(vault, rel), &meta, false) {
+                if !in_force(&meta, &day_s) || crate::import::privacy::hidden_page(vault,&meta,&raw) || !crate::markdown::model_source_allowed(&zones::canon(vault, rel), &meta, false) {
                     return Err("permission_changed");
                 }
                 if versions.get(*rel) != Some(&sha256_hex(raw.as_bytes())) { return Err("source_changed"); }
@@ -2347,7 +2704,7 @@ pub(crate) fn run_skills_nightly(vault: &Path, dry_run: bool, force: bool, cli_o
         };
         let (_, lane_name) = crate::llm::has_model_lane(Some(vault));
         let prompt = cap(MAX_SKILL_DRAFTS - drafted.len()) + &prompt;
-        let reply = match crate::llm::complete(Some(vault), &prompt, "skills", cli_opt, model_opt) {
+        let reply = match crate::llm::maintenance(vault,&prompt,"skills",None,cli_opt,model_opt,&id,&||verify_sources().map_err(String::from)) {
             Ok(r) => r,
             Err(e) => {
                 let reason = requests.error(&id, &e);
@@ -2362,6 +2719,7 @@ pub(crate) fn run_skills_nightly(vault: &Path, dry_run: bool, force: bool, cli_o
         let result = (|| -> Result<(), &'static str> {
             let payload = crate::nightly::json_payload(&reply);
             let raw_items = serde_json::from_str::<Vec<Value>>(payload).map_err(|_| "invalid_structure")?;
+            let _policy=crate::import::privacy::policy_lock().map_err(|_|"permission_changed")?;
             let _lock = acquire_vault_lock(vault).map_err(|_| "write_failed")?;
             verify_sources()?;
             let current_skills = read_skills(vault, true).map_err(|_| "source_unreadable")?;
@@ -2443,6 +2801,9 @@ pub(crate) fn run_skills_nightly(vault: &Path, dry_run: bool, force: bool, cli_o
                 if let Err(e) = requests.finish(&id) { stop = Some(e); }
             }
             Err(reason) => {
+                if !matches!(reason, "write_failed" | "cursor_write_failed") {
+                    let _ = requests.release_if_unbilled(&id);
+                }
                 batch_errors.push(json!({"batch":id,"reason":reason,"next":crate::nightly::next_action(reason),"dropped":&dropped[before..]}));
                 if matches!(reason, "write_failed" | "cursor_write_failed") { stop = Some("batch_not_sent"); }
             }
@@ -2881,6 +3242,16 @@ pub fn apply_dated_skill_actions(
                         let rel = rel_from_vault(vault, &dst);
                         rep.created += 1;
                         rep.touched.push(rel.clone());
+                        record_evolution(vault, EvolutionRecord {
+                            ts: Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+                            kind: "skill".into(),
+                            action: "created".into(),
+                            title: name_c.clone(),
+                            rel: rel.clone(),
+                            scope: eff_scope.into(),
+                            when: when_c.clone(),
+                            project_root: p_root.clone(),
+                        });
                         ledger_lines.push(format!("- 自动技能新建〔{sid}〕{}（`{final_slug}`，{st_str}）", canon_wikilink(vault, &dst)));
                         match read_skills(vault, false) { Ok(updated) => all_skills = updated, Err(_) => { rep.failed += 1; break; } }
                     }
@@ -2932,6 +3303,16 @@ pub fn apply_dated_skill_actions(
                     }
                     rep.updated += 1;
                     if !rep.touched.contains(&sk.rel) { rep.touched.push(sk.rel.clone()); }
+                    record_evolution(vault, EvolutionRecord {
+                        ts: Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+                        kind: "skill".into(),
+                        action: "updated".into(),
+                        title: new_name.clone(),
+                        rel: sk.rel.clone(),
+                        scope: sk.scope.clone(),
+                        when: new_when.clone(),
+                        project_root: sk.project_root.clone(),
+                    });
                     ledger_lines.push(format!("- 自动技能更新〔{}〕{}（v{next_v}，{st_str}）：{rnote}", sk.id, canon_wikilink(vault, &sk.path)));
                     match read_skills(vault, false) { Ok(updated) => all_skills = updated, Err(_) => { rep.failed += 1; break; } }
                 }
@@ -2997,6 +3378,16 @@ pub fn apply_dated_skill_actions(
                     }
                     if superseded.is_empty() { rep.updated += 1; } else { rep.merged += 1; }
                     if !rep.touched.contains(&keep.rel) { rep.touched.push(keep.rel.clone()); }
+                    record_evolution(vault, EvolutionRecord {
+                        ts: Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+                        kind: "skill".into(),
+                        action: if superseded.is_empty() { "updated" } else { "merged" }.into(),
+                        title: new_name.clone(),
+                        rel: keep.rel.clone(),
+                        scope: keep.scope.clone(),
+                        when: new_when.clone(),
+                        project_root: keep.project_root.clone(),
+                    });
                     ledger_lines.push(format!("- 自动技能合并〔{}〕{} ← [{}]：{rnote}", keep.id, keep_link, superseded.join(", ")));
                     match read_skills(vault, true) {
                         Ok(updated) => {
@@ -3019,6 +3410,16 @@ pub fn apply_dated_skill_actions(
                 } else {
                     rep.retired += 1;
                     if !rep.touched.contains(&sk.rel) { rep.touched.push(sk.rel.clone()); }
+                    record_evolution(vault, EvolutionRecord {
+                        ts: Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+                        kind: "skill".into(),
+                        action: "retired".into(),
+                        title: sk.name.clone(),
+                        rel: sk.rel.clone(),
+                        scope: sk.scope.clone(),
+                        when: sk.use_when.clone(),
+                        project_root: sk.project_root.clone(),
+                    });
                     ledger_lines.push(format!("- 自动技能退役〔{}〕{}：{rnote}", sk.id, canon_wikilink(vault, &sk.path)));
                     match read_skills(vault, true) {
                         Ok(updated) => {
@@ -3204,6 +3605,41 @@ fn create_dir_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
         let _ = (src, dst);
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "symlinks unsupported"))
     }
+}
+
+// Revocation must not implicitly opt into sync. Only retract exact generated
+// lines from an existing, vault-owned file. Never install or replace a mirror.
+pub(crate) fn retract_guardrails(vault:&Path)->Result<(),String>{
+    let h=home_dir();
+    let mut dirs=vec![h.join(".agents/skills"),h.join(".codex/skills"),h.join(".claude/skills"),
+        h.join(".pi/agent/skills"),h.join(".cursor/skills"),h.join(".gemini/config/skills")];
+    if let Some(custom)=env::var_os("LMEMORY_SKILL_SYNC_DIRS"){
+        dirs.extend(env::split_paths(&custom).filter(|p|p.is_absolute()));
+    }
+    dirs.retain(|d|d.join(AUTO_SYNC_MANIFEST).is_file() && d.join(AUTO_GLOBAL_GUARDRAILS_SLUG).is_dir());
+    if dirs.is_empty(){return Ok(());}
+    let _sync=acquire_named_lock("auto-skill-sync").map_err(|e|e.to_string())?;
+    let _vault=acquire_vault_lock(vault).map_err(|e|e.to_string())?;
+    let owner=skill_owner(vault)?;
+    let bullet=|r:&GuardrailRecord|redact_secrets_always(&format!("- {}（{}）",r.rule.trim(),r.category));
+    let mut remove:HashSet<_>=guardrail_pages(vault,"global","",true,true)?.iter().map(bullet).collect();
+    if remove.is_empty(){return Ok(());}
+    for rule in read_guardrails(vault,"global","",true)?{remove.remove(&bullet(&rule));}
+    for dir in dirs{
+        let entry=dir.join(AUTO_GLOBAL_GUARDRAILS_SLUG);
+        if dir.is_symlink() || entry.is_symlink(){continue;}
+        let meta:Value=serde_json::from_slice(&fs::read(dir.join(AUTO_SYNC_MANIFEST)).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+        if meta["vault"].as_str().is_some_and(|v|v!=owner){continue;}
+        if !read_auto_sync_manifest(vault,&dir)?.iter().any(|k|k==AUTO_GLOBAL_GUARDRAILS_SLUG){continue;}
+        let path=entry.join("SKILL.md");
+        let old=fs::read_to_string(&path).map_err(|e|e.to_string())?;
+        let text:String=old.split_inclusive('\n').filter(|l|!remove.contains(l.trim_end())).collect();
+        if text!=old {
+            cas_write_file(&path,Some(&sha256_hex(old.as_bytes())),text.as_bytes()).map_err(|e|e.to_string())?;
+            if fs::read(&path).map_err(|e|e.to_string())?!=text.as_bytes(){return Err("managed rule retraction not confirmed".into());}
+        }
+    }
+    Ok(())
 }
 
 pub fn sync_auto_skills_to_hosts(vault: &Path, explicit_dests: Option<&[PathBuf]>) -> Result<Value, String> {
@@ -3901,8 +4337,13 @@ fn open_and_verify_archive(archive: &Path, pass: &str, into: &Path) -> Result<Va
     if !eo.status.success() { return Err(format!("tar extract failed: {}", String::from_utf8_lossy(&eo.stderr).trim())); }
     let subdirs: Vec<PathBuf> = fs::read_dir(into).ok().into_iter().flatten().filter_map(|e| e.ok().map(|x| x.path())).filter(|p| p.is_dir()).collect();
     let root = if subdirs.len() == 1 { subdirs[0].clone() } else { into.to_path_buf() };
+    #[cfg(not(unix))]
+    let relinked=0usize; // Keep the link manifest on systems that cannot safely restore these links.
+    #[cfg(unix)]
     let mut relinked = 0usize;
+    #[cfg(unix)]
     let lf = root.join(BACKUP_LINKS_MANIFEST);
+    #[cfg(unix)]
     if lf.is_file() {
         for lk in fs::read_to_string(&lf).ok().and_then(|r| serde_json::from_str::<Vec<Value>>(&r).ok()).into_iter().flatten() {
             if let (Some(lp), Some(lt)) = (lk["path"].as_str(), lk["target"].as_str()) {
@@ -4036,44 +4477,146 @@ pub(crate) fn backup_report(vault_opt: Option<&Path>, args: &[String], emit: imp
     }
 }
 
-// Query logs predate project IDs. Only replay an actual query linked to one of the two pages.
+pub(crate) fn prune_expired_transient_state(max_age_days: u64) -> usize {
+    let dir = crate::config::state_dir();
+    let Ok(entries) = fs::read_dir(&dir) else { return 0; };
+    let max_age = std::time::Duration::from_secs(max_age_days.saturating_mul(86_400));
+    let now = std::time::SystemTime::now();
+    let locks_dir = dir.join("locks");
+    let lock_file_busy = |lp: &Path| -> bool {
+        let Ok(f) = fs::File::open(lp) else { return false; };
+        match fs2::FileExt::try_lock_exclusive(&f) {
+            Ok(()) => {
+                let _ = fs2::FileExt::unlock(&f);
+                false
+            }
+            Err(_) => true,
+        }
+    };
+    let lock_busy = |name: &str| -> bool { lock_file_busy(&locks_dir.join(format!("{name}.lock"))) };
+    let any_scan_locked = fs::read_dir(&locks_dir).ok().into_iter().flatten().flatten().any(|e| {
+        let fn_ = e.file_name();
+        let s = fn_.to_string_lossy();
+        s.starts_with("scan-") && s.ends_with(".lock") && lock_file_busy(&e.path())
+    });
+    let mut pruned = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(md) = fs::symlink_metadata(&p) else { continue; };
+        if !md.file_type().is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else { continue; };
+        let Some(stem) = fname.strip_suffix(".json") else { continue; };
+        let is_transient = stem.starts_with("scan-")
+            || stem.starts_with("turn-")
+            || stem.starts_with("agy-reflect-")
+            || stem.starts_with("capture-");
+        if !is_transient {
+            continue;
+        }
+        let expired = md
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > max_age);
+        if !expired || lock_busy(stem) || (any_scan_locked && stem.starts_with("scan-")) {
+            continue;
+        }
+        if let Some(rest) = stem.strip_prefix("capture-reflect-") {
+            if lock_busy(&format!("capture-import-{rest}")) {
+                continue;
+            }
+        }
+        if let Some(rest) = stem
+            .strip_prefix("agy-reflect-")
+            .or_else(|| stem.strip_prefix("scan-"))
+            .or_else(|| stem.strip_prefix("turn-"))
+        {
+            if lock_busy(&format!("agy-import-{rest}")) {
+                continue;
+            }
+        }
+        if fs::remove_file(&p).is_ok() {
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
+fn synthesize_tenure_probe(meta: &BTreeMap<String, String>, raw: &str) -> Option<(String, String)> {
+    let dtype = meta.get("type").map(String::as_str).unwrap_or("");
+    if matches!(dtype, "guardrail" | "correction") {
+        let (when, _, rule, _) = extract_guardrail_fields_from_page(raw);
+        let first_when = when.split(['|', '｜']).map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
+        let rule_head: String = rule.chars().take(48).collect();
+        let q = match (!first_when.is_empty(), !rule_head.is_empty()) {
+            (true, true) => format!("{first_when} {rule_head}"),
+            (true, false) => first_when.to_string(),
+            (false, true) => rule_head,
+            (false, false) => String::new(),
+        };
+        let q = q.trim().to_string();
+        return (!q.is_empty()).then(|| ("correction".into(), q));
+    }
+    let q = meta
+        .get("use_when")
+        .or_else(|| meta.get("how"))
+        .or_else(|| meta.get("title"))
+        .map(|s| s.trim().chars().take(64).collect::<String>())
+        .unwrap_or_default();
+    (!q.is_empty()).then(|| ("search".into(), q))
+}
+
+// Replay an actual query linked to one of the two pages, or fall back to the page's trigger/rule probe in project scope.
 fn project_tenure_case(vault: &Path, con: &mut rusqlite::Connection, new: &str, old: &str,
     question: Option<&(i64, String, String)>) -> Value {
     let raw = crate::nightly::read_nightly_source(vault, new).ok();
     let fallback = if raw.is_none() { crate::nightly::read_nightly_source(vault, old).ok() } else { None };
     let meta = split_frontmatter(raw.as_deref().or(fallback.as_deref()).unwrap_or("")).0;
+    let canon_new = zones::canon(vault, new);
+    let is_global = meta.get("scope").is_some_and(|s| s == "global")
+        || canon_new.contains("/通用/")
+        || canon_new.contains("/General/");
     let root = meta.get("project_root").map_or("", String::as_str);
     let name = meta.get("project").map_or("", String::as_str);
-    if !Path::new(root).is_absolute() || crate::import::excluded_project(root)
-        || meta.get("scope").is_some_and(|s| s == "global") { return json!({"result":"no_project"}); }
-    let mut row = json!({"project_id":sha256_hex(root.as_bytes()), "source_version":raw.as_ref().map(|s| sha256_hex(s.as_bytes())),
+    if !is_global && (!Path::new(root).is_absolute() || crate::import::excluded_project(root)) {
+        return json!({"result":"no_project"});
+    }
+    let pid = if is_global { "global".into() } else { sha256_hex(root.as_bytes()) };
+    let mut row = json!({"project_id":pid, "source_version":raw.as_ref().map(|s| sha256_hex(s.as_bytes())),
         "new_id":sha256_hex(new.as_bytes()), "old_id":sha256_hex(old.as_bytes()), "result":"no_question"});
     if associate::replacement_head(con, vault, old).as_deref() != Some(new) {
         row["result"] = json!("unverified_pair");
         return row;
     }
-    let Some((_, route, q)) = question else { return row; };
-    let ctx = recall::RecallProjectCtx { project_root:root.into(), project_name:name.into(), ..Default::default() };
-    if recall::private_query(q, Some(&ctx)) { return row; }
+    let probed = question
+        .map(|(_, r, q)| (r.clone(), q.clone(), "query_log"))
+        .or_else(|| raw.as_deref().and_then(|r| synthesize_tenure_probe(&meta, r)).map(|(r, q)| (r, q, "page_trigger")));
+    let Some((route, q_owned, q_src)) = probed else { return row; };
+    let q = q_owned.as_str();
+    let ctx = (!is_global).then(|| recall::RecallProjectCtx { project_root:root.into(), project_name:name.into(), ..Default::default() });
+    if recall::private_query(q, ctx.as_ref()) { return row; }
     row["question_id"] = json!(sha256_hex(q.as_bytes()));
+    row["question_source"] = json!(q_src);
     row["route"] = json!(route);
     let scope = match route.as_str() {
         "correction" => zones::guardrails_rel(vault), "project" => zones::real(vault, "01 项目"), _ => String::new(),
     };
     let classify = || -> &'static str {
-        if raw.is_none() || crate::route::hit_belongs_to_other_project(vault, new, q, Some(&ctx), false)
+        if raw.is_none() || crate::route::hit_belongs_to_other_project(vault, new, q, ctx.as_ref(), false)
             || crate::kb::is_kb_rel(vault, new) { return "new_invisible"; }
-        if let Ok(Some(alias)) = canonical::try_lock(vault, q, &crate::route::scoped_aliases(vault, q, Some(&ctx))) {
+        if let Ok(Some(alias)) = canonical::try_lock(vault, q, &crate::route::scoped_aliases(vault, q, ctx.as_ref())) {
             if (scope.is_empty() || alias.rel.starts_with(&format!("{scope}/")) || alias.rel == scope)
-                && !crate::route::hit_belongs_to_other_project(vault, &alias.rel, q, Some(&ctx), true) {
+                && !crate::route::hit_belongs_to_other_project(vault, &alias.rel, q, ctx.as_ref(), true) {
                 return if alias.rel == new { "ok" } else if alias.rel == old { "old_active" } else { "ranked_behind" };
             }
         }
         if crate::config::strict_mode(vault) { return "new_invisible"; }
         let n = recall::DEFAULT_LIMIT;
-        let mut res = recall::recall_with_models(vault, con, q, &scope, (n,n), 1, false, true, Some(&ctx), false);
+        let mut res = recall::recall_with_models(vault, con, q, &scope, (n,n), 1, false, true, ctx.as_ref(), false);
         if !scope.is_empty() && (res.confidence == "none" || res.hits.is_empty()) {
-            res = recall::recall_with_models(vault, con, q, "", (n,n), 1, false, true, Some(&ctx), false);
+            res = recall::recall_with_models(vault, con, q, "", (n,n), 1, false, true, ctx.as_ref(), false);
         }
         if res.confidence != "none" {
             if res.hits.iter().any(|h| h.rel == old && h.tier != "dead" && !DEAD_STATUSES.contains(&h.status.as_str())) {
@@ -4081,7 +4624,10 @@ fn project_tenure_case(vault: &Path, con: &mut rusqlite::Connection, new: &str, 
             }
             if res.hits.iter().any(|h| h.rel == new && h.tier != "dead") { return "ok"; }
         }
-        let wider = recall::recall_with_models(vault, con, q, "", (12,12), 1, false, false, Some(&ctx), false);
+        let wider = recall::recall_with_models(vault, con, q, "", (12,12), 1, false, false, ctx.as_ref(), false);
+        if wider.hits.iter().any(|h| h.rel == old && h.tier != "dead" && !DEAD_STATUSES.contains(&h.status.as_str())) {
+            return "old_active";
+        }
         let trace = wider.rule_trace.explain(&wider.hits, false, false);
         if wider.hits.iter().any(|h| h.rel == new) || trace["matches"].as_array().is_some_and(|m| m.iter().any(|r| r["rel"] == new)) {
             "ranked_behind"
@@ -4089,6 +4635,179 @@ fn project_tenure_case(vault: &Path, con: &mut rusqlite::Connection, new: &str, 
     };
     row["result"] = json!(crate::config::without_query_log(classify));
     row
+}
+
+fn patrol_recall_and_guardrail_signals(vault: &Path, days: u64, log: &str) -> Value {
+    const EXPLICIT_RESCUE_CUES: &[&str] = &[
+        "lmemory_ask", "使用lmemory", "用lmemory", "查一下lmemory", "查下lmemory",
+        "查一下记忆", "查下记忆", "之前测试是通过", "之前测过", "我记得之前", "记得之前",
+    ];
+    const RESCUE_CUES: &[&str] = &[
+        "lmemory", "查一下记忆", "查下记忆", "之前测试是通过", "之前测过", "我记得之前", "记得之前",
+    ];
+    const REJECT_CUES: &[&str] = &[
+        "不是这个场景", "不适用这条", "别拦", "不要拦截", "已经授权", "已明确授权", "误拦",
+    ];
+    const GUARD_ANS_CUES: &[&str] = &[
+        "防错规则", "规则", "guardrail", "仅在：", "only when:", "禁止", "严禁", "拦截", "只读保护", "限制", "不能直接",
+    ];
+    let today = effective_today();
+    let cutoff = today.checked_sub_days(chrono::Days::new(days)).unwrap_or(NaiveDate::MIN);
+    static LOCAL_ABS_PATH_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?i)(?:/(?:Users|home)/[^\s，。；、：！？`'"（）()\[\]<>]+|[A-Z]:\\Users\\[^\s，。；、：！？`'"（）()\[\]<>]+)"#).unwrap()
+    });
+    let blocked_text = |s: &str| -> bool {
+        crate::import::has_no_capture_marker(s) || recall::private_query(s, None) || secret_like_text(s)
+    };
+    let preview = |s: &str| -> String {
+        let red = redact_secrets_always(s);
+        let masked = LOCAL_ABS_PATH_RE.replace_all(&red, "<path>");
+        let flat = masked.split_whitespace().collect::<Vec<_>>().join(" ");
+        flat.chars().take(60).collect()
+    };
+    let find_cue = |text: &str, cues: &[&'static str]| -> Option<&'static str> {
+        let low = text.to_lowercase();
+        let compact: String = low.chars().filter(|c| !c.is_whitespace()).collect();
+        cues.iter().copied().find(|c| {
+            let cl: String = c.chars().filter(|ch| !ch.is_whitespace()).collect();
+            compact.contains(&cl)
+        })
+    };
+    let mut rescue_pairs = Vec::new();
+    let mut misfires = Vec::new();
+    let excerpts_dir = zones::path(vault, "05 时间日志/会话摘录");
+    if let Ok(entries) = fs::read_dir(&excerpts_dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().and_then(|s| s.to_str()) == Some("md")
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .and_then(|n| n.get(..10))
+                        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                        .is_some_and(|d| d >= cutoff)
+            })
+            .collect();
+        files.sort();
+        for p in files {
+            let Ok(raw) = fs::read_to_string(&p) else { continue; };
+            let (meta, _) = split_frontmatter(&raw);
+            let proot = meta.get("project_root").map_or("", String::as_str).trim();
+            if crate::import::privacy::hidden_page(vault, &meta, &raw)
+                || crate::import::is_eval_or_temp_cwd(proot)
+                || crate::import::excluded_project(proot)
+            {
+                continue;
+            }
+            let rel = rel_from_vault(vault, &p);
+            let source_id = &sha256_hex(rel.as_bytes())[..16];
+            let pid = if proot.is_empty() { String::new() } else { sha256_hex(proot.as_bytes())[..16].to_string() };
+            let is_lmemory_proj = meta.get("project").is_some_and(|n| n.trim().eq_ignore_ascii_case("lmemory"))
+                || Path::new(proot).file_name().and_then(|s| s.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("lmemory"));
+            let cues = if is_lmemory_proj { EXPLICIT_RESCUE_CUES } else { RESCUE_CUES };
+            let generated = raw.split("\n## 补录原对话").next().unwrap_or(&raw);
+            let turns: Vec<_> = crate::markdown::parse_page_turns(&meta, generated)
+                .into_iter()
+                .filter(|t| !t.is_digest_bullet)
+                .collect();
+            for j in 0..turns.len() {
+                let ask_j = turns[j].ask_raw.trim();
+                if crate::import::is_eval_prompt_text(ask_j) || blocked_text(ask_j) {
+                    continue;
+                }
+                if j > 0 {
+                    if let Some(cue) = find_cue(ask_j, cues) {
+                        let lo = j.saturating_sub(4);
+                        if let Some(i) = (lo..j).find(|&i| {
+                            let ask_i = turns[i].ask_raw.trim();
+                            !ask_i.is_empty() && !blocked_text(ask_i) && find_cue(ask_i, cues).is_none()
+                        }) {
+                            if rescue_pairs.len() < 50 {
+                                rescue_pairs.push(json!({
+                                    "kind": "session_rescue",
+                                    "source_id": source_id,
+                                    "project_id": pid,
+                                    "initial_turn": i + 1,
+                                    "rescue_turn": j + 1,
+                                    "rescue_cue": cue,
+                                    "initial_query": preview(&turns[i].ask_raw),
+                                    "rescue_query": preview(ask_j),
+                                }));
+                            }
+                        }
+                    }
+                    if let Some(rcue) = find_cue(ask_j, REJECT_CUES) {
+                        let prev_ans = turns[j - 1].ans_raw.trim();
+                        let guard_context = find_cue(prev_ans, GUARD_ANS_CUES).is_some()
+                            || find_cue(ask_j, &["防错规则", "规则", "guardrail", "误拦"]).is_some();
+                        if guard_context && misfires.len() < 50 {
+                            misfires.push(json!({
+                                "source_id": source_id,
+                                "project_id": pid,
+                                "turn": j + 1,
+                                "rejection_cue": rcue,
+                                "assistant_context": preview(prev_ans),
+                                "user_rejection": preview(ask_j),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut prev_miss: Option<(i64, String, String)> = None;
+    for line in log.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else { continue; };
+        let (Some(q), Some(ts), Some(route)) = (row["q"].as_str(), row["ts"].as_str(), row["route"].as_str()) else { continue; };
+        if row["status"] == "answer-card-recheck" || !matches!(route, "search" | "correction" | "project") {
+            continue;
+        }
+        if blocked_text(q) {
+            prev_miss = None;
+            continue;
+        }
+        let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) else { continue; };
+        let age = (today - dt.with_timezone(&Local).date_naive()).num_days();
+        if age < 0 || age as u64 > days {
+            continue;
+        }
+        let pid = row["project_id"].as_str().unwrap_or("").to_string();
+        let top = row["top"].as_str().unwrap_or("");
+        let conf = row["confidence"].as_str().unwrap_or("none");
+        let hits = row["hit_count"].as_u64().unwrap_or(if top.is_empty() { 0 } else { 1 });
+        let is_miss = hits == 0 || top.is_empty() || matches!(conf, "none" | "low");
+        if let Some((pts, ref ppid, ref pq)) = prev_miss {
+            let same_proj = ppid.is_empty() || pid.is_empty() || ppid == &pid;
+            if same_proj && (0..=900).contains(&(dt.timestamp() - pts)) && !top.is_empty() && conf != "none" {
+                if let Some(cue) = find_cue(q, RESCUE_CUES) {
+                    if rescue_pairs.len() < 50 {
+                        rescue_pairs.push(json!({
+                            "kind": "query_log_rescue",
+                            "project_id": pid,
+                            "rescue_cue": cue,
+                            "initial_query": preview(pq),
+                            "rescue_query": preview(q),
+                            "top_id": &sha256_hex(top.as_bytes())[..16],
+                        }));
+                    }
+                    prev_miss = None;
+                    continue;
+                }
+            }
+        }
+        if is_miss && find_cue(q, &["lmemory"]).is_none() {
+            prev_miss = Some((dt.timestamp(), pid, q.to_string()));
+        } else if !is_miss {
+            prev_miss = None;
+        }
+    }
+    json!({
+        "rescue_pairs_count": rescue_pairs.len(),
+        "guardrail_misfires_count": misfires.len(),
+        "rescue_pairs": rescue_pairs,
+        "guardrail_misfires": misfires,
+    })
 }
 
 pub fn cli_checkup(vault_opt: Option<&Path>, args: &[String]) -> i32 {
@@ -4195,6 +4914,8 @@ pub(crate) fn checkup_report(vault_opt: Option<&Path>, args: &[String], emit: im
             else { tenure_bad.push((title, nr.clone(), or)); }
         }
     }
+    let patrol = patrol_recall_and_guardrail_signals(&v, days, &log);
+    let pruned_transient = if dry { 0 } else { prune_expired_transient_state(14) };
     let mut rules: Vec<String> = tier_map.iter().filter(|(_, t)| *t == "rule").map(|(r, _)| r.clone()).collect(); rules.sort();
     let unused: Vec<String> = rules.iter().filter(|r| used_cnt.get(*r).copied().unwrap_or(0) == 0).cloned().collect();
     let (gen_at, tenure_tot) = (Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(), tenure_ok + tenure_bad.len());
@@ -4208,9 +4929,13 @@ pub(crate) fn checkup_report(vault_opt: Option<&Path>, args: &[String], emit: im
         "no_project":no_project, "no_question":no_question, "unverified_pair":unverified, "new_invisible":invisible, "not_candidate":missing, "ranked_behind":behind,
         "old_active":obsolete, "invalid_log_rows":invalid_log_rows});
     if as_json { project_tenure["cases"] = json!(project_cases); }
+    let rescue_cnt = patrol["rescue_pairs_count"].as_u64().unwrap_or(0);
+    let misfire_cnt = patrol["guardrail_misfires_count"].as_u64().unwrap_or(0);
     let mut md = vec!["---".into(), "title: 下意识体检".into(), "status: generated".into(), format!("generated_at: {gen_at}"),
         format!("tenure: \"{tenure_ok}/{tenure_tot}\""), format!("stale_locks: {}", stale_locks.len()), format!("unused_rule_pages: {}", unused.len()),
-        format!("stale_cards: {stale_cards}"), format!("unverified_cards: {unverified_cards}"), "---".into(), String::new(), "# 下意识体检".into(), String::new(),
+        format!("stale_cards: {stale_cards}"), format!("unverified_cards: {unverified_cards}"),
+        format!("rescue_pairs: {rescue_cnt}"), format!("guardrail_misfires: {misfire_cnt}"),
+        format!("pruned_transient_state: {pruned_transient}"), "---".into(), String::new(), "# 下意识体检".into(), String::new(),
         "机器生成，不改任何来源页。只列需要人看的项。".into(), String::new(), crate::nightly::timing_line(&timing),
         String::new(), "## 锁指向失效页".into(), String::new()];
     if stale_locks.is_empty() { md.push("- 无".into()); } else { md.extend(stale_locks.iter().map(|(c, s, w)| format!("- {c} → `{s}`（{w}）"))); }
@@ -4221,11 +4946,23 @@ pub(crate) fn checkup_report(vault_opt: Option<&Path>, args: &[String], emit: im
     if tenure_tot == 0 { md.push("- 无取代页样本".into()); }
     else if tenure_bad.is_empty() { md.push("- 全部通过".into()); } else { md.extend(tenure_bad.iter().map(|(t, n, o)| format!("- 「{t}」：`{n}` 没排在 `{o}` 前面"))); }
     md.extend([String::new(), "## 按关联页项目重放真实问法".into(), String::new(),
-        format!("取近 {days} 天每对新旧页最近一次排在首位的实际查询，用页面项目范围在本地回放。原始日志没有记录请求项目。"),
-        format!("可检查 {checked} 对，通过 {ok} 对。缺项目 {no_project} 对，缺真实问法 {no_question} 对，关系未核实 {unverified} 对，日志坏行 {invalid_log_rows} 条。"),
+        format!("取近 {days} 天每对新旧页最近一次实际查询或页面触发场景，在关联项目作用域本地回放。"),
+        format!("可检查 {checked} 对，通过 {ok} 对。缺项目 {no_project} 对，缺问法 {no_question} 对，关系未核实 {unverified} 对，日志坏行 {invalid_log_rows} 条。"),
         format!("新页不可见 {invisible} 对，未进入候选 {missing} 对，排序落后 {behind} 对，旧页仍被当真 {obsolete} 对。")]);
     for item in project_cases.iter().filter(|r| !matches!(r["result"].as_str(), Some("ok" | "no_question" | "no_project"))) {
         md.push(format!("- 项目 {}，新页版本 {}，结果 {}", item["project_id"], item["source_version"], item["result"]));
+    }
+    md.extend([String::new(), format!("## 真实漏召与规则误拦巡检（近 {days} 天，离线零模型）"), String::new(),
+        format!("点名补救信号 {rescue_cnt} 对，规则误拦纠偏信号 {misfire_cnt} 对，过期瞬态清理 {pruned_transient} 项。")]);
+    for rp in patrol["rescue_pairs"].as_array().into_iter().flatten().take(10) {
+        md.push(format!("- [漏召补救·{}] 项目 `{}` 线索 `{}`：「{}」→「{}」",
+            rp["kind"].as_str().unwrap_or(""), rp["project_id"].as_str().unwrap_or(""),
+            rp["rescue_cue"].as_str().unwrap_or(""), rp["initial_query"].as_str().unwrap_or(""), rp["rescue_query"].as_str().unwrap_or("")));
+    }
+    for mf in patrol["guardrail_misfires"].as_array().into_iter().flatten().take(10) {
+        md.push(format!("- [规则误拦] 来源 `{}` 第 {} 轮（线索 `{}`）：「{}」",
+            mf["source_id"].as_str().unwrap_or(""), mf["turn"].as_u64().unwrap_or(0),
+            mf["rejection_cue"].as_str().unwrap_or(""), mf["user_rejection"].as_str().unwrap_or("")));
     }
     md.extend([String::new(), format!("## 近 {days} 天没人读、也没被召回的规则页（{}/{}）", unused.len(), rules.len()), String::new()]);
     md.extend(unused.iter().map(|r| format!("- `{r}`"))); md.push(String::new());
@@ -4237,9 +4974,9 @@ pub(crate) fn checkup_report(vault_opt: Option<&Path>, args: &[String], emit: im
         }
     }
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&json!({"generated_at": gen_at, "stale_locks": stale_locks, "stale_triggers": stale_triggers, "tenure_pairs": tenure_tot, "tenure_ok": tenure_ok, "tenure_bad": tenure_bad, "rule_pages": rules.len(), "unused_rule_pages": unused, "stale_cards": stale_cards, "unverified_cards": unverified_cards, "window_days":days,"project_tenure":project_tenure,"timing":timing,"dry_run":dry})).unwrap_or_default());
+        println!("{}", serde_json::to_string_pretty(&json!({"generated_at": gen_at, "stale_locks": stale_locks, "stale_triggers": stale_triggers, "tenure_pairs": tenure_tot, "tenure_ok": tenure_ok, "tenure_bad": tenure_bad, "rule_pages": rules.len(), "unused_rule_pages": unused, "stale_cards": stale_cards, "unverified_cards": unverified_cards, "window_days":days,"project_tenure":project_tenure,"recall_patrol":patrol,"pruned_transient_state":pruned_transient,"timing":timing,"dry_run":dry})).unwrap_or_default());
     } else {
-        emit(json!({"generated_at": gen_at, "stale_locks": stale_locks.len(), "stale_triggers": stale_triggers.len(), "tenure_pairs": tenure_tot, "tenure_ok": tenure_ok, "tenure_bad": tenure_bad.len(), "rule_pages": rules.len(), "unused_rule_pages": unused.len(), "stale_cards": stale_cards, "unverified_cards": unverified_cards, "window_days":days,"project_tenure":project_tenure,"timing":timing,"dry_run":dry}));
+        emit(json!({"generated_at": gen_at, "stale_locks": stale_locks.len(), "stale_triggers": stale_triggers.len(), "tenure_pairs": tenure_tot, "tenure_ok": tenure_ok, "tenure_bad": tenure_bad.len(), "rule_pages": rules.len(), "unused_rule_pages": unused.len(), "stale_cards": stale_cards, "unverified_cards": unverified_cards, "window_days":days,"project_tenure":project_tenure,"recall_patrol":{"rescue_pairs_count":rescue_cnt,"guardrail_misfires_count":misfire_cnt},"pruned_transient_state":pruned_transient,"timing":timing,"dry_run":dry}));
     }
     0
 }
@@ -4492,7 +5229,7 @@ mod tests {
                 new_text: "测试单源软链同步的全局规则",
                 scope: Some("global"),
                 category: Some("better_practice"),
-                source: Some("lmemory-session-reflect"),
+                source: Some("lmemory-correct"),
                 commit_git: false,
                 ..Default::default()
             },
@@ -4554,7 +5291,7 @@ mod tests {
                 new_text: "测试同源软链防误删全局规则",
                 scope: Some("global"),
                 category: Some("better_practice"),
-                source: Some("lmemory-session-reflect"),
+                source: Some("lmemory-correct"),
                 commit_git: false,
                 ..Default::default()
             },
@@ -4755,7 +5492,7 @@ mod tests {
                     old_text: Some(&txt),
                     scope: Some("global"),
                     category: Some("process_rule"),
-                    source: Some("lmemory-session-reflect"),
+                    source: Some("lmemory-correct"),
                     commit_git: false,
                     ..Default::default()
                 },
@@ -4772,8 +5509,8 @@ mod tests {
             &GuardrailInput {
                 new_text: "严禁回写 Phoenix 源库，仅落独立 MySQL",
                 scope: Some("project"),
-                project: Some("案例库 - 网站行业"),
-                project_root: Some("/Users/dev/projects/案例库 - 网站行业"),
+                project: Some("案例库 - 示例项目"),
+                project_root: Some("/Users/dev/projects/案例库 - 示例项目"),
                 category: Some("process_rule"),
                 commit_git: false,
                 ..Default::default()
@@ -4785,7 +5522,7 @@ mod tests {
             &GuardrailInput {
                 new_text: "分类描述批量执行不强制先筛选",
                 scope: Some("project"),
-                project: Some("GEO动态问答库自动扩展"),
+                project: Some("示例动态问答库"),
                 category: Some("wrong_edit"),
                 commit_git: false,
                 ..Default::default()
@@ -4831,10 +5568,10 @@ mod tests {
             .collect();
         assert!(entries.is_empty(), "project rules must stay out of global hosts: {entries:?}");
         assert!(!global_sk.contains("Phoenix") && !global_sk.contains("分类描述批量执行"));
-        let local = active_guardrails_context_for_prompt(&vault, "/Users/dev/projects/案例库 - 网站行业", 40);
+        let local = active_guardrails_context_for_prompt(&vault, "/Users/dev/projects/案例库 - 示例项目", 40);
         assert!(local.contains("严禁回写 Phoenix 源库"));
         assert!(!local.contains("分类描述批量执行") && !local.contains("不要生成容器级规则技能"));
-        assert!(list_guardrails(&vault, "project", "GEO动态问答库自动扩展")
+        assert!(list_guardrails(&vault, "project", "示例动态问答库")
             .iter().any(|g| g.rule.contains("分类描述批量执行不强制先筛选")));
 
         let _ = fs::remove_dir_all(&base);
@@ -5230,5 +5967,345 @@ mod tests {
         assert!(bad_lesson.is_err() && bad_lesson.unwrap_err().contains("scope=\"global\""));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn evolution_log_records_dedupes_cursor_and_redacts_secrets() {
+        let _guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-evo-log-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (state, cache, vault) = (base.join("state"), base.join("cache"), base.join("vault"));
+        for d in [&state, &cache, &vault] { fs::create_dir_all(d).unwrap(); }
+        _env.set("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned());
+        _env.set("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned());
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "0");
+
+        let g = upsert_guardrail(&vault, &GuardrailInput {
+            new_text: "只读采集禁止解除 DBeaver 只读锁 sk-1234567890abcdef1234567890abcdef",
+            scope: Some("project"),
+            project: Some("space-apps"),
+            project_root: Some("/work/space-apps"),
+            when: Some("执行「大数据面板」（app-2）定时巡检"),
+            commit_git: false,
+            ..Default::default()
+        }).unwrap();
+        assert!(g.changed);
+
+        let srep = apply_dated_skill_actions(
+            &vault,
+            &[crate::extract::SkillAction::Create {
+                slug: "check-quota".into(),
+                name: "核验额度恢复".into(),
+                scope: "project".into(),
+                use_when: "核验额度超时恢复".into(),
+                steps: vec!["锁定现库基线摘要".into(), "在隔离目录回放账本".into()],
+                pitfalls: vec!["禁止新增模拟数据".into()],
+                verify_cmd: "lmemory doctor".into(),
+                confidence: "high".into(),
+            }],
+            "space-apps",
+            "/work/space-apps",
+            Some("test-session"),
+            false,
+            Some("2026-12-29"),
+        );
+        assert_eq!(srep.created, 1);
+
+        let lres = learn_experience(
+            &vault,
+            &json!({
+                "title": "隔离目录核验不碰现用库",
+                "situation": "复核账本与回执状态",
+                "action": "复制只读快照到临时目录再运行诊断",
+                "result": "原库摘要保持不变",
+                "lesson": "验证持久化状态时先隔离复制并记录前后摘要",
+                "when": "验证持久化状态"
+            }),
+            Some("test"),
+            false,
+        );
+        assert!(lres.is_ok(), "learn failed: {lres:?}");
+
+        let recent = recent_evolutions(&vault, 10, None);
+        assert_eq!(recent.len(), 3);
+        assert!(!recent[0].title.contains("sk-1234567890abcdef"), "secret must be redacted: {}", recent[0].title);
+        assert_eq!(recent[0].kind, "guardrail");
+        assert_eq!(recent[1].kind, "skill");
+        assert_eq!(recent[2].kind, "experience");
+
+        let rendered = format_evolutions_block(&recent, false, true);
+        assert!(rendered.contains("新增错误总结/防错规则") && rendered.contains("仅在：执行「大数据面板」（app-2）定时巡检"));
+        assert!(rendered.contains("新增 Skill") && rendered.contains("核验额度恢复"));
+        assert!(rendered.contains("新增经验卡") && rendered.contains("请在回复末尾简明展示"));
+
+        // First consumer sees all 3; second call returns empty; read-only recent_evolutions still returns 3.
+        let first = take_unseen_evolutions(&vault, "antigravity", Some("/work/space-apps"), 10);
+        assert_eq!(first.len(), 3);
+        assert!(take_unseen_evolutions(&vault, "antigravity", Some("/work/space-apps"), 10).is_empty());
+        assert_eq!(recent_evolutions(&vault, 10, None).len(), 3);
+
+        // Another agent has an independent cursor and batched consumption does not drop older unread items.
+        let batch1 = take_unseen_evolutions(&vault, "codex", Some("/work/space-apps"), 2);
+        assert_eq!(batch1.len(), 2);
+        let batch2 = take_unseen_evolutions(&vault, "codex", Some("/work/space-apps"), 2);
+        assert_eq!(batch2.len(), 1);
+        assert!(take_unseen_evolutions(&vault, "codex", Some("/work/space-apps"), 2).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase2_reflection_grounds_prev_turn_when_and_gates_single_unscoped() {
+        let _guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-phase2-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (state, cache, vault) = (base.join("state"), base.join("cache"), base.join("vault"));
+        let exc_dir = vault.join("05 时间日志/会话摘录");
+        for d in [&state, &cache, &vault, &exc_dir] { fs::create_dir_all(d).unwrap(); }
+        for s in ["sess-1", "sess-2"] {
+            fs::write(
+                exc_dir.join(format!("{s}.md")),
+                format!("---\ntitle: \"{s}\"\ntype: session-excerpt\nstatus: imported\nsource: lmemory-import\n---\n\n# {s}\n"),
+            ).unwrap();
+        }
+        _env.set("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned());
+        _env.set("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned());
+        _env.set("LMEMORY_AUTO_SKILL_SYNC", "0");
+        crate::import::save_import_state(&crate::import::ImportState { consent: true, ..Default::default() }).unwrap();
+
+        let turns = [
+            crate::extract::RawTurnRef { hm: "10:00", ask: "使用表情包制作技能做一批女生表情包", answer: "已生成静态文字表情。", actions: &[] },
+            crate::extract::RawTurnRef { hm: "10:02", ask: "改错了！文字应该动态弹出来，而不是静态放在底下", answer: "收到，改为动态弹出。", actions: &[] },
+        ];
+        // 1. Cross-turn grounded `when` from LLM reflection is preserved instead of wiped.
+        let mut it_grounded = crate::extract::MemoryItem {
+            kind: "guardrail".into(),
+            scope: "project".into(),
+            value: turns[1].ask.into(),
+            when: "女生表情文字|动态文字弹出".into(),
+            turn_idx: 2,
+            source_role: "user".into(),
+            ..Default::default()
+        };
+        assert!(crate::extract::bind_item(&mut it_grounded, &turns, 0, 2, "测试", "codex"));
+        assert_eq!(it_grounded.when, "女生表情文字|动态文字弹出");
+
+        // 2. Unrelated hallucinated `when` is stripped and falls back to clean preceding task turn.
+        let mut it_halluc = crate::extract::MemoryItem {
+            kind: "guardrail".into(),
+            scope: "project".into(),
+            value: turns[1].ask.into(),
+            when: "修改生产数据库索引".into(),
+            turn_idx: 2,
+            source_role: "user".into(),
+            ..Default::default()
+        };
+        assert!(crate::extract::bind_item(&mut it_halluc, &turns, 0, 2, "测试", "codex"));
+        assert_eq!(it_halluc.when, "使用表情包制作技能做一批女生表情包");
+
+        // 2b. Pure generic `when` ("fix check") and HTML-comment `prev_ask` are both rejected.
+        let en_turns = [
+            crate::extract::RawTurnRef { hm: "10:03", ask: "<!-- note --> fix check", answer: "done", actions: &[] },
+            crate::extract::RawTurnRef { hm: "10:04", ask: "that's wrong, check output instead", answer: "ok", actions: &[] },
+        ];
+        let mut it_gen = crate::extract::MemoryItem {
+            kind: "guardrail".into(),
+            scope: "project".into(),
+            value: en_turns[1].ask.into(),
+            when: "fix check".into(),
+            turn_idx: 2,
+            source_role: "user".into(),
+            ..Default::default()
+        };
+        assert!(crate::extract::bind_item(&mut it_gen, &en_turns, 0, 2, "demo", "codex"));
+        assert_eq!(it_gen.when, "");
+
+        // 3. Single-occurrence automatic unscoped rule (even containing "不可点击") stays in rule-review until 2nd independent session.
+        let mk_auto = |src_ref: &'static str| -> GuardrailInput<'static> {
+            GuardrailInput {
+                new_text: "改错了，这个不可点击的统计卡片应该改成双列布局",
+                scope: Some("project"),
+                project: Some("demo"),
+                project_root: Some("/work/demo"),
+                source: Some("lmemory-session-reflect"),
+                source_ref: Some(src_ref),
+                commit_git: false,
+                ..Default::default()
+            }
+        };
+        let r1 = upsert_guardrail(&vault, &mk_auto("[[05 时间日志/会话摘录/sess-1]]")).unwrap();
+        assert!(!r1.changed && r1.mode == "candidate");
+        assert!(list_guardrails(&vault, "", "").is_empty());
+
+        // Same session re-import remains candidate (still 1 independent evidence).
+        let r1_dup = upsert_guardrail(&vault, &mk_auto("[[05 时间日志/会话摘录/sess-1]]")).unwrap();
+        assert!(!r1_dup.changed && r1_dup.mode == "candidate");
+        assert!(list_guardrails(&vault, "", "").is_empty());
+
+        // Second independent session promotes to active with occurrences = 2.
+        let r2 = upsert_guardrail(&vault, &mk_auto("[[05 时间日志/会话摘录/sess-2]]")).unwrap();
+        assert!(r2.changed);
+        let active = list_guardrails(&vault, "", "");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].occurrences, 2);
+
+        // Explicit user `lmemory-correct` activates immediately even without `when`.
+        let r_explicit = upsert_guardrail(&vault, &GuardrailInput {
+            new_text: "核对报表导出字段顺序",
+            scope: Some("project"),
+            project: Some("demo"),
+            project_root: Some("/work/demo"),
+            source: Some("lmemory-correct"),
+            commit_git: false,
+            ..Default::default()
+        }).unwrap();
+        assert!(r_explicit.changed);
+        assert_eq!(list_guardrails(&vault, "", "").len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stage_b_percent_decode_ttl_supersede_and_offline_patrol() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-stage-b-ops-{}", Utc::now().timestamp_nanos_opt().unwrap_or(4)));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let state = base.join("state");
+        let cache = base.join("cache");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_CACHE_DIR", &cache);
+        _env.set("LMEMORY_EMBED", "0");
+
+        // 1) Percent-encoded & mid-escape truncated slugs resolve to clean Chinese project names.
+        let (pn1, pr1) = resolve_proj_pair(
+            Some("%E9%A1%B9%E7%9B%AE%E7%94%B2%20-%20%E7%BD%91%E9%A"),
+            Some("/Users/dev/projects/%E9%A1%B9%E7%9B%AE%E7%94%B2%20-%20%E7%BD%91%E9%A1%B5%E7%9B%AE%E5%BD%95"),
+        );
+        assert_eq!(pn1, "项目甲 - 网页目录");
+        assert!(pr1.ends_with("项目甲 - 网页目录"), "pr1={pr1}");
+        assert_eq!(sanitize_project_slug("%E5%8A%A9%E6%89%8B%E9%A1%B9%E7%9B%AE-%E6%96%B0%E", false), "助手项目-新");
+        let (pn2, _) = resolve_proj_pair(
+            Some("%E5%8A%A9%E6%89%8B%E9%A1%B9%E7%9B%AE-%E6%96%B0%E"),
+            Some("/Users/dev/projects/%E5%8A%A9%E6%89%8B%E9%A1%B9%E7%9B%AE-%E6%96%B0%E7%89%88"),
+        );
+        assert_eq!(pn2, "助手项目-新版");
+        // Literal '%' in non-encoded project names or existing directories must NOT be truncated or decoded.
+        assert_eq!(decode_percent_lossless("100%_coverage"), "100%_coverage");
+        assert_eq!(sanitize_project_slug("100%_coverage", false), "100%_coverage");
+        let literal_dir = base.join("dir%25name");
+        fs::create_dir_all(&literal_dir).unwrap();
+        let (pn_lit, pr_lit) = resolve_proj_pair(Some("dir%25name"), Some(&literal_dir.to_string_lossy()));
+        assert_eq!(pn_lit, "dir%25name");
+        assert!(pr_lit.ends_with("dir%25name"), "pr_lit={pr_lit}");
+
+        // 2) Supersede chain verified via page trigger without historical query log, plus offline rescue & misfire patrol + TTL cleanup.
+        let old_res = upsert_guardrail(&vault, &GuardrailInput {
+            new_text: "发布 KRouter 时同时推送 GHCR 容器镜像与 GitHub Release",
+            when: Some("发布新版 KRouter 时"),
+            scope: Some("project"),
+            project: Some("KRouter"),
+            project_root: Some("/work/KRouter"),
+            source: Some("lmemory-correct"),
+            commit_git: false,
+            ..Default::default()
+        }).unwrap();
+        let new_res = upsert_guardrail(&vault, &GuardrailInput {
+            new_text: "发布新版 KRouter 时仅通过 GitHub Release 交付二进制，不再推送 GHCR",
+            old_text: Some("发布 KRouter 时同时推送 GHCR 容器镜像与 GitHub Release"),
+            page: Some(&old_res.written),
+            when: Some("发布新版 KRouter 时"),
+            scope: Some("project"),
+            project: Some("KRouter"),
+            project_root: Some("/work/KRouter"),
+            source: Some("lmemory-correct"),
+            commit_git: false,
+            ..Default::default()
+        }).unwrap();
+        assert!(new_res.changed && !new_res.superseded.is_empty());
+
+        let today = effective_today().to_string();
+        let exc_dir = vault.join("05 时间日志/会话摘录");
+        fs::create_dir_all(&exc_dir).unwrap();
+        fs::write(
+            exc_dir.join(format!("{today}｜三方推送回查（sess001）.md")),
+            format!(
+                "---\ntitle: 三方推送回查\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: {today}\nagent: codex\nsession: sess001\nproject: \"项目甲 - 网页目录\"\nproject_root: /work/case-web\nturns: 3\n---\n\n# 三方推送回查\n\n## 摘录（{today} · 项目甲 - 网页目录 · codex · 3 轮）\n\n- **问**（10:00）：按照之前说的情况我们创建任务后会主动推送给三方么\n  **答**：会主动推送，但目前存在身份阻碍。\n- **问**（10:02）：我记得之前测试是通过的，使用lmemory查一下\n  **答**：查到历史实测通过记录；另按当前只读保护规则限制，暂未执行数据清理。\n- **问**（10:05）：不是这个场景，我已经授权执行本次数据清理，别拦\n  **答**：收到，仅在自动巡检时应用该防错规则。\n"
+            ),
+        ).unwrap();
+        fs::write(
+            exc_dir.join(format!("{today}｜Lmemory改名记录（sess002）.md")),
+            format!(
+                "---\ntitle: Lmemory改名记录\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: {today}\nagent: codex\nsession: sess002\nproject: \"Lmemory\"\nproject_root: /Users/dev/projects/Lmemory\nturns: 2\n---\n\n# Lmemory改名记录\n\n## 摘录（{today} · Lmemory · codex · 2 轮）\n\n- **问**（10:00）：继续优化 KRouter 索引重建\n  **答**：已完成本地优化。\n- **问**（10:02）：把项目名字改成 Lmemory\n  **答**：已重命名。\n"
+            ),
+        ).unwrap();
+
+        // Mix legacy query log row (no project_id) and new row (with project_id).
+        let qlog_dir = crate::config::vault_state_dir(&vault);
+        fs::create_dir_all(&qlog_dir).unwrap();
+        let now_rfc = Utc::now().to_rfc3339();
+        fs::write(
+            qlog_dir.join("queries.jsonl"),
+            format!(
+                "{{\"ts\":\"{now_rfc}\",\"route\":\"search\",\"q\":\"三方推送接口 /Users/secretuser/priv/a.rs\",\"status\":\"bounded-literal-search-complete\",\"top\":\"\",\"confidence\":\"none\"}}\n\
+                 {{\"ts\":\"{now_rfc}\",\"route\":\"search\",\"q\":\"之前测过三方推送 lmemory\",\"status\":\"ranked-recall-complete\",\"top\":\"a.md\",\"confidence\":\"high\",\"project_id\":\"0123456789abcdef\",\"hit_count\":1,\"top_score\":420.5}}\n\
+                 {{\"ts\":\"{now_rfc}\",\"route\":\"search\",\"q\":\"私密密码接口 #nocapture\",\"status\":\"bounded-literal-search-complete\",\"top\":\"\",\"confidence\":\"none\"}}\n\
+                 {{\"ts\":\"{now_rfc}\",\"route\":\"search\",\"q\":\"记得之前密码接口 lmemory\",\"status\":\"ranked-recall-complete\",\"top\":\"b.md\",\"confidence\":\"high\"}}\n"
+            ),
+        ).unwrap();
+
+        // Create expired (16d) and fresh (1d) transient JSON files, held agy-reflect & scan files, plus permanent circuit.json.
+        let old_scan = state.join("turn-expired001.json");
+        let locked_agy = state.join("agy-reflect-deadbeef01234567.json");
+        let locked_scan = state.join("scan-0011223344556677.json");
+        let new_scan = state.join("turn-fresh001.json");
+        let keep_imp = state.join("cli-circuit.json");
+        for f in [&old_scan, &locked_agy, &locked_scan, &new_scan, &keep_imp] {
+            fs::write(f, "{}").unwrap();
+        }
+        for f in [&old_scan, &locked_agy, &locked_scan, &keep_imp] {
+            assert!(filetime_minus_days(f, 16));
+        }
+        let _agy_guard = crate::config::acquire_named_lock("agy-import-deadbeef01234567").unwrap();
+        let _scan_guard = crate::config::acquire_named_lock(&format!("scan-{}", sha256_hex(b"antigravity/active"))).unwrap();
+
+        let mut dry_out = Value::Null;
+        assert_eq!(checkup_report(Some(&vault), &["--dry-run".into()], |v| dry_out = v), 0);
+        assert!(old_scan.exists(), "dry-run must not prune transient state");
+        assert_eq!(dry_out["project_tenure"]["old_active"], 0);
+        assert_eq!(dry_out["project_tenure"]["unverified_pair"], 0);
+        assert_eq!(dry_out["project_tenure"]["invalid_log_rows"], 0);
+        assert!(dry_out["project_tenure"]["ok"].as_u64().unwrap() >= 1, "dry_out={dry_out}");
+        assert_eq!(dry_out["recall_patrol"]["rescue_pairs_count"].as_u64(), Some(2), "expected 1 session_rescue (case-web, excluding Lmemory rename) + 1 query_log_rescue, got dry_out={dry_out}");
+        assert!(dry_out["recall_patrol"]["guardrail_misfires_count"].as_u64().unwrap() >= 1, "dry_out={dry_out}");
+
+        let mut live_out = Value::Null;
+        assert_eq!(checkup_report(Some(&vault), &[], |v| live_out = v), 0);
+        assert_eq!(live_out["pruned_transient_state"], 1);
+        assert!(!old_scan.exists());
+        assert!(locked_agy.exists(), "held agy-import lock must protect agy-reflect-*.json");
+        assert!(locked_scan.exists(), "active scan-*.lock must protect scan-*.json");
+        assert!(new_scan.exists());
+        assert!(keep_imp.exists());
+        let report_md = fs::read_to_string(vault.join("90 系统文件/自动化/下意识体检.md")).unwrap();
+        assert!(!report_md.contains("#nocapture") && !report_md.contains("私密密码接口"), "report_md={report_md}");
+        assert!(!report_md.contains("/Users/secretuser"), "report_md={report_md}");
+        assert!(report_md.contains("<path>"), "report_md={report_md}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn filetime_minus_days(path: &Path, days: u64) -> bool {
+        let target = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(target))
+            .is_ok()
     }
 }

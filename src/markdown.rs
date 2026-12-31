@@ -129,6 +129,21 @@ pub(crate) fn in_valid_window(from: &str, until: &str, today: &str) -> bool {
         && (until.is_empty() || (valid_date(until) && until > today))
 }
 
+pub(crate) fn restricted_excerpt(meta:&BTreeMap<String,String>)->bool{
+    meta.contains_key("coverage_pending") || meta.get("turn_evidence").is_some_and(|e|e.contains("interrupted"))
+}
+
+// A bounded MCP view retains the physical line numbers used by citations while
+// withholding unverifiable summaries, tool rows and incomplete turns.
+pub(crate) fn verified_lines(meta:&BTreeMap<String,String>,raw:&str)->String{
+    let mut keep=std::collections::HashSet::new();
+    for t in parse_page_turns(meta,raw).into_iter().filter(|t|!t.is_digest_bullet && !t.ans_raw.trim().is_empty()){
+        keep.extend(t.ask_line..t.ask_line+t.ask_raw.lines().count());
+        keep.extend(t.ans_line..t.ans_line+t.ans_raw.lines().count());
+    }
+    raw.lines().enumerate().map(|(i,line)|if keep.contains(&(i+1)){line}else{""}).collect::<Vec<_>>().join("\n")
+}
+
 pub(crate) fn model_source_allowed(rel: &str, meta: &BTreeMap<String, String>, allow_sessions: bool) -> bool {
     let field = |key: &str| meta.get(key).map_or("", String::as_str);
     if rel.starts_with("03 资料与证据/") || rel.starts_with("Clippings/")
@@ -138,7 +153,7 @@ pub(crate) fn model_source_allowed(rel: &str, meta: &BTreeMap<String, String>, a
     { return false; }
     let session = rel.starts_with("05 时间日志/会话摘录/") || field("type") == "session-excerpt";
     let sid = field("session");
-    (!session || (allow_sessions && crate::import::agent_allowed(field("agent")) && !crate::import::local_only_agent(field("agent")))) && (sid.is_empty() || !crate::capture::session_opted_out(field("agent"), sid))
+    (!session || (allow_sessions && !restricted_excerpt(meta) && crate::import::agent_allowed(field("agent")) && !crate::import::local_only_agent(field("agent")))) && (sid.is_empty() || !crate::capture::session_opted_out(field("agent"), sid))
 }
 
 pub(crate) fn page_scope(canon_rel: &str, meta: &BTreeMap<String, String>) -> String {
@@ -241,6 +256,8 @@ pub(crate) struct TurnEvidence {
     user_lines: usize,
     user_sha256: String,
     assistant_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
 }
 
 impl TurnEvidence {
@@ -251,11 +268,14 @@ impl TurnEvidence {
             user_lines: ask.lines().count(),
             user_sha256: sha256_hex(ask.as_bytes()),
             assistant_sha256: (!answer.is_empty()).then(|| sha256_hex(answer.as_bytes())),
+            interrupted: false,
         }
     }
 
     fn matches(&self, turn: &ParsedTurn) -> bool {
-        *self == Self::capture(self.timestamp.as_deref().unwrap_or(""), &turn.ask_raw, &turn.ans_raw)
+        let mut proof=Self::capture(self.timestamp.as_deref().unwrap_or(""), &turn.ask_raw, &turn.ans_raw);
+        proof.interrupted=self.interrupted;
+        *self==proof
     }
 }
 
@@ -275,6 +295,17 @@ pub struct ParsedPassage {
 }
 
 pub fn parse_page_turns(meta: &BTreeMap<String, String>, full_text: &str) -> Vec<ParsedTurn> {
+    let mut out=archived_turns(meta,full_text);
+    if meta.get("turn_evidence").is_some_and(|e| e.contains("interrupted")) {
+        let Some(proofs)=turn_evidence(meta) else{return Vec::new()};
+        let mut iter=proofs.iter();
+        out.retain(|t| t.is_digest_bullet || iter.next().is_none_or(|row|!row.interrupted));
+    }
+    if meta.get("coverage_pending").is_some_and(|v|v=="true") {out.retain(|t|!t.is_digest_bullet);}
+    out
+}
+
+pub(crate) fn archived_turns(meta: &BTreeMap<String, String>, full_text: &str) -> Vec<ParsedTurn> {
     let is_excerpt = meta.get("type").map(|s| s.as_str()) == Some("session-excerpt");
     let role_lines = meta.get("excerpt_format").map(|s| s.as_str()) == Some("role-lines-v2");
     let normalized = full_text.replace("\r\n", "\n");

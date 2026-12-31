@@ -45,7 +45,7 @@ def held(path):
     return False
 
 
-def check(engine, transcript, legacy):
+def check(engine, transcript, legacy, native=False):
     with transcript.open() as rows:
         meta = json.loads(next(rows))["payload"]
         first = next(json.loads(row) for row in rows if '"response_item"' in row and
@@ -66,8 +66,11 @@ def check(engine, transcript, legacy):
         client = home / ".local/share/lmemory-shared/shared.py"
         client.parent.mkdir(parents=True, mode=0o700)
         shutil.copy2(legacy or BRIDGE/"shared.py", client)
+        cache = home/".cache/lmemory" if native else home/"cache"
+        client_cmd = [engine, "shared", "client"] if native else [sys.executable, client]
+        serve_cmd = [engine, "shared", "serve"] if native else [sys.executable, client, "serve"]
         env = dict(os.environ, HOME=str(home), LMEMORY_VAULT=str(vault), LMEMORY_SHARED_ENGINE=str(engine),
-                   LMEMORY_STATE_DIR=str(state), LMEMORY_CACHE_DIR=str(home/"cache"),
+                   LMEMORY_STATE_DIR=str(state), LMEMORY_CACHE_DIR=str(cache),
                    LMEMORY_CODEX_SESSIONS=str(transcript.parents[3]), LMEMORY_SHARED="0",
                    LMEMORY_HOST_CLI="0", LMEMORY_KEYS="0", LMEMORY_AUTO_SKILL_SYNC="0",
                    LMEMORY_SESSION_REFLECT="local", LMEMORY_EMBED="0")
@@ -93,15 +96,15 @@ def check(engine, transcript, legacy):
         def drain():
             return rpc("lmemory/drain")["result"]
 
-        def discover():
+        def discover(command=client_cmd, batched=False):
             frames = [dict(id="discover", method="server/discover")]
             frames += [dict(id="init-"+version, method="initialize", params={"protocolVersion":version})
                        for version in ("unknown", "2025-06-18", "2024-11-05")]
             frames += [dict(id=i, method=m) for i, m in enumerate(
                 ("tools/list", "resources/list", "resources/templates/list", "ping"))]
-            rows = subprocess.check_output([sys.executable, client], env=env, text=True, timeout=5,
-                input="".join(json.dumps(request)+"\n" for request in frames)).splitlines()
-            replies = [json.loads(row) for row in rows]
+            payload = json.dumps(frames)+"\n" if batched else "".join(json.dumps(request)+"\n" for request in frames)
+            rows = subprocess.check_output(command, env=env, text=True, timeout=10, input=payload).splitlines()
+            replies = json.loads(rows[0]) if batched else [json.loads(row) for row in rows]
             assert [r["id"] for r in replies] == [f["id"] for f in frames]
             assert replies[0]["error"]["code"] == -32601
             assert all("result" in r for r in replies[1:])
@@ -116,6 +119,9 @@ def check(engine, transcript, legacy):
             return list(state.rglob(f"{key}.{ext}"))
 
         def refuse():
+            if native:
+                blocked = json.loads(subprocess.check_output([engine, "shared", "drain"], env=env, timeout=10))
+                assert blocked["busy"] and not blocked["draining"] and not blocked.get("acquired", False)
             # The test service is not registered with launchd. A busy rejection
             # must happen before any attempt to unload a service.
             proc = subprocess.run([sys.executable, "-B", "-c",
@@ -125,7 +131,7 @@ def check(engine, transcript, legacy):
 
         @contextlib.contextmanager
         def server():
-            process = subprocess.Popen([sys.executable, client, "serve"], env=env)
+            process = subprocess.Popen(serve_cmd, env=env)
             try:
                 def responding():
                     try:
@@ -176,7 +182,7 @@ def check(engine, transcript, legacy):
                 review = stack.enter_context(contextlib.ExitStack())
                 review.enter_context(hold(publish))
             with review:
-                wait(lambda: status().get("reflection_busy") and held(importing))
+                wait(lambda: status().get("reflection_busy") and not held(importing))
                 start = time.monotonic()
                 info = drain()
                 elapsed = time.monotonic()-start
@@ -189,8 +195,46 @@ def check(engine, transcript, legacy):
             assert result["status"] == "local" and result["turns"] > 0
             print("local receipt verified", result["turns"], flush=True)
 
-            db = next((home/"cache").glob("recall-*.sqlite"))
+            db = next(cache.glob("recall-*.sqlite"))
             idle = discover()
+            if native:
+                assert discover([sys.executable, client]) == idle
+                assert discover(batched=True) == idle
+                print("legacy client and native client agree on discovery", flush=True)
+
+            def parallel_lookups():
+                def queries():
+                    return sum(len(p.read_text().splitlines()) for p in state.rglob("queries.jsonl"))
+
+                def lookup(no_log):
+                    # Reuse the initialization notification and read-only call from the MCP tests.
+                    local = dict(env)
+                    if no_log:
+                        local["LMEMORY_NO_QUERY_LOG"] = "1"
+                    version = "2024-11-05" if no_log else "2025-06-18"
+                    batch = [dict(id=1,method="initialize",params={"protocolVersion": version}),
+                             dict(jsonrpc="2.0",method="notifications/initialized"),
+                             dict(id=2,method="tools/call",params=dict(name="lmemory_ask",
+                                  arguments=dict(query="Lmemory",project=meta["cwd"])))]
+                    wire = subprocess.check_output(client_cmd,env=local,text=True,timeout=15,
+                                                     input=json.dumps(batch)+"\n")
+                    a,b = json.loads(wire)
+                    assert (a["id"],b["id"]) == (1,2)
+                    assert a["result"]["protocolVersion"] == version and not b["result"]["isError"]
+                    return b["result"]["content"][0]["text"]
+
+                count = queries()
+                lookup(True)
+                assert queries() == count
+                lookup(False)
+                increment = queries()-count
+                assert increment > 0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as clients:
+                    count = queries()
+                    replies = list(clients.map(lookup, (True,False,False,True)))
+                    assert len(replies) == 4 and queries()-count == 2*increment
+                assert status()["pid"] == original
+                print("overlapping request IDs, notifications, protocol versions and noLog isolated", flush=True)
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 with contextlib.closing(sqlite3.connect(db)) as con:
                     con.execute("PRAGMA locking_mode=EXCLUSIVE")
@@ -208,12 +252,15 @@ def check(engine, transcript, legacy):
                 assert rpc("lmemory/recollect")["error"]["code"] == -32602
                 assert status()["pid"] == original
                 print("foreground protected",flush=True)
+                if native:
+                    # Real tool calls retain a WAL reader. Acquire the exclusive DB lock first.
+                    parallel_lookups()
                 grants = list(pool.map(lambda _: drain(), range(8)))
                 assert sum(x["acquired"] for x in grants) == 1, grants
             assert status()["draining"] and rpc("tools/list")["error"]["code"] == -32002
             frames = [dict(id=1, method="initialize", params={}),
                       dict(id=2, method="tools/call", params=dict(name="lmemory_status",arguments={}))]
-            rows = subprocess.check_output([sys.executable, client],env=env,text=True,
+            rows = subprocess.check_output(client_cmd,env=env,text=True,
                 input="".join(json.dumps(request)+"\n" for request in frames)).splitlines()
             assert [json.loads(row)["error"]["code"] for row in rows] == [-32002, -32002]
             with hold(live):
@@ -250,5 +297,6 @@ if __name__ == "__main__":
     parser.add_argument("engine", type=Path)
     parser.add_argument("transcript", type=Path)
     parser.add_argument("--legacy", type=Path, help="Old bridge to test with a pre-upgrade engine")
+    parser.add_argument("--native", action="store_true", help="test the standalone Rust supervisor and client")
     args = parser.parse_args()
-    check(args.engine.resolve(), args.transcript.resolve(), args.legacy)
+    check(args.engine.resolve(), args.transcript.resolve(), args.legacy, args.native)

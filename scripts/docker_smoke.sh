@@ -13,16 +13,17 @@ TOKEN=smoke-test-token-0123456789
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$WORK"; }
 trap cleanup EXIT
 cp -R "$ROOT/template" "$WORK/vault"
+chmod -R a+rX "$WORK/vault"
 printf '%s\n' "$TOKEN" > "$WORK/token"
 chmod 644 "$WORK/token"   # 容器里的非 root 用户要能读
 sums() { (cd "$WORK/vault" && find . -type f -exec cksum {} \; | sort); }
 sums > "$WORK/before"
 docker run -d --name "$NAME" -p "127.0.0.1:$PORT:8787" -e LMEMORY_COMPACT=0 \
-  -v "$WORK/vault:/vault:ro" -v "$WORK/token:/run/secrets/lmemory_token:ro" "$IMAGE" >/dev/null
+  -v "$WORK/vault:/vault:ro,Z" -v "$WORK/token:/run/secrets/lmemory_token:ro,Z" "$IMAGE" >/dev/null
 state=starting
 i=0
 while [ $i -lt 60 ]; do
-  state=$(docker inspect -f '{{.State.Health.Status}}' "$NAME")
+  state=$(docker inspect -f '{{if .State.Running}}{{.State.Health.Status}}{{else}}exited{{end}}' "$NAME")
   [ "$state" = healthy ] || [ "$state" = unhealthy ] && break
   sleep 2
   i=$((i + 1))
@@ -45,5 +46,6 @@ docker logs "$NAME" 2>&1 | grep -q '"q_sha256"' || { echo "smoke: no hashed ques
 if docker logs "$NAME" 2>&1 | grep -q 'smoke-test question'; then echo "smoke: the question text reached the log"; exit 1; fi
 sums > "$WORK/after"
 cmp -s "$WORK/before" "$WORK/after" || { echo "smoke: the vault changed"; exit 1; }
-[ "$(docker exec "$NAME" id -u)" != 0 ] || { echo "smoke: runs as root"; exit 1; }
+[ "$(docker inspect -f '{{.Config.User}}' "$NAME")" = '10001:10001' ] || { echo "smoke: unexpected runtime identity"; exit 1; }
+docker exec "$NAME" /usr/local/bin/lmemory mcp --healthcheck
 echo "smoke ok: $IMAGE healthy, token enforced, receipt labelled, question hashed, vault untouched, not root"
