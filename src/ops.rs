@@ -403,6 +403,7 @@ pub struct GuardrailInput<'a> {
     pub category: Option<&'a str>, pub page: Option<&'a str>, pub who: Option<&'a str>,
     pub source: Option<&'a str>, pub source_ref: Option<&'a str>, pub commit_git: bool,
     pub evidence_at: Option<&'a str>, pub evidence_turn: Option<usize>, pub evidence_topic: Option<&'a str>,
+    pub standing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -410,6 +411,7 @@ pub struct GuardrailRecord {
     pub rel: String, pub canon_rel: String, pub title: String, pub scope: String, pub scope_confidence: String,
     pub category: String, pub project: String, pub project_root: String, pub when: String, pub wrong: String,
     pub rule: String, pub occurrences: usize, pub date: String, pub status: String,
+    pub standing: bool, pub source: String,
 }
 
 fn corr_words(text: &str) -> (HashSet<String>, HashSet<String>) {
@@ -1079,10 +1081,13 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
         let same_src = !src_ref.is_empty() && dup_body.contains(src_ref);
         let next_occ = if same_src { occ } else { occ + 1 };
         let real_dup = rel_from_vault(vault, dup_path);
-        if same_src && (ex_when.is_empty() == when_clean.is_empty()) && (ex_wrong.is_empty() == old_clean.is_empty()) {
+        let ex_standing = dup_meta.get("standing").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let add_standing = input.standing && !ex_standing;
+        if same_src && !add_standing && (ex_when.is_empty() == when_clean.is_empty()) && (ex_wrong.is_empty() == old_clean.is_empty()) {
             return Ok(CorrectResult { changed: false, written: real_dup, superseded: Vec::new(), mode: "merged".into(), scope, conflicts: Vec::new(), run: unique_run_id(vault, None), undo: "idempotent same-source rescan".into() });
         }
         let mut fields = vec![("occurrences", next_occ.to_string()), ("updated_at", written_at), ("date", day.clone())];
+        if add_standing { fields.push(("standing", "true".into())); }
         let update_when = !when_clean.is_empty() && (ex_when.is_empty() || (src_tag == "lmemory-correct" && when_clean != ex_when));
         if update_when { fields.push(("when", format!("\"{}\"", when_clean.replace('"', "'")))); }
         if dup_meta.get("scope_confidence").map(String::as_str) == Some("uncertain") && scope_conf != "uncertain" { fields.push(("scope_confidence", scope_conf)); }
@@ -1176,6 +1181,7 @@ pub fn upsert_guardrail(vault: &Path, input: &GuardrailInput<'_>) -> Result<Corr
     if let Some(turn) = input.evidence_turn { fm_fields.push(("evidence_turn", turn.to_string())); }
     if let Some(topic) = input.evidence_topic { fm_fields.push(("evidence_topic", topic.into())); }
     if !when_clean.is_empty() { fm_fields.push(("when", q(&when_clean))); }
+    if input.standing { fm_fields.push(("standing", "true".into())); }
     if scope == "project" {
         if !proj_name.is_empty() { fm_fields.push(("project", q(&proj_name))); }
         if !proj_root.is_empty() { fm_fields.push(("project_root", proj_root.clone())); }
@@ -1330,12 +1336,15 @@ fn guardrail_pages(vault:&Path,scope_filter:&str,project_filter:&str,for_host:bo
         let (project, project_root) = (meta.get("project").cloned().unwrap_or_default(), meta.get("project_root").cloned().unwrap_or_default());
         if !pf.is_empty() && scope == "project" && !project.to_lowercase().contains(&pf) && !project_root.to_lowercase().contains(&pf) { continue; }
         let (when, wrong, rule, occurrences) = extract_guardrail_fields_from_page(&raw);
+        let standing = meta.get("standing").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let source = meta.get("source").cloned().unwrap_or_default();
         out.push(GuardrailRecord {
             rel, canon_rel, title: meta.get("title").cloned().unwrap_or_default(), scope,
             scope_confidence: meta.get("scope_confidence").cloned().unwrap_or_else(|| "explicit".into()),
             category: meta.get("category").cloned().unwrap_or_else(|| "correction".into()),
             project, project_root, when, wrong, rule, occurrences, date: meta.get("date").cloned().unwrap_or_default(),
             status: if st.is_empty() { "active".into() } else { st },
+            standing, source,
         });
     }
     out.sort_by(|a, b| b.occurrences.cmp(&a.occurrences).then_with(|| b.date.cmp(&a.date)).then_with(|| a.rel.cmp(&b.rel)));
@@ -1935,6 +1944,19 @@ fn matching_lessons(vault: &Path, qw: &BTreeMap<String, f64>, allow_fallback: bo
     hits
 }
 
+pub(crate) fn suggest_experience_hint(vault: &Path, text: &str) -> Option<(String, String, String)> {
+    if !experience_digest_on() { return None; }
+    let qw = exp_phrase_words(text);
+    if qw.len() < 2 { return None; }
+    let (_, card, _) = matching_lessons(vault, &qw, false).into_iter().find(|(_, c, _)| {
+        allowed_in_model_prompt(vault, &c.rel)
+            && !(if c.lesson.trim().is_empty() { c.title.trim() } else { c.lesson.trim() }).is_empty()
+    })?;
+    let canon_rel = zones::canon(vault, &card.rel);
+    let msg = if card.lesson.trim().is_empty() { card.title.trim() } else { card.lesson.trim() };
+    Some((canon_rel, card.id, msg.to_string()))
+}
+
 // Optional advice is never a ranked memory hit. No embeddings, model calls or usage writes.
 pub(crate) fn task_hints(con: &rusqlite::Connection, vault: &Path, root: &str, query: &str) -> String {
     if query.chars().take(2001).count() > 2000 { return String::new(); }
@@ -2120,6 +2142,27 @@ fn project_scope_matches(scope: &str, item_root: &str, cur_root: &str) -> bool {
 
 pub fn skills_listing_for_project(vault: &Path, project_root_str: &str) -> Vec<(String, String, String, String)> {
     list_ranked_skills(vault, Some(project_root_str.trim()))
+}
+
+pub(crate) fn active_project_skills_listing(vault: &Path, project_root_str: &str, limit: usize) -> Vec<(String, String)> {
+    let pr = project_root_str.trim();
+    if !skills_on() || pr.is_empty() || limit == 0 { return Vec::new(); }
+    let ordered = rank_skills(load_skills(vault, false), &load_card_usage(vault));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in ordered {
+        if s.status != "active" || s.scope != "project" || !project_scope_matches("project", &s.project_root, pr) {
+            continue;
+        }
+        if !allowed_in_model_prompt(vault, &s.rel) {
+            continue;
+        }
+        if seen.insert(s.id.clone()) {
+            out.push((s.id, s.name));
+            if out.len() >= limit { break; }
+        }
+    }
+    out
 }
 
 // Only current, project-owned skills are eligible for automatic attribution.
@@ -6307,5 +6350,127 @@ mod tests {
             .open(path)
             .and_then(|f| f.set_modified(target))
             .is_ok()
+    }
+
+    #[test]
+    fn guardrail_standing_persists_merges_and_reads_back() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-standing-ops-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(11)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        _env.set("LMEMORY_STATE_DIR", base.join("state"));
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache"));
+        _env.set("LMEMORY_EMBED", "0");
+        _env.set("LMEMORY_NO_CAPTURE", "1");
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+
+        // 1) New guardrail with standing: true persists and reads back.
+        let r1 = upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "每次交付前验证构建产物与回读",
+                when: Some("交付前检查"),
+                scope: Some("global"),
+                source: Some("lmemory-correct"),
+                commit_git: false,
+                standing: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r1.changed);
+        let raw1 = fs::read_to_string(vault.join(&r1.written)).unwrap();
+        assert!(raw1.contains("standing: true"), "raw1={raw1}");
+        let rec1 = list_guardrails(&vault, "", "")
+            .into_iter()
+            .find(|r| r.rel == r1.written)
+            .expect("standing rule should read back");
+        assert!(rec1.standing && rec1.source == "lmemory-correct");
+
+        // 2) Same-source merge adds standing: true without inflating occurrences.
+        let r2_init = upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "核对线上域名证书到期时间",
+                when: Some("检查证书状态时"),
+                scope: Some("global"),
+                source: Some("lmemory-correct"),
+                source_ref: Some("ref-standing-1"),
+                commit_git: false,
+                standing: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r2_init.changed);
+        let r2_add = upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "核对线上域名证书到期时间",
+                when: Some("检查证书状态时"),
+                scope: Some("global"),
+                source: Some("lmemory-correct"),
+                source_ref: Some("ref-standing-1"),
+                commit_git: false,
+                standing: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r2_add.changed && r2_add.mode == "merged", "r2_add={r2_add:?}");
+        let raw2 = fs::read_to_string(vault.join(&r2_add.written)).unwrap();
+        assert!(raw2.contains("standing: true"), "raw2={raw2}");
+        let rec2 = list_guardrails(&vault, "", "")
+            .into_iter()
+            .find(|r| r.rel == r2_add.written)
+            .expect("merged rule should read back");
+        assert!(rec2.standing && rec2.occurrences == 1, "rec2={rec2:?}");
+
+        // 3) Same-source merge when standing is already true is idempotent.
+        let r2_idem = upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "核对线上域名证书到期时间",
+                when: Some("检查证书状态时"),
+                scope: Some("global"),
+                source: Some("lmemory-correct"),
+                source_ref: Some("ref-standing-1"),
+                commit_git: false,
+                standing: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!r2_idem.changed && r2_idem.mode == "merged", "r2_idem={r2_idem:?}");
+
+        // 4) Different-source merge with standing: false preserves existing standing: true.
+        let r2_diff = upsert_guardrail(
+            &vault,
+            &GuardrailInput {
+                new_text: "核对线上域名证书到期时间",
+                when: Some("检查证书状态时"),
+                scope: Some("global"),
+                source: Some("lmemory-correct"),
+                source_ref: Some("ref-standing-2"),
+                commit_git: false,
+                standing: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r2_diff.changed, "r2_diff={r2_diff:?}");
+        let rec2_after = list_guardrails(&vault, "", "")
+            .into_iter()
+            .find(|r| r.rel == r2_diff.written)
+            .expect("diff-source merged rule should read back");
+        assert!(rec2_after.standing && rec2_after.occurrences == 2, "rec2_after={rec2_after:?}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

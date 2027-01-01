@@ -26,6 +26,9 @@ use walkdir::WalkDir;
 
 const DAYS_WINDOW: i64 = 30;
 const MAX_LINES: usize = 8;
+const START_PROJECT_QUOTA: usize = 5;
+const START_GLOBAL_QUOTA: usize = 3;
+const COMPACT_SKILLS_MAX_CHARS: usize = 400;
 const COMPACT_START_MAX: usize = 400;
 const DECISIONS_MAX_CHARS: usize = 1600;
 const START_MAX_CHARS: usize = 9400;
@@ -35,6 +38,7 @@ const INDEX_MAX_CHARS: usize = 5400;
 const INDEX_MIN_CHARS: usize = 800;
 const PER_PROMPT: usize = 2;
 const PER_SESSION: usize = 10;
+const PER_SESSION_GUARDRAIL: usize = 20;
 const PROSE_MAX: usize = 2000;
 const HOW_MAX: usize = 160;
 const SENTENCE_MAX: usize = 200;
@@ -63,6 +67,71 @@ static WIKILINK_CAPTURE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[\[([^\]|#]
 static AGY_META_OUTER_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>").unwrap());
 static KILL_CMD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(?:killall|pkill)\b").unwrap());
 static DESTRUCTIVE_CMD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b(?:mv|rm|rmdir|unlink|rename|trash)\b").unwrap());
+static WORKFLOW_WHEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:每次.{0,16}(?:修复.{0,6}bug|开发.{0,6}功能|新需求|验证交付|交付|发版|本地启动|本地重启)|所有任务|修复.{0,8}bug|修.{0,4}bug|新需求|开发.{0,8}功能|验证交付|交付时|交付前|本地启动|本地重启|发版前|(?:代码|git)\s*提交前|提交代码前|every fix|every bug|every feature|after fixing|before delivery|every delivery|on local start|all tasks)").unwrap());
+static WORKFLOW_INTENT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:修复|修一下|新增|开发|实现|优化|重构|打包|安装|验收|交付|\bbug\b|\bfix(?:ed|ing)?\b|\bfeature\b|\bimplement\b|\brefactor\b|\bdeliver\b|\bpack\b|\binstall\b)").unwrap());
+
+fn is_workflow_standing_when(when: &str) -> bool {
+    let w = when.trim();
+    !w.is_empty() && WORKFLOW_WHEN_RE.is_match(w)
+}
+
+fn normalize_spec_ident(tok: &str) -> Option<String> {
+    normalize_spec_ident_ex(tok, true)
+}
+
+fn normalize_spec_ident_ex(tok: &str, allow_all_caps: bool) -> Option<String> {
+    let t = tok.trim_matches(|c: char| matches!(c, '-' | '_' | '.' | ':'));
+    if t.len() < 3 || t.bytes().all(|b| b.is_ascii_digit()) || is_date_like_token(t) {
+        return None;
+    }
+    if !t.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let tl = t.to_ascii_lowercase();
+    if matches!(
+        tl.as_str(),
+        "api" | "sql" | "cli" | "json" | "http" | "https" | "git" | "ssh" | "url" | "uri"
+            | "mcp" | "ipc" | "dom" | "css" | "html" | "xml" | "utf" | "eof" | "pid" | "cpu"
+            | "ram" | "ttl" | "sdk" | "ide" | "env" | "cwd" | "dir" | "fix" | "bug" | "new"
+            | "run" | "use" | "src" | "doc" | "log" | "tmp" | "app"
+            | "get" | "post" | "put" | "patch" | "delete" | "head" | "options"
+            | "select" | "insert" | "update" | "from" | "where" | "join" | "into"
+            | "drop" | "alter" | "create" | "table" | "index" | "order" | "group" | "limit" | "set"
+            | "and" | "not" | "for" | "all" | "any" | "the" | "with" | "add" | "end" | "out"
+            | "old" | "yes" | "off" | "max" | "min" | "null" | "true" | "false" | "none"
+            | "test" | "todo" | "fixme" | "note" | "info" | "warn" | "warning" | "err" | "error"
+            | "debug" | "trace" | "fatal" | "pass" | "fail" | "readme" | "docs" | "main"
+            | "dev" | "prod" | "host" | "port" | "user" | "name" | "key" | "data" | "file"
+            | "path" | "list" | "type" | "code" | "text" | "time" | "date" | "size" | "only"
+            | "must" | "never" | "always" | "skip" | "stop" | "start" | "check" | "build"
+            | "deploy" | "push" | "pull" | "merge" | "diff" | "commit" | "status" | "reset"
+            | "clean" | "cache" | "state" | "config" | "init" | "help" | "sync" | "lock"
+            | "wait" | "mock" | "spec" | "plan" | "rule" | "skill" | "hook" | "tool" | "task"
+            | "step" | "mode" | "flag" | "live" | "auto" | "full"
+    ) {
+        return None;
+    }
+    let has_upper_after_0 = t.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+    let has_lower = t.bytes().any(|b| b.is_ascii_lowercase());
+    let all_caps = t.bytes().all(|b| !b.is_ascii_lowercase());
+    let structural = t.contains('-')
+        || t.contains('_')
+        || t.contains(':')
+        || t.bytes().any(|b| b.is_ascii_digit())
+        || (has_upper_after_0 && has_lower);
+    let ok = structural || (allow_all_caps && all_caps && t.len() <= 5);
+    ok.then_some(tl)
+}
+
+fn guardrail_standing_tier(meta: &BTreeMap<String, String>, when: &str) -> u8 {
+    if meta.get("standing").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) || when.trim().is_empty() {
+        return 3;
+    }
+    if is_workflow_standing_when(when) {
+        return 2;
+    }
+    0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecollectHit {
@@ -170,10 +239,19 @@ fn query_active_guardrails(vault: &Path, root: &str, standing_only: bool) -> Vec
     if index::refresh_with_embed(vault, &mut con, false, false).is_err() { return Vec::new(); }
     let today = crate::ops::effective_today().to_string();
     let ctx = recall::RecallProjectCtx::from_arg(root);
-    let Ok(mut stmt) = con.prepare("SELECT scope, project_root, entity, value, rel, occurrences FROM memory_facts WHERE fact_kind = 'guardrail' AND status = 'active' ORDER BY CASE WHEN scope = 'project' THEN 0 ELSE 1 END ASC, occurrences DESC, day DESC, fact_id DESC") else { return Vec::new(); };
-    let (mut seen, mut out) = (HashSet::new(), Vec::new());
-    if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5).unwrap_or(1).max(1) as usize))) {
-        for (sc, pr, ent, val, rel, occ) in rows.flatten() {
+    let Ok(mut stmt) = con.prepare("SELECT scope, project_root, entity, value, rel, occurrences, day, fact_id FROM memory_facts WHERE fact_kind = 'guardrail' AND status = 'active'") else { return Vec::new(); };
+    let (mut proj_cands, mut glob_cands) = (Vec::new(), Vec::new());
+    if let Ok(rows) = stmt.query_map([], |r| Ok((
+        r.get::<_, String>(0)?,
+        r.get::<_, String>(1)?,
+        r.get::<_, String>(2)?,
+        r.get::<_, String>(3)?,
+        r.get::<_, String>(4)?,
+        r.get::<_, i64>(5).unwrap_or(1).max(1) as usize,
+        r.get::<_, String>(6).unwrap_or_default(),
+        r.get::<_, i64>(7).unwrap_or(0),
+    ))) {
+        for (sc, pr, ent, val, rel, occ, day, fid) in rows.flatten() {
             let vs = val.split_whitespace().collect::<Vec<_>>().join(" ");
             if vs.is_empty() || (sc != "global" && !ctx.as_ref().is_some_and(|c| c.matches_rule(&ent, &pr))) { continue; }
             let Ok(path) = zones::normalize_inside_vault(vault, &rel) else { continue; };
@@ -181,18 +259,35 @@ fn query_active_guardrails(vault: &Path, root: &str, standing_only: bool) -> Vec
             let meta = split_frontmatter(&raw).0;
             let canon = zones::canon(vault, &rel);
             if meta.get("type").is_none_or(|t| t != "guardrail")
-                || import::privacy::hidden_page(vault,&meta,&raw) || !prompt_meta_visible(&canon, &meta, &today, ctx.as_ref()) { continue; }
+                || import::privacy::hidden_page(vault, &meta, &raw)
+                || !prompt_meta_visible(&canon, &meta, &today, ctx.as_ref()) { continue; }
             let facts = crate::markdown::extract_facts_from_page(&rel, &canon, &meta, &raw, "rule", "active");
             if !facts.iter().any(|f| f.scope == sc && f.project_root == pr && f.entity == ent && f.value == val) { continue; }
             let when = crate::ops::extract_guardrail_fields_from_page(&raw).0;
-            if standing_only && !when.trim().is_empty() { continue; }
-            if seen.insert(vs.trim_end_matches(&[' ', '。', '.', '；', ';'][..]).to_lowercase()) {
-                out.push((sc, when, vs, canon, occ));
-                if out.len() >= MAX_LINES { break; }
-            }
+            let tier = guardrail_standing_tier(&meta, &when);
+            if standing_only && tier == 0 { continue; }
+            let is_explicit = meta.get("source").map(String::as_str) == Some("lmemory-correct");
+            let eff_day = meta.get("date").cloned().filter(|d| !d.trim().is_empty()).unwrap_or(day);
+            let tier_group = if tier >= 2 { 2u8 } else { tier };
+            let item = ((tier_group, is_explicit, occ, eff_day, fid), (sc.clone(), when, vs, canon, occ));
+            if sc == "global" { glob_cands.push(item); } else { proj_cands.push(item); }
         }
     }
-    out
+    let sort_fn = |a: &((u8, bool, usize, String, i64), _), b: &((u8, bool, usize, String, i64), _)| b.0.cmp(&a.0);
+    proj_cands.sort_by(sort_fn);
+    glob_cands.sort_by(sort_fn);
+    let norm_key = |vs: &str| vs.trim_end_matches(&[' ', '。', '.', '；', ';'][..]).to_lowercase();
+    let mut seen = HashSet::new();
+    proj_cands.retain(|(_, (_, _, vs, _, _))| seen.insert(norm_key(vs)));
+    glob_cands.retain(|(_, (_, _, vs, _, _))| seen.insert(norm_key(vs)));
+    let mut take_p = proj_cands.len().min(START_PROJECT_QUOTA);
+    let mut take_g = glob_cands.len().min(START_GLOBAL_QUOTA);
+    while take_p + take_g < MAX_LINES {
+        if take_p < proj_cands.len() { take_p += 1; }
+        else if take_g < glob_cands.len() { take_g += 1; }
+        else { break; }
+    }
+    proj_cands.into_iter().take(take_p).chain(glob_cands.into_iter().take(take_g)).map(|(_, row)| row).collect()
 }
 
 fn pack_lines_within(rows: Vec<String>, head: &str, tail: &str, max_budget: usize, trunc_single_min: usize) -> String {
@@ -404,6 +499,27 @@ fn hook_start(vault: &Path, cwd: &str, mode: &str, agent: &str, sid: &str) -> St
     render_start(vault, cwd, mode, track.then(|| format!("{agent}:{sid}")).as_deref(), can_stamp)
 }
 
+fn format_compact_project_skills(vault: &Path, root: &str, max_chars: usize) -> String {
+    if root.is_empty() || !crate::ops::skills_on() { return String::new(); }
+    let items = crate::ops::active_project_skills_listing(vault, root, 5);
+    if items.is_empty() { return String::new(); }
+    let en = zones::lang(vault) == "en" || items.iter().filter(|(_, n)| !has_cjk(n)).count() * 2 > items.len();
+    let head = if en {
+        "Lmemory project skills (use lmemory_skill with id and cwd):"
+    } else {
+        "Lmemory 项目技能（需要时用 lmemory_skill 传 id 与 cwd 读取）："
+    };
+    let (mut lines, mut used) = (vec![head.to_string()], head.chars().count());
+    for (id, name) in items {
+        let row = redact(&if en { format!("- [{id}] {name}") } else { format!("- 〔{id}〕{name}") });
+        let need = row.chars().count() + 1;
+        if used + need > max_chars { break; }
+        used += need;
+        lines.push(row);
+    }
+    if lines.len() <= 1 { String::new() } else { lines.join("\n") }
+}
+
 fn render_start(vault: &Path, cwd: &str, mode: &str, session: Option<&str>, allow_daily_stamp: bool) -> String {
     if !vault.is_dir() { return String::new(); }
     let raw_root = if cwd.trim().is_empty() { String::new() } else { project_root(cwd) };
@@ -423,31 +539,34 @@ fn render_start(vault: &Path, cwd: &str, mode: &str, session: Option<&str>, allo
     let g_en = zones::lang(vault) == "en" || (!guardrails.is_empty() && !guardrails.iter().any(|(_, w, v, _, _)| has_cjk(v) || has_cjk(w)));
     let repo_n = Path::new(&root).file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("repo");
     let guardrails_part = if guardrails.is_empty() { String::new() } else {
-        let has_when = guardrails.iter().take(6).any(|(_, w, _, _, _)| !w.trim().is_empty());
+        let has_when = guardrails.iter().take(MAX_LINES).any(|(_, w, _, _, _)| !w.trim().is_empty());
         let h = match (g_en, has_when) {
             (true, true) => format!("Lmemory active guardrails ({repo_n} + global; rules marked \"(only when: ...)\" apply only in that scenario, not to other explicitly authorized tasks):"),
             (true, false) => format!("Lmemory active guardrails (anti-mistake rules for {repo_n} + global; follow strictly):"),
             (false, true) => format!("Lmemory 生效防错规则（{repo_n} + 通用；标「仅在：…」的仅在该场景生效，勿外推到其他明确授权任务）："),
             (false, false) => format!("Lmemory 生效防错规则（{repo_n} + 通用；必须严格遵守）："),
         };
-        let rows: Vec<String> = guardrails.iter().take(6).map(|(sc, when, val, _, occ)| {
+        let rows: Vec<String> = guardrails.iter().take(MAX_LINES).map(|(sc, when, val, _, occ)| {
             let tg = match (g_en, sc.as_str()) { (true, "global") => "[global]", (true, _) => "[project]", (false, "global") => "[通用]", (false, _) => "[项目]" };
             format!("- {tg}{} {}", if *occ > 1 { format!(" (x{occ})") } else { String::new() }, redact(&crate::ops::format_guardrail_with_when(val, when, g_en)))
         }).collect();
         format!("{h}\n{}", rows.join("\n"))
     };
-    // SessionStart has no task. Keep the exact rule block, and defer optional context to local MCP.
+    // SessionStart has no task. Keep the exact rule block + compact project skills, and defer optional context to local MCP.
     if focused_start(mode) {
+        let proj_skills = format_compact_project_skills(vault, &root, COMPACT_SKILLS_MAX_CHARS);
         let tip = if g_en {
             "lmemory_ask: project + correction for rules and task hints, search for history. Verify sources. No hit means unknown."
         } else {
             "lmemory_ask 用 project 和 correction 查规则与相关提示，search 查历史。核对原文，无命中不猜。"
         };
-        if guardrails_part.is_empty() {
+        let mut secs: Vec<String> = [guardrails_part, proj_skills].into_iter().filter(|s| !s.is_empty()).collect();
+        if secs.is_empty() {
             let base = if consented() || (standing_index_enabled() && has_own_alias_table(vault)) { tip.into() } else { String::new() };
             return append_health_alert(base, &alert);
         }
-        return append_health_alert(format!("{guardrails_part}\n{tip}"), &alert);
+        secs.push(tip.into());
+        return append_health_alert(secs.join("\n"), &alert);
     }
     let facts = if consented() && !root.is_empty() { query_active_facts(vault, &root, false) } else { Vec::new() };
     let dec_part = if facts.is_empty() { String::new() } else {
@@ -874,15 +993,39 @@ fn recollect_hits_with_project_mode(vault: &Path, text: &str, routes_filter: Opt
             | "update" | "task"
     );
     let ptoks: HashSet<String> = crate::tokenize::tokens(&said).into_iter().filter(|t| t.chars().count() >= 2).collect();
-    let guardrail_when_matches = |when: &str| -> bool {
+    let proj_name_low = project_ctx
+        .and_then(|c| Path::new(&c.project_root).file_name())
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    let raw_spec_idents: HashSet<String> = said
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
+        .filter_map(normalize_spec_ident)
+        .collect();
+    let has_wf_intent = WORKFLOW_INTENT_RE.is_match(&said);
+    let guardrail_when_matches = |when: &str, same_project: bool| -> bool {
         if when.trim().is_empty() { return true; }
+        if is_workflow_standing_when(when) && has_wf_intent {
+            return true;
+        }
         let variants: Vec<&str> = when.split(['|', '｜']).map(str::trim).filter(|s| !s.is_empty()).collect();
         if variants.is_empty() { return true; }
         variants.into_iter().any(|var| {
             let wtoks: HashSet<String> = crate::tokenize::tokens(var).into_iter().filter(|t| t.chars().count() >= 2).collect();
-            let specific: HashSet<_> = wtoks.iter().filter(|t| !is_generic_when(t)).cloned().collect();
+            let specific: HashSet<_> = wtoks
+                .iter()
+                .filter(|t| !is_generic_when(t) && !(same_project && !proj_name_low.is_empty() && t.as_str() == proj_name_low))
+                .cloned()
+                .collect();
             let gate = if specific.is_empty() { &wtoks } else { &specific };
             if gate.is_empty() { return true; }
+            let var_idents_hit = var
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
+                .filter_map(normalize_spec_ident)
+                .any(|tl| !(same_project && !proj_name_low.is_empty() && tl == proj_name_low) && raw_spec_idents.contains(&tl));
+            if var_idents_hit {
+                return true;
+            }
             let need = gate.len().min(2);
             ptoks.intersection(gate).count() >= need
         })
@@ -905,8 +1048,9 @@ fn recollect_hits_with_project_mode(vault: &Path, text: &str, routes_filter: Opt
                             || (res.confidence == "medium" && res.margin >= 6.0 && res.strong >= LOG_RECALL_MIN_STRONG);
                         if dtype == "guardrail" {
                             let (g_when, _, g_rule, _) = crate::ops::extract_guardrail_fields_from_page(&cur_raw);
-                            if guardrail_when_matches(&g_when) {
-                                let g_scope = crate::markdown::page_scope(&zones::canon(vault, &cur), &cur_meta);
+                            let g_scope = crate::markdown::page_scope(&zones::canon(vault, &cur), &cur_meta);
+                            let same_proj = g_scope != "global" && project_ctx.is_some_and(|c| c.matches_rule(cur_meta.get("project").map_or("", String::as_str), cur_meta.get("project_root").map_or("", String::as_str)));
+                            if guardrail_when_matches(&g_when, same_proj) {
                                 let en = zones::lang(vault) == "en" && !has_cjk(&g_rule) && !has_cjk(&g_when);
                                 let st = match (en, g_scope.as_str()) {
                                     (true, "global") => "[global]",
@@ -951,13 +1095,32 @@ fn recollect_hits_with_project_mode(vault: &Path, text: &str, routes_filter: Opt
         }
     }
 
-    if !ptoks.is_empty() {
+    if !ptoks.is_empty() || has_wf_intent {
         let mut gcands: Vec<(usize, crate::ops::GuardrailRecord)> = crate::ops::list_guardrails(vault, "", "").into_iter().filter_map(|g| {
-            if seen_p.contains(&g.rel) || !guardrail_ok(&g.rel) || !guardrail_when_matches(&g.when) { return None; }
+            if seen_p.contains(&g.rel) || !guardrail_ok(&g.rel) { return None; }
+            let same_proj = g.scope != "global" && project_ctx.is_some_and(|c| c.matches_rule(&g.project, &g.project_root));
+            if !guardrail_when_matches(&g.when, same_proj) { return None; }
             let htoks: HashSet<String> = crate::tokenize::tokens(&format!("{} {} {}", g.when, g.wrong, g.rule)).into_iter().filter(|t| t.chars().count() >= 2).collect();
             let hits: Vec<_> = ptoks.intersection(&htoks).collect();
             let strong = hits.iter().filter(|t| !(t.is_ascii() && t.len() < 4)).count();
-            (hits.len() >= 2 && strong >= 1).then_some((hits.len() * 10 + strong * 5 + g.occurrences, g))
+            let wf_match = same_proj && is_workflow_standing_when(&g.when) && has_wf_intent;
+            let ident_match = if !g.when.trim().is_empty() {
+                g.when
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
+                    .filter_map(normalize_spec_ident)
+                    .any(|tl| !(same_proj && !proj_name_low.is_empty() && tl == proj_name_low) && raw_spec_idents.contains(&tl))
+            } else {
+                format!("{} {}", g.wrong, g.rule)
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
+                    .filter_map(|tok| normalize_spec_ident_ex(tok, false))
+                    .any(|tl| !(same_proj && !proj_name_low.is_empty() && tl == proj_name_low) && raw_spec_idents.contains(&tl))
+            };
+            if wf_match || ident_match || (hits.len() >= 2 && strong >= 1) {
+                let bonus = if wf_match { 25 } else { 0 } + if ident_match { 20 } else { 0 } + if g.source == "lmemory-correct" { 10 } else { 0 };
+                Some((hits.len() * 10 + strong * 5 + g.occurrences + bonus, g))
+            } else {
+                None
+            }
         }).collect();
         gcands.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, g) in gcands.into_iter().take(2) {
@@ -984,12 +1147,19 @@ fn safe_session_key(agent: &str, session_id: &str) -> String {
     format!("{agent}-{session_id}").chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' }).take(120).collect()
 }
 #[derive(Serialize, Deserialize, Default)]
-struct SessionRecalledState { #[serde(default)] given: BTreeMap<String, String>, #[serde(default)] n: usize }
+struct SessionRecalledState {
+    #[serde(default)]
+    given: BTreeMap<String, String>,
+    #[serde(default)]
+    n: usize,
+    #[serde(default)]
+    gn: usize,
+}
 
 fn reset_session_recalled(vault: &Path, agent: &str, sid: &str) {
     if sid.is_empty() { return; }
     let sf = crate::config::vault_state_dir(vault).join("recalled").join(format!("{}.json", safe_session_key(agent, sid)));
-    if sf.exists() { let _ = atomic_write(&sf, br#"{"given":{},"n":0}"#); }
+    if sf.exists() { let _ = atomic_write(&sf, br#"{"given":{},"n":0,"gn":0}"#); }
 }
 
 pub(crate) fn opt_out_path(agent: &str, sid: &str) -> Result<PathBuf, String> {
@@ -1074,16 +1244,23 @@ fn recollect_prompt_inner(vault: &Path, text: &str, agent: &str, session_id: &st
         let pctx = recall::RecallProjectCtx::from_arg(cwd);
         recollect_hits_with_project_mode(vault, text, None, pctx.as_ref(), false)
     });
-    if !quiet && !hits.is_empty() && !session_id.is_empty() {
-        let sf = crate::config::vault_state_dir(vault).join("recalled").join(format!("{}.json", safe_session_key(agent, session_id)));
-        let mut st: SessionRecalledState = fs::read_to_string(&sf).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let sf = (!quiet && !session_id.is_empty()).then(|| crate::config::vault_state_dir(vault).join("recalled").join(format!("{}.json", safe_session_key(agent, session_id))));
+    let mut st: SessionRecalledState = sf.as_ref().and_then(|p| fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut state_dirty = false;
+    if sf.is_some() && !hits.is_empty() {
         let mut kept = Vec::new();
         for h in hits {
             let mut sha = Sha1::new(); sha.update(serde_json::to_string(&(&h.how, &h.notes)).unwrap_or_default().as_bytes());
             let kh = hex::encode(sha.finalize())[..12].to_string();
-            if st.given.get(&h.rel) != Some(&kh) && st.n < PER_SESSION { st.given.insert(h.rel.clone(), kh); st.n += 1; kept.push(h); }
+            let is_guard = h.route == "guardrail";
+            let under_cap = if is_guard { st.gn < PER_SESSION_GUARDRAIL } else { st.n < PER_SESSION };
+            if st.given.get(&h.rel) != Some(&kh) && under_cap {
+                st.given.insert(h.rel.clone(), kh);
+                if is_guard { st.gn += 1; } else { st.n += 1; }
+                state_dirty = true;
+                kept.push(h);
+            }
         }
-        if !kept.is_empty() { if let Ok(js) = serde_json::to_string(&st) { let _ = atomic_write(&sf, js.as_bytes()); } }
         hits = kept;
     }
     if !skip_side_effects && !hits.is_empty() && !import::capture_disabled_by_env() && !crate::config::no_query_log() {
@@ -1109,6 +1286,30 @@ fn recollect_prompt_inner(vault: &Path, text: &str, agent: &str, session_id: &st
         } else {
             "\nFor history use lmemory_ask(query=user words, project=absolute project path, route=\"search\"). File names are citations only. Plans do not prove completion."
         });
+    }
+    if !quiet && !skip_side_effects && crate::ops::experience_digest_on() && hits.len() < PER_PROMPT {
+        if let Some((canon_rel, cid, lesson)) = crate::ops::suggest_experience_hint(vault, text) {
+            let mut sha = Sha1::new(); sha.update(lesson.as_bytes());
+            let kh = hex::encode(sha.finalize())[..12].to_string();
+            let exp_key = format!("exp:{canon_rel}");
+            if st.given.get(&exp_key) != Some(&kh) {
+                let line = if has_cjk(&lesson) {
+                    format!("经验提示（别的任务里的经验，处境相同时可参考）：{}〔{cid}〕", trunc_chars(&redact(&lesson), HOW_MAX))
+                } else {
+                    format!("Experience tip (lesson from another task, if situation matches): {} [{cid}]", trunc_chars(&redact(&lesson), HOW_MAX))
+                };
+                if rendered.is_empty() { rendered = line; } else { rendered.push('\n'); rendered.push_str(&line); }
+                if sf.is_some() {
+                    st.given.insert(exp_key, kh);
+                    state_dirty = true;
+                }
+            }
+        }
+    }
+    if state_dirty {
+        if let Some(ref sf_path) = sf {
+            if let Ok(js) = serde_json::to_string(&st) { let _ = atomic_write(sf_path, js.as_bytes()); }
+        }
     }
     if !quiet && !skip_side_effects && Path::new(cwd).is_absolute() {
         if let Some(s)=crate::ops::reflect::suggest(vault,&project_root(cwd),text) {rendered.push_str(&format!("\n{s}"));}
@@ -2936,6 +3137,234 @@ project: "space-apps"
         _env.set("LMEMORY_HEALTH_HINT", "0");
         let muted = render_start(&vault, &lm_repo.to_string_lossy(), "focused", None, false);
         assert_eq!(muted, healthy_out);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quota_5p3g_workflow_recall_compact_skills_and_per_session_guardrail_cap() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-quota-cap-{}", Utc::now().timestamp_nanos_opt().unwrap_or(7)));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let state = base.join("state");
+        let repo = base.join("swarmbot");
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/项目/swarmbot")).unwrap();
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/通用")).unwrap();
+        fs::create_dir_all(vault.join("02 经验与方法/技能")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache"));
+        _env.set("LMEMORY_EMBED", "0");
+        _env.set("LMEMORY_NO_CAPTURE", "1");
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+        _env.set("LMEMORY_EXPERIENCE", "1");
+        _env.set("LMEMORY_SKILLS", "1");
+        let repo_s = crate::config::project_root(&repo.to_string_lossy());
+
+        // 7 unconditional project rules (old) + 1 newer explicit workflow rule (lmemory-correct)
+        for i in 1..=7 {
+            fs::write(
+                vault.join(format!("02 经验与方法/防错规则/项目/swarmbot/2026-12-1{i}｜旧项目规则{i}.md")),
+                format!("---\ntitle: 旧项目规则{i}\ntype: guardrail\nstatus: active\nscope: project\nproject: swarmbot\nproject_root: {repo_s}\ndate: 2026-12-1{i}\nsource: lmemory-distill\noccurrences: 1\n---\n\n- 正确规则：旧项目约束编号{i}。\n"),
+            ).unwrap();
+        }
+        fs::write(
+            vault.join("02 经验与方法/防错规则/项目/swarmbot/2027-01-01｜自动打包安装.md"),
+            format!("---\ntitle: 自动打包安装\ntype: guardrail\nstatus: active\nscope: project\nproject: swarmbot\nproject_root: {repo_s}\ndate: 2027-01-01\nsource: lmemory-correct\nwhen: \"每次在 swarmbot 项目修复 bug 或开发新需求功能并完成本地验证交付时\"\noccurrences: 1\n---\n\n- 触发场景：每次在 swarmbot 项目修复 bug 或开发新需求功能并完成本地验证交付时\n- 正确规则：自动执行 bun run swarm:install 打包安装并启动新版验证。\n"),
+        ).unwrap();
+        // 4 unconditional global rules + 1 narrow global rule (must stay excluded in focused start)
+        for i in 1..=4 {
+            fs::write(
+                vault.join(format!("02 经验与方法/防错规则/通用/2026-12-2{i}｜通用规则{i}.md")),
+                format!("---\ntitle: 通用规则{i}\ntype: guardrail\nstatus: active\nscope: global\ndate: 2026-12-2{i}\nsource: lmemory-distill\noccurrences: 1\n---\n\n- 正确规则：通用约束编号{i}。\n"),
+            ).unwrap();
+        }
+        fs::write(
+            vault.join("02 经验与方法/防错规则/通用/2026-12-30｜窄场景DBeaver.md"),
+            "---\ntitle: 窄场景DBeaver\ntype: guardrail\nstatus: active\nscope: global\nwhen: \"执行线上 DBeaver 写入时\"\nsource: lmemory-distill\n---\n\n- 触发场景：执行线上 DBeaver 写入时\n- 正确规则：写完后必须恢复只读连接。\n",
+        ).unwrap();
+        // 6 active project skills + 1 draft + 1 global active skill
+        for i in 1..=6 {
+            fs::write(
+                vault.join(format!("02 经验与方法/技能/sk-p{i}.md")),
+                format!("---\ntitle: 技能｜项目技能{i}\ntype: lmemory-skill\nstatus: active\nscope: project\nproject: swarmbot\nproject_root: {repo_s}\nskill_id: SP{i}\nmanaged: auto\nversion: 1\nuse_when: 验收项目技能{i}\n---\n\n步骤 {i}\n"),
+            ).unwrap();
+        }
+        fs::write(
+            vault.join("02 经验与方法/技能/sk-draft.md"),
+            format!("---\ntitle: 技能｜草稿技能\ntype: lmemory-skill\nstatus: draft\nscope: project\nproject: swarmbot\nproject_root: {repo_s}\nskill_id: SD1\nmanaged: auto\nversion: 1\n---\n\n草稿\n"),
+        ).unwrap();
+        fs::write(
+            vault.join("02 经验与方法/技能/sk-glob.md"),
+            "---\ntitle: 技能｜全局技能X\ntype: lmemory-skill\nstatus: active\nscope: global\nskill_id: SG1\nversion: 1\n---\n\n全局\n",
+        ).unwrap();
+
+        let started = render_start(&vault, &repo_s, "focused", None, false);
+        assert!(started.contains("bun run swarm:install"), "workflow rule missing: {started}");
+        let p_cnt = started.matches("- [项目]").count();
+        let g_cnt = started.matches("- [通用]").count();
+        assert_eq!((p_cnt, g_cnt), (5, 3), "expected 5+3 split, got ({p_cnt},{g_cnt}):\n{started}");
+        assert!(!started.contains("窄场景DBeaver") && !started.contains("恢复只读连接"), "narrow global leaked: {started}");
+        assert!(started.contains("Lmemory 项目技能"), "compact project skills missing: {started}");
+        assert!(!started.contains("SD1") && !started.contains("SG1"), "draft/global skill leaked: {started}");
+        let sk_block = started.lines().filter(|l| l.starts_with("- 〔SP")).count();
+        assert_eq!(sk_block, 5, "expected top 5 project skills: {started}");
+
+        // Backfill test: when global has 0 rules, project fills all 8 slots.
+        let _ = fs::remove_dir_all(vault.join("02 经验与方法/防错规则/通用"));
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/通用")).unwrap();
+        let bf_started = render_start(&vault, &repo_s, "focused", None, false);
+        assert_eq!(bf_started.matches("- [项目]").count(), 8, "expected backfill to 8: {bf_started}");
+
+        // Re-add narrow DBeaver rule for PreInvocation ident test.
+        fs::write(
+            vault.join("02 经验与方法/防错规则/通用/2026-12-30｜窄场景DBeaver.md"),
+            "---\ntitle: 窄场景DBeaver\ntype: guardrail\nstatus: active\nscope: global\nwhen: \"执行线上 DBeaver 写入时\"\nsource: lmemory-distill\n---\n\n- 触发场景：执行线上 DBeaver 写入时\n- 正确规则：写完后必须恢复只读连接。\n",
+        ).unwrap();
+        let pctx = recall::RecallProjectCtx::from_arg(&repo_s);
+        let wf_hits = recollect_hits_with_project_mode(&vault, "修复 Antigravity 健康检测超时与 Fetching available models... 误显问题", None, pctx.as_ref(), false);
+        assert!(wf_hits.iter().any(|h| h.how.contains("swarm:install")), "workflow rule missed in prompt recall: {wf_hits:?}");
+        let id_hits = recollect_hits_with_project_mode(&vault, "帮我看看 DBeaver.", None, pctx.as_ref(), false);
+        assert!(id_hits.iter().any(|h| h.how.contains("恢复只读连接")), "ASCII ident hit with trailing period missed: {id_hits:?}");
+        assert!(!is_workflow_standing_when("每次执行线上 DBeaver 写入时"), "narrow 每次 leaked into workflow");
+        assert!(!WORKFLOW_INTENT_RE.is_match("帮我改一下按钮颜色"), "generic 改一下 leaked into workflow intent");
+        assert_eq!(normalize_spec_ident("API"), None);
+        assert_eq!(normalize_spec_ident("fix:"), None);
+        assert_eq!(normalize_spec_ident("DBeaver."), Some("dbeaver".into()));
+        // Narrow lmemory-correct project rule must NOT bypass standing_only.
+        let mut mc = BTreeMap::new();
+        mc.insert("source".into(), "lmemory-correct".into());
+        mc.insert("scope".into(), "project".into());
+        assert_eq!(guardrail_standing_tier(&mc, "执行线上 DBeaver 写入时"), 0);
+        let unrelated = recollect_hits_with_project_mode(&vault, "今天天气不错喝杯咖啡", None, pctx.as_ref(), false);
+        assert!(unrelated.is_empty(), "unrelated prompt false-triggered: {unrelated:?}");
+
+        // PER_SESSION=10 on normal recalls must NOT silence new guardrails (guardrail cap=20).
+        let sid = "s-cap-test";
+        let sf = crate::config::vault_state_dir(&vault).join("recalled").join(format!("{}.json", safe_session_key("antigravity", sid)));
+        fs::create_dir_all(sf.parent().unwrap()).unwrap();
+        fs::write(&sf, r#"{"given":{},"n":10,"gn":0}"#).unwrap();
+        let out_first = recollect_prompt_inner(&vault, "修复 Antigravity 健康检测超时问题", "antigravity", sid, &repo_s, false, false);
+        assert!(out_first.contains("swarm:install"), "n=10 silenced guardrail: {out_first}");
+        let out_dup = recollect_prompt_inner(&vault, "修复 Antigravity 健康检测超时问题", "antigravity", sid, &repo_s, false, false);
+        assert!(!out_dup.contains("swarm:install"), "duplicate guardrail was not deduped: {out_dup}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn guardrail_dedup_priority_spec_ident_and_workflow_tightening() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-cap-fix-{}", Utc::now().timestamp_nanos_opt().unwrap_or(13)));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let state = base.join("state");
+        let repo = base.join("demo");
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/项目/demo")).unwrap();
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/通用")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache"));
+        _env.set("LMEMORY_EMBED", "0");
+        _env.set("LMEMORY_NO_CAPTURE", "1");
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+        let repo_s = crate::config::project_root(&repo.to_string_lossy());
+        let pctx = recall::RecallProjectCtx::from_arg(&repo_s);
+
+        // A) Dedup must happen AFTER sorting: global inserted first must NOT shadow project; low-priority row must NOT shadow high-priority row.
+        fs::write(
+            vault.join("02 经验与方法/防错规则/通用/2026-12-01｜去重测试全局.md"),
+            "---\ntitle: 去重测试全局\ntype: guardrail\nstatus: active\nscope: global\ndate: 2026-12-01\nsource: lmemory-distill\noccurrences: 1\n---\n\n- 正确规则：同一条去重测试防错约束\n",
+        ).unwrap();
+        let _ = query_active_guardrails(&vault, &repo_s, true);
+        fs::write(
+            vault.join("02 经验与方法/防错规则/项目/demo/2027-01-01｜去重测试项目.md"),
+            format!("---\ntitle: 去重测试项目\ntype: guardrail\nstatus: active\nscope: project\nproject: demo\nproject_root: {repo_s}\ndate: 2027-01-01\nsource: lmemory-correct\noccurrences: 1\n---\n\n- 正确规则：同一条去重测试防错约束\n"),
+        ).unwrap();
+        let dedup_proj: Vec<_> = query_active_guardrails(&vault, &repo_s, true)
+            .into_iter()
+            .filter(|(_, _, val, _, _)| val.contains("同一条去重测试防错约束"))
+            .collect();
+        assert_eq!(dedup_proj.len(), 1, "dedup_proj={dedup_proj:?}");
+        assert_eq!(dedup_proj[0].0, "project", "global row shadowed project row: {dedup_proj:?}");
+
+        fs::write(
+            vault.join("02 经验与方法/防错规则/通用/2026-12-01｜低权旧约束.md"),
+            "---\ntitle: 低权旧约束\ntype: guardrail\nstatus: active\nscope: global\ndate: 2026-12-01\nsource: lmemory-distill\nwhen: \"仅窄场景\"\noccurrences: 1\n---\n\n- 触发场景：仅窄场景\n- 正确规则：同作用域高权覆盖低权约束\n",
+        ).unwrap();
+        let _ = query_active_guardrails(&vault, &repo_s, false);
+        fs::write(
+            vault.join("02 经验与方法/防错规则/通用/2027-01-01｜高权新约束.md"),
+            "---\ntitle: 高权新约束\ntype: guardrail\nstatus: active\nscope: global\ndate: 2027-01-01\nsource: lmemory-correct\nstanding: true\noccurrences: 5\n---\n\n- 正确规则：同作用域高权覆盖低权约束\n",
+        ).unwrap();
+        for standing_only in [false, true] {
+            let dedup_same: Vec<_> = query_active_guardrails(&vault, &repo_s, standing_only)
+                .into_iter()
+                .filter(|(_, _, val, _, _)| val.contains("同作用域高权覆盖低权约束"))
+                .collect();
+            assert_eq!(dedup_same.len(), 1, "standing_only={standing_only} dedup_same={dedup_same:?}");
+            assert_eq!(dedup_same[0].4, 5, "standing_only={standing_only} low-priority row shadowed high-priority row: {dedup_same:?}");
+        }
+
+        // B) Common uppercase words must NOT trigger ident_match; conditional rule must NOT match rule-body ident; unconditional structural ident still matches.
+        for bad in ["DELETE", "SELECT", "WHERE", "GET", "POST", "TEST", "TODO", "README", "NOT", "AND", "WARNING"] {
+            assert_eq!(normalize_spec_ident(bad), None, "should reject common caps word {bad}");
+        }
+        assert_eq!(normalize_spec_ident("DBeaver."), Some("dbeaver".into()));
+        assert_eq!(normalize_spec_ident("swarm:install"), Some("swarm:install".into()));
+
+        fs::write(
+            vault.join("02 经验与方法/防错规则/通用/2026-12-10｜SQL删除约束.md"),
+            "---\ntitle: SQL删除约束\ntype: guardrail\nstatus: active\nscope: global\ndate: 2026-12-10\nsource: lmemory-distill\noccurrences: 1\n---\n\n- 正确规则：严禁在 DELETE SQL 中漏写 WHERE 条件\n",
+        ).unwrap();
+        let del_hits = recollect_hits_with_project_mode(&vault, "排查 Redis DELETE 延迟", None, pctx.as_ref(), false);
+        assert!(del_hits.is_empty(), "DELETE false-triggered guardrail: {del_hits:?}");
+
+        fs::write(
+            vault.join("02 经验与方法/防错规则/通用/2026-12-11｜支付回调规则.md"),
+            "---\ntitle: 支付回调规则\ntype: guardrail\nstatus: active\nscope: global\ndate: 2026-12-11\nsource: lmemory-distill\nwhen: \"修改支付回调签名时\"\noccurrences: 1\n---\n\n- 触发场景：修改支付回调签名时\n- 正确规则：调用 mapLiveFlag 校验结果\n",
+        ).unwrap();
+        let pay_hits = recollect_hits_with_project_mode(&vault, "顺手看下 mapLiveFlag", None, pctx.as_ref(), false);
+        assert!(!pay_hits.iter().any(|h| h.how.contains("mapLiveFlag")), "conditional rule leaked on body ident: {pay_hits:?}");
+
+        fs::write(
+            vault.join("02 经验与方法/防错规则/通用/2026-12-12｜结构化标识规则.md"),
+            "---\ntitle: 结构化标识规则\ntype: guardrail\nstatus: active\nscope: global\ndate: 2026-12-12\nsource: lmemory-distill\noccurrences: 1\n---\n\n- 正确规则：调用 launchTimeSync 前先校验时区\n",
+        ).unwrap();
+        let camel_hits = recollect_hits_with_project_mode(&vault, "顺手看下 launchTimeSync", None, pctx.as_ref(), false);
+        assert!(camel_hits.iter().any(|h| h.how.contains("launchTimeSync")), "structural camelCase ident missed: {camel_hits:?}");
+
+        // C) WORKFLOW_WHEN_RE rejects narrow domain validation/migration rules while keeping true workflow phrases.
+        for narrow in [
+            "每次执行线上 DBeaver 写入后验证时",
+            "每次提交数据库迁移脚本前",
+            "数据库迁移提交前",
+            "仅在灰度上线前检查配置",
+        ] {
+            assert!(!is_workflow_standing_when(narrow), "narrow phrase matched workflow: {narrow}");
+        }
+        for wf in [
+            "每次在 swarmbot 项目修复 bug 或开发新需求功能并完成本地验证交付时",
+            "代码提交前",
+            "发版前",
+            "所有任务",
+        ] {
+            assert!(is_workflow_standing_when(wf), "workflow phrase missed: {wf}");
+        }
+
+        fs::write(
+            vault.join("02 经验与方法/防错规则/通用/2026-12-15｜线上写库验证.md"),
+            "---\ntitle: 线上写库验证\ntype: guardrail\nstatus: active\nscope: global\ndate: 2026-12-15\nsource: lmemory-distill\nwhen: \"每次执行线上 DBeaver 写入后验证时\"\noccurrences: 1\n---\n\n- 触发场景：每次执行线上 DBeaver 写入后验证时\n- 正确规则：线上写库验证后切回只读\n",
+        ).unwrap();
+        let standing = query_active_guardrails(&vault, &repo_s, true);
+        assert!(!standing.iter().any(|(_, _, v, _, _)| v.contains("线上写库验证后切回只读")), "narrow rule bypassed standing_only: {standing:?}");
+        let css_hits = recollect_hits_with_project_mode(&vault, "修复 CSS 样式 bug", None, pctx.as_ref(), false);
+        assert!(!css_hits.iter().any(|h| h.how.contains("线上写库验证后切回只读")), "narrow rule leaked on CSS bug fix: {css_hits:?}");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

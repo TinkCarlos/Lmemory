@@ -172,8 +172,11 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
         let mut cp = serde_json::Map::from_iter([("new".into(), sprop()), ("old".into(), sprop()), ("page".into(), sprop()),
             ("scope".into(), if full { json!({"type": "string", "enum": ["project", "global"]}) } else { sprop() }), ("project".into(), sprop()), ("when".into(), sprop())]);
         if experience_digest_on() { cp.insert("lesson".into(), sprop()); }
-        if full { cp.insert("category".into(), json!({"type": "string", "enum": ["wrong_edit", "bad_advice", "missing_test", "process_rule", "correction"]})); }
-        tools.push(json!({"name": "lmemory_correct", "description": if full { "Record a user correction or AI guardrail immediately into the dedicated Guardrails folder, superseding old rules/pages as needed." } else { compact_rule_help() },
+        if full {
+            cp.insert("category".into(), json!({"type": "string", "enum": ["wrong_edit", "bad_advice", "missing_test", "process_rule", "correction"]}));
+            cp.insert("standing".into(), json!({"type": "boolean"}));
+        }
+        tools.push(json!({"name": "lmemory_correct", "description": if full { "Record a user correction or AI guardrail immediately into the dedicated Guardrails folder, superseding old rules/pages as needed. Omit when or set standing=true for recurring project/delivery/workflow rules; set narrow when only for specific sub-scenarios." } else { compact_rule_help() },
             "inputSchema": {"type": "object", "properties": Value::Object(cp), "required": ["new"]}}));
         if experience_digest_on() {
             let mut lp = serde_json::Map::from_iter([
@@ -452,7 +455,9 @@ fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: Reque
                     let nt = sarg("new").trim(); if nt.is_empty() { return ("new is required".into(), true, false); }
                     let oarg = |k: &str| args.get(k).and_then(|x| x.as_str());
                     if args.contains_key("lesson") && oarg("lesson").is_none() { return ("lesson must be text".into(), true, false); }
-                    match record_user_rule(v, GuardrailInput { new_text: nt, old_text: oarg("old"), when: oarg("when"), scope: oarg("scope"), project: oarg("project").or_else(|| oarg("cwd")), category: oarg("category"), page: oarg("page"), who: Some(who), source: Some("lmemory-correct"), commit_git: true, ..Default::default() }, oarg("lesson")) {
+                    if args.contains_key("standing") && args["standing"].as_bool().is_none() { return ("standing must be boolean".into(), true, false); }
+                    let standing = args.get("standing").and_then(|x| x.as_bool()).unwrap_or(false);
+                    match record_user_rule(v, GuardrailInput { new_text: nt, old_text: oarg("old"), when: oarg("when"), scope: oarg("scope"), project: oarg("project").or_else(|| oarg("cwd")), category: oarg("category"), page: oarg("page"), who: Some(who), source: Some("lmemory-correct"), commit_git: true, standing, ..Default::default() }, oarg("lesson")) {
                         Ok((res, check, card, host_sync)) => {
                             cfg.invalidate_vault(v);
                             if !res.conflicts.is_empty() { if let Ok(mut cm) = cfg.metrics.conflicts.lock() { *cm.entry(eff_lbl.into()).or_insert(0) += 1; } }
@@ -1696,6 +1701,93 @@ mod tests {
         fs::write(vault.join("01 项目/secret.md"), "---\nsecret: true\n---\nprivate\n").unwrap();
         let er_sec = handle_resources_read(json!(11), Some(&vault), "lmemory://vault/01%20%E9%A1%B9%E7%9B%AE/secret.md?view=outline");
         assert_eq!(er_sec["error"]["code"], -32003);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lmemory_correct_standing_schema_validation_and_persistence() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-standing-mcp-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(17)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        _env.set("LMEMORY_STATE_DIR", base.join("state").to_string_lossy().into_owned());
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache").to_string_lossy().into_owned());
+        _env.set("LMEMORY_EMBED", "0");
+        _env.set("LMEMORY_NO_CAPTURE", "1");
+        _env.set("LMEMORY_NO_QUERY_LOG", "1");
+
+        let mk_cfg = |allow_write, full_schema| ServerConfig {
+            default_vault: None,
+            banks: BTreeMap::new(),
+            bank_tokens: BTreeMap::new(),
+            shared_token: None,
+            users_file: None,
+            allow_origins: Vec::new(),
+            label: String::new(),
+            is_http: false,
+            allow_write,
+            compact_receipts: true,
+            full_schema,
+            refresh_every_secs: 2,
+            metrics: Metrics::new(),
+            ctx: Mutex::new(SessionCtx::default()),
+            conns: Mutex::new(HashMap::new()),
+        };
+
+        // 1) Schema exposes standing only in full mode.
+        let full_tools = build_tools_list(&mk_cfg(true, true), true, false, false, false);
+        let full_corr = full_tools
+            .iter()
+            .find(|t| t["name"] == "lmemory_correct")
+            .expect("full lmemory_correct missing");
+        assert_eq!(full_corr["inputSchema"]["properties"]["standing"], json!({"type": "boolean"}));
+        let compact_tools = build_tools_list(&mk_cfg(true, false), true, false, false, false);
+        let compact_corr = compact_tools
+            .iter()
+            .find(|t| t["name"] == "lmemory_correct")
+            .expect("compact lmemory_correct missing");
+        assert!(compact_corr["inputSchema"]["properties"].get("standing").is_none());
+
+        // 2) Non-boolean standing values are rejected with zero side effects.
+        let rw_cfg = mk_cfg(true, true);
+        for bad in [Value::String("true".into()), Value::Null] {
+            let mut args = serde_json::Map::new();
+            args.insert("new".into(), Value::String("每次交付前确认落盘回读".into()));
+            args.insert("standing".into(), bad);
+            let (msg, err, written) = call_tool(&rw_cfg, Some(&vault), "", None, "none", "lmemory_correct", &args, None);
+            assert!(err && !written && msg == "standing must be boolean", "msg={msg} err={err} written={written}");
+        }
+        assert!(crate::ops::list_guardrails(&vault, "", "").is_empty());
+
+        // 3) Read-only mode rejects write with standing: true.
+        let ro_cfg = mk_cfg(false, true);
+        let mut ro_args = serde_json::Map::new();
+        ro_args.insert("new".into(), Value::String("每次交付前确认落盘回读".into()));
+        ro_args.insert("standing".into(), Value::Bool(true));
+        let (ro_msg, ro_err, _) = call_tool(&ro_cfg, Some(&vault), "", None, "none", "lmemory_correct", &ro_args, None);
+        assert!(ro_err, "ro_msg={ro_msg}");
+        assert!(crate::ops::list_guardrails(&vault, "", "").is_empty());
+
+        // 4) Valid standing: true persists and reads back.
+        let mut ok_args = serde_json::Map::new();
+        ok_args.insert("new".into(), Value::String("每次交付前确认落盘回读".into()));
+        ok_args.insert("scope".into(), Value::String("global".into()));
+        ok_args.insert("when".into(), Value::String("特定子场景验证".into()));
+        ok_args.insert("standing".into(), Value::Bool(true));
+        let (ok_msg, ok_err, _) = call_tool(&rw_cfg, Some(&vault), "", None, "none", "lmemory_correct", &ok_args, None);
+        assert!(!ok_err, "ok_msg={ok_msg}");
+        let rows = crate::ops::list_guardrails(&vault, "", "");
+        assert_eq!(rows.len(), 1, "rows={rows:?}");
+        assert!(rows[0].standing && rows[0].source == "lmemory-correct", "row={:?}", rows[0]);
+        let saved = fs::read_to_string(vault.join(&rows[0].rel)).unwrap();
+        assert!(saved.contains("standing: true"), "saved={saved}");
 
         let _ = fs::remove_dir_all(&base);
     }
