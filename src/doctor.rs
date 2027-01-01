@@ -622,6 +622,25 @@ fn check_guardrail_hygiene(vault: &Path, zh: bool) -> DoctorCheck {
     let today = crate::ops::effective_today().to_string();
     let mut percent_dirs = Vec::new();
     let mut unscoped_active = 0usize;
+    let mut hidden_active_rules = 0usize;
+    let mut hidden_active_reasons: BTreeMap<String, usize> = BTreeMap::new();
+    if g_root.is_dir() {
+        for f in WalkDir::new(&g_root).into_iter().flatten() {
+            if !f.file_type().is_file() || f.path().extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(f.path()) {
+                let meta = split_frontmatter(&raw).0;
+                let st_ok = meta.get("status").is_none_or(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("active"));
+                if meta.get("type").map(String::as_str) == Some("guardrail") && st_ok && in_force(&meta, &today) {
+                    if let Some(reason) = crate::import::privacy::hidden_page_reason(vault, &meta, &raw) {
+                        hidden_active_rules += 1;
+                        *hidden_active_reasons.entry(reason.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
     for sub in ["项目", "Projects"] {
         let pdir = g_root.join(sub);
         if !pdir.is_dir() {
@@ -673,6 +692,8 @@ fn check_guardrail_hygiene(vault: &Path, zh: bool) -> DoctorCheck {
         "unscoped_active_rules": unscoped_active,
         "pending_rule_reviews": pending_reviews,
         "conflict_rule_reviews": conflict_reviews,
+        "hidden_active_rules": hidden_active_rules,
+        "hidden_active_reasons": hidden_active_reasons,
     });
     if !percent_dirs.is_empty() || unscoped_active > 0 {
         return DoctorCheck {
@@ -685,6 +706,32 @@ fn check_guardrail_hygiene(vault: &Path, zh: bool) -> DoctorCheck {
                 format!("guardrail hygiene: {} percent-encoded dir(s), {} unscoped active rule(s)", percent_dirs.len(), unscoped_active)
             },
             fix: "lmemory checkup --dry-run".into(),
+            details,
+        };
+    }
+    if hidden_active_rules > 0 {
+        let mut msg = if zh {
+            format!("防错规则卫生：有 {hidden_active_rules} 条 active 规则被隐私/证据门禁隐藏（原因：{hidden_active_reasons:?}）")
+        } else {
+            format!("guardrail hygiene: {hidden_active_rules} active guardrail(s) hidden by privacy/evidence gates ({hidden_active_reasons:?})")
+        };
+        if conflict_reviews > 0 || pending_reviews > 500 {
+            if zh {
+                msg.push_str(&format!("；另存在待审积压（冲突 {conflict_reviews} 条，共 {pending_reviews} 条）"));
+            } else {
+                msg.push_str(&format!("; also review backlog ({conflict_reviews} conflict(s), {pending_reviews} pending)"));
+            }
+        }
+        return DoctorCheck {
+            id: "guardrail_hygiene",
+            status: "note",
+            reason_code: "HIDDEN_ACTIVE_GUARDRAILS",
+            message: msg,
+            fix: if zh {
+                "运行 lmemory doctor --json 查看 hidden_active_reasons，并核对受限规则的出处摘录与隐私状态".into()
+            } else {
+                "Run `lmemory doctor --json` for hidden_active_reasons and inspect the cited excerpts and privacy state".into()
+            },
             details,
         };
     }
@@ -1102,6 +1149,25 @@ mod tests {
         fs::create_dir_all(conflict_p.parent().unwrap()).unwrap();
         fs::write(&conflict_p, "{\"status\":\"pending_review\",\"conflict\":true}").unwrap();
         assert_eq!(check_guardrail_hygiene(&vault, true).reason_code, "GUARDRAIL_REVIEW_BACKLOG");
+
+        // Hidden active guardrail (restricted_excerpt) must be surfaced with reason breakdown.
+        fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
+        fs::write(
+            vault.join("05 时间日志/会话摘录/2026-11-24｜受限摘录.md"),
+            "---\ntitle: 受限摘录\ntype: session-excerpt\nstatus: imported\ncoverage_pending: true\nturn_evidence: [{\"interrupted\":true}]\n---\n",
+        ).unwrap();
+        fs::create_dir_all(vault.join("02 经验与方法/防错规则/项目/demo")).unwrap();
+        fs::write(
+            vault.join("02 经验与方法/防错规则/项目/demo/2026-12-30｜受限规则.md"),
+            "---\ntitle: 受限规则\ntype: guardrail\nstatus: active\nscope: project\nproject: demo\nsource: lmemory-guardrails-extract\n---\n\n- 出处：[[05 时间日志/会话摘录/2026-11-24｜受限摘录]]\n",
+        ).unwrap();
+        let gh_hid = check_guardrail_hygiene(&vault, true);
+        assert_eq!(gh_hid.status, "note");
+        assert_eq!(gh_hid.reason_code, "HIDDEN_ACTIVE_GUARDRAILS");
+        assert_eq!(gh_hid.details["hidden_active_rules"], 1);
+        assert_eq!(gh_hid.details["hidden_active_reasons"]["restricted_excerpt"], 1);
+        assert_ne!(gh_hid.fix, "lmemory guardrails list");
+        assert!(gh_hid.fix.contains("lmemory doctor --json"), "fix={}", gh_hid.fix);
 
         // Zero SQLite cache or query log created by read-only checks.
         assert!(!index::cache_path(&vault).exists());
