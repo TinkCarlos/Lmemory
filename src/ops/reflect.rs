@@ -25,22 +25,23 @@ fn feedback_path(v: &Path, root: &str, sk: &SkillDoc) -> PathBuf {
         .join(format!("{key}.review"))
 }
 fn best(v: &Path, root: &str, q: &str) -> Option<SkillDoc> {
-    if root.is_empty() || !skills_on() || q.chars().count() > 240 || import::excluded_project(root)
-    {
+    if root.is_empty() || !skills_on() || import::excluded_project(root) {
         return None;
     }
-    let norm = compact_norm(q);
+    let q_slice: String = q.trim().chars().take(240).collect();
+    let norm = compact_norm(&q_slice);
     if norm.chars().count() < 3 {
         return None;
     }
-    let (qt, qg) = corr_words(q);
+    let (qt, qg) = corr_words(&q_slice);
     let mut found = Vec::new();
     for s in load_skills(v, false) {
-        if s.scope != "project"
-            || s.project_root != root
-            || s.status != "active"
-            || s.managed != "auto"
-        {
+        if s.status != "active" || s.name.trim().is_empty() {
+            continue;
+        }
+        let is_project = s.scope == "project" && project_scope_matches("project", &s.project_root, root);
+        let is_global = s.scope == "global";
+        if !is_project && !is_global {
             continue;
         }
         let score = s
@@ -67,21 +68,33 @@ fn best(v: &Path, root: &str, q: &str) -> Option<SkillDoc> {
             })
             .max()
             .unwrap_or(0);
-        if score >= 62 && local_project_skill(v, &s, &root) && !feedback_path(v, root, &s).exists()
-        {
-            found.push((score, s));
+        if score < 45 || feedback_path(v, root, &s).exists() {
+            continue;
+        }
+        let allowed = if is_project {
+            if s.managed == "auto" {
+                local_project_skill(v, &s, root)
+            } else {
+                allowed_in_model_prompt(v, &s.rel)
+            }
+        } else {
+            allowed_in_model_prompt(v, &s.rel)
+        };
+        if allowed {
+            found.push((is_project, score, s));
         }
     }
-    found.sort_by_key(|s| std::cmp::Reverse(s.0));
-    if found.len() > 1 && found[0].0 == found[1].0 {
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    if found.len() > 1 && found[0].0 == found[1].0 && found[0].1 == found[1].1 {
         return None;
     }
-    found.into_iter().next().map(|r| r.1)
+    found.into_iter().next().map(|r| r.2)
 }
 pub(crate) fn suggest(v: &Path, root: &str, q: &str) -> Option<String> {
     let sk = best(v, root, q)?;
+    let label = if sk.scope == "project" { "project_skill" } else { "skill" };
     Some(format!(
-        "project_skill: {}@v{} {} (lmemory_skill id={} cwd={root})",
+        "{label}: {}@v{} {} (lmemory_skill id={} cwd={root})",
         sk.id, sk.version, sk.name, sk.id
     ))
 }
@@ -618,6 +631,46 @@ mod tests {
         c_failed_args.insert("outcome".into(), json!("failed"));
         let r_c_failed: Value = serde_json::from_str(&submit_bound(&vault, &c_failed_args, Some(&c_bound)).unwrap()).unwrap();
         assert_eq!(r_c_failed["readback"], "needs_review", "got {r_c_failed}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn suggest_supports_long_prompts_global_active_and_project_priority() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-reflect-sug-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(8)));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let repo = base.join("DemoApp");
+        fs::create_dir_all(vault.join("02 经验与方法/技能")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        _env.set("LMEMORY_STATE_DIR", base.join("state"));
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache"));
+        _env.set("LMEMORY_EXPERIENCE", "1");
+        _env.set("LMEMORY_SKILLS", "1");
+        let repo_s = repo.to_string_lossy().into_owned();
+
+        fs::write(
+            vault.join("02 经验与方法/技能/global-db.md"),
+            "---\ntitle: 技能｜生产库只读排查\ntype: lmemory-skill\nstatus: active\nscope: global\nskill_id: SG9\nversion: 1\nuse_when: 生产库只读排查与连接验证\n---\n\n步骤\n",
+        ).unwrap();
+        fs::write(
+            vault.join("02 经验与方法/技能/proj-db.md"),
+            format!("---\ntitle: 技能｜项目库迁移排查\ntype: lmemory-skill\nstatus: active\nscope: project\nproject: DemoApp\nproject_root: {repo_s}\nskill_id: SP9\nmanaged: auto\nversion: 2\nuse_when: 生产库只读排查与连接验证\n---\n\n步骤\n"),
+        ).unwrap();
+
+        // Long prompt (>240 chars) still matches and prefers project skill over global skill.
+        let long_q = format!("生产库只读排查与连接验证 {}", "补充日志上下文".repeat(60));
+        assert!(long_q.chars().count() > 240);
+        let s_proj = suggest(&vault, &repo_s, &long_q).expect("project skill should match");
+        assert!(s_proj.starts_with("project_skill: SP9@v2"), "got {s_proj}");
+
+        // Another repo falls back to global active skill with `skill:` prefix.
+        let other = base.join("OtherApp");
+        fs::create_dir_all(&other).unwrap();
+        let s_glob = suggest(&vault, &other.to_string_lossy(), &long_q).expect("global skill should match");
+        assert!(s_glob.starts_with("skill: SG9@v1"), "got {s_glob}");
 
         let _ = fs::remove_dir_all(&base);
     }
