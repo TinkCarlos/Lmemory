@@ -866,7 +866,7 @@ pub fn cli_doctor(vault_opt: Option<&Path>, as_json: bool) -> i32 {
                 push(&mut checks, "model_lane", "note", "NO_EXTERNAL_KEY", t(format!("模型：未配置外部 key（本地语义向量/词法召回照常）；可登录 CLI 或配置 {}", kf.display()), format!("model: no external key (local embeddings/lexical still active); configure {}", kf.display())), String::new(), json!({"connected": false, "keys_file": kf.display().to_string()}));
             }
             let info=crate::import::live::status(v);
-            let needs_review=["unknown","invalid","received","retry"].iter().any(|k|info["queue"][*k].as_u64().unwrap_or(0)>0);
+            let needs_review=["unknown","invalid","received","prior_unknown","prior_received","retry"].iter().any(|k|info["queue"][*k].as_u64().unwrap_or(0)>0);
             push(&mut checks,"live_capture",if needs_review{"note"}else{"ok"},if needs_review{"CAPTURE_REVIEW"}else{"OK"},
                  t(format!("会话归档队列 {}",info["queue"]),format!("Capture queue {}",info["queue"])),
                  if needs_review{"lmemory capture status".into()}else{String::new()},info);

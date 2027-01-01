@@ -871,6 +871,17 @@ pub(crate) fn session_status(v: &Path, agent: &str, sid: &str) -> Res<Value> {
 pub(crate) fn status(v: &Path) -> Value {
     let mut counts = BTreeMap::<String, usize>::new();
     let mut latest = BTreeMap::<String, String>::new();
+    let active_perm = read_import_state()
+        .ok()
+        .filter(|st| st.consent && st.applies_to(v))
+        .map(|st| generation(&st));
+    let stale_perm = |r: &Value| {
+        active_perm.as_deref().is_some_and(|cur| {
+            r.get("permission")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.trim().is_empty() && p != cur)
+        })
+    };
     for e in fs::read_dir(dir(v)).into_iter().flatten().flatten() {
         let p = e.path();
         if p.extension().is_some_and(|e| e == "candidate") {
@@ -896,10 +907,12 @@ pub(crate) fn status(v: &Path) -> Value {
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             {
                 Some(r) if r["status"] == "received" => {
-                    *counts.entry("received".into()).or_default() += 1
+                    let key = if stale_perm(&r) { "prior_received" } else { "received" };
+                    *counts.entry(key.into()).or_default() += 1
                 }
                 Some(r) if r["status"] == "unknown" => {
-                    *counts.entry("unknown".into()).or_default() += 1
+                    let key = if stale_perm(&r) { "prior_unknown" } else { "unknown" };
+                    *counts.entry(key.into()).or_default() += 1
                 }
                 None => *counts.entry("invalid".into()).or_default() += 1,
                 _ => (),
@@ -909,8 +922,13 @@ pub(crate) fn status(v: &Path) -> Value {
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             {
-                if r["status"] == "unknown" && !p.with_extension("reflected").exists() {
-                    *counts.entry("unknown".into()).or_default() += 1;
+                let reflected_covers = fs::read(p.with_extension("reflected"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .is_some_and(|rf| !stale_perm(&rf) || stale_perm(&r));
+                if r["status"] == "unknown" && !reflected_covers {
+                    let key = if stale_perm(&r) { "prior_unknown" } else { "unknown" };
+                    *counts.entry(key.into()).or_default() += 1;
                 }
                 if let (Some(a), Some(at)) = (
                     r["agent"].as_str(),
@@ -1196,4 +1214,93 @@ pub(crate) fn authorize(
         actual,
         serde_json::to_value(source).map_err(|e| e.to_string())?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_separates_prior_permission_receipts_without_hiding() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-live-status-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(19)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let state = base.join("state");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_CACHE_DIR", base.join("cache"));
+
+        fs::write(
+            state.join("import.json"),
+            json!({
+                "consent": true,
+                "distill": true,
+                "history_scope": crate::config::vault_lock_key(&vault),
+                "queue_id": "",
+                "at": "2026-12-31T07:55:10+00:00",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let st = read_import_state().unwrap();
+        assert!(st.consent && st.applies_to(&vault));
+        let cur_perm = generation(&st);
+
+        let qdir = dir(&vault);
+        fs::create_dir_all(&qdir).unwrap();
+        // 1) Stale .reflected (received) -> prior_received
+        fs::write(qdir.join("1111111111111111.reflected"), json!({"status":"received","permission":"old-perm-1"}).to_string()).unwrap();
+        // 2) Stale .reflected (unknown) -> prior_unknown
+        fs::write(qdir.join("2222222222222222.reflected"), json!({"status":"unknown","permission":"old-perm-1"}).to_string()).unwrap();
+        // 3) Stale .receipt (unknown, no .reflected) -> prior_unknown, last_capture preserved
+        fs::write(qdir.join("3333333333333333.receipt"), json!({"status":"unknown","permission":"old-perm-1","agent":"opencode","at":"2026-12-21T02:33:01Z"}).to_string()).unwrap();
+        // 4) Current-generation .reflected (unknown) -> unknown
+        fs::write(qdir.join("4444444444444444.reflected"), json!({"status":"unknown","permission":cur_perm}).to_string()).unwrap();
+        // 5) Missing/empty/whitespace permission .reflected (received) -> fail-closed in received
+        fs::write(qdir.join("5555555555555555.reflected"), json!({"status":"received"}).to_string()).unwrap();
+        fs::write(qdir.join("6666666666666666.reflected"), json!({"status":"received","permission":""}).to_string()).unwrap();
+        fs::write(qdir.join("6667666766676667.reflected"), json!({"status":"received","permission":"   "}).to_string()).unwrap();
+        // 6) Corrupt JSON .reflected -> invalid
+        fs::write(qdir.join("7777777777777777.reflected"), "{bad").unwrap();
+        // 7) Stale .reflected must NOT mask current-generation unknown .receipt
+        fs::write(qdir.join("8888888888888888.reflected"), json!({"status":"received","permission":"old-perm-1"}).to_string()).unwrap();
+        fs::write(qdir.join("8888888888888888.receipt"), json!({"status":"unknown","permission":cur_perm}).to_string()).unwrap();
+
+        let out = status(&vault);
+        assert_eq!(out["queue"]["received"].as_u64(), Some(3), "out={out}");
+        assert_eq!(out["queue"]["unknown"].as_u64(), Some(2), "out={out}");
+        assert_eq!(out["queue"]["prior_received"].as_u64(), Some(2), "out={out}");
+        assert_eq!(out["queue"]["prior_unknown"].as_u64(), Some(2), "out={out}");
+        assert_eq!(out["queue"]["invalid"].as_u64(), Some(1), "out={out}");
+        assert_eq!(out["last_capture"]["opencode"].as_str(), Some("2026-12-21T02:33:01Z"), "out={out}");
+
+        // Fail-closed states: consent=false, corrupt import.json, mismatched history_scope, missing import.json.
+        let cases = [
+            ("consent_false", Some(json!({"consent":false,"history_scope":crate::config::vault_lock_key(&vault),"at":"2026-12-31T07:55:10+00:00"}).to_string())),
+            ("corrupt_json", Some("{not-json".to_string())),
+            ("other_vault", Some(json!({"consent":true,"history_scope":"other-vault-scope","at":"2026-12-31T07:55:10+00:00"}).to_string())),
+            ("missing", None),
+        ];
+        for (label, content) in cases {
+            match content {
+                Some(raw) => fs::write(state.join("import.json"), raw).unwrap(),
+                None => { let _ = fs::remove_file(state.join("import.json")); }
+            }
+            let fc = status(&vault);
+            assert_eq!(fc["queue"]["received"].as_u64(), Some(5), "case={label} fc={fc}");
+            assert_eq!(fc["queue"]["unknown"].as_u64(), Some(3), "case={label} fc={fc}");
+            assert!(fc["queue"].get("prior_received").is_none(), "case={label} fc={fc}");
+            assert!(fc["queue"].get("prior_unknown").is_none(), "case={label} fc={fc}");
+            assert_eq!(fc["queue"]["invalid"].as_u64(), Some(1), "case={label} fc={fc}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
