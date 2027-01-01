@@ -152,6 +152,11 @@ pub(crate) fn enqueue(
     if agent == "codex" && !file.is_empty() && is_codex_child_transcript(Path::new(file), sid) {
         return Ok(None);
     }
+    if agent == "antigravity"
+        && matches!(agy_file_for_sid(sid), Err(ref e) if e == UNSAFE_TRANSCRIPT)
+    {
+        return Ok(None);
+    }
     let root = dir(v);
     let mut create = fs::DirBuilder::new();
     create.recursive(true);
@@ -265,7 +270,9 @@ fn read(p: &Path) -> Res<Job> {
     serde_json::from_slice(&fs::read(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
-fn agy_file(j: &Job) -> Res<Option<PathBuf>> {
+const UNSAFE_TRANSCRIPT: &str = "unsafe transcript";
+
+fn agy_file_for_sid(sid: &str) -> Res<Option<PathBuf>> {
     let roots = match env::var("LMEMORY_ANTIGRAVITY_BRAIN") {
         Ok(p) if !p.is_empty() => vec![expand_tilde(&p)],
         Ok(_) => vec![],
@@ -275,20 +282,26 @@ fn agy_file(j: &Job) -> Res<Option<PathBuf>> {
         ],
     };
     for r in roots {
-        let logs = r.join(&j.sid).join(".system_generated/logs");
+        let logs = r.join(sid).join(".system_generated/logs");
         for name in ["transcript_full.jsonl", "transcript.jsonl"] {
             let p = logs.join(name);
             if !p.try_exists().map_err(|e| e.to_string())? {
                 continue;
             }
             let file = p.canonicalize().map_err(|e| e.to_string())?;
-            if !file.is_file() || !file.starts_with(r.canonicalize().map_err(|e| e.to_string())?) {
-                return Err("unsafe transcript".into());
+            if !file.is_file()
+                || !file.starts_with(r.canonicalize().map_err(|e| e.to_string())?.join(sid))
+            {
+                return Err(UNSAFE_TRANSCRIPT.into());
             }
             return Ok(Some(p));
         }
     }
     Ok(None)
+}
+
+fn agy_file(j: &Job) -> Res<Option<PathBuf>> {
+    agy_file_for_sid(&j.sid)
 }
 fn snapshot(j: &Job) -> Res<Option<(RawSession, bool, Option<Vec<RawTurn>>)>> {
     let mut s = match j.agent.as_str() {
@@ -1046,6 +1059,15 @@ pub(crate) fn drain_stage(v: &Path, only: Option<&str>, reviewing: bool) -> Res<
                     j.after =
                         Utc::now().timestamp() + if age(&j) > 600 && !reviewing { 30 } else { 1 };
                     save(&p, &j)?;
+                }
+                Err(err) if err == UNSAFE_TRANSCRIPT && j.indexing.is_none() => {
+                    fs::remove_file(&p).map_err(|e| e.to_string())?;
+                    eprintln!(
+                        "lmemory: {} live {}: {} (dropped)",
+                        j.agent,
+                        &id[..12],
+                        UNSAFE_TRANSCRIPT
+                    );
                 }
                 Err(err) => {
                     if j.indexing.is_none(){j.observed=None;}

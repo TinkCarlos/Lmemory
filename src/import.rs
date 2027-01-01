@@ -840,11 +840,34 @@ pub fn agy_recorded_workspace(transcript: &Path, sid: &str) -> Option<String> {
 fn read_antigravity_transcript(path: &Path) -> Option<RawSession> {
     read_agy(path,false,ActionFormat::Current)
 }
+fn open_regular_nofollow(path: &Path) -> Option<fs::File> {
+    let mut open = fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
 fn read_agy(path:&Path,final_only:bool,format:ActionFormat)->Option<RawSession>{
-    let ap = if path.file_name().and_then(|s| s.to_str()) == Some("transcript.jsonl") && path.with_file_name("transcript_full.jsonl").is_file() { path.with_file_name("transcript_full.jsonl") } else { path.to_path_buf() };
-    let sid=ap.ancestors().nth(3)?.file_name()?.to_str()?;
-    let ws=agy_recorded_workspace(&ap,sid).unwrap_or_default();
-    agy_reader(&ap,BufReader::new(fs::File::open(&ap).ok()?),ws,final_only,format,None)
+    let ap = if path.file_name().and_then(|s| s.to_str()) == Some("transcript.jsonl") {
+        let full = path.with_file_name("transcript_full.jsonl");
+        match fs::symlink_metadata(&full) {
+            Ok(m) if m.is_file() => full,
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+            Err(_) => return None,
+        }
+    } else { path.to_path_buf() };
+    let sid = ap.ancestors().nth(3)?.file_name()?.to_str()?;
+    if ap.ancestors().take(4).any(|p| fs::symlink_metadata(p).map_or(true, |m| m.file_type().is_symlink())) {
+        return None;
+    }
+    let file = open_regular_nofollow(&ap)?;
+    let ws = agy_recorded_workspace(&ap, sid).unwrap_or_default();
+    agy_reader(&ap, BufReader::new(file), ws, final_only, format, None)
 }
 
 fn agy_reader(ap:&Path,reader:impl BufRead,ws:String,final_only:bool,format:ActionFormat,deadline:Option<std::time::Instant>)->Option<RawSession>{
@@ -4088,6 +4111,232 @@ mod tests {
         assert_eq!(rec7["status"], "indexed");
         assert_eq!(rec7["turns"], 2);
         assert!(rec7["tail"].is_null(), "unexpected tail: {rec7}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_antigravity_unsafe_symlink_transcript_rejected_and_dropped() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-agy-unsafe-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, state, brain, outside) = (
+            base.join("vault"),
+            base.join("state"),
+            base.join("brain"),
+            base.join("outside"),
+        );
+        let excerpts_dir = vault.join("05 时间日志/会话摘录");
+        for d in [&excerpts_dir, &state, &brain, &outside] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let brain = fs::canonicalize(&brain).unwrap();
+        let outside = fs::canonicalize(&outside).unwrap();
+        _env.set("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned());
+        _env.set("LMEMORY_ANTIGRAVITY_BRAIN", brain.to_string_lossy().into_owned());
+        _env.set("LMEMORY_EMBED", "0");
+        _env.set("LMEMORY_NO_QUERY_LOG", String::new());
+        _env.set("LMEMORY_NO_CAPTURE", String::new());
+        _env.set("ZEROGROK_CHILD_RUN", String::new());
+        save_import_state(&ImportState { consent: true, distill: false, ..Default::default() }).unwrap();
+
+        let live_dir = crate::config::vault_state_dir(&vault).join("live");
+        let cwd = env::current_dir().unwrap().to_string_lossy().into_owned();
+        let sample_rows = [
+            serde_json::json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-29T09:00:00Z","content":format!("<USER_REQUEST>\n越界软链测试\n</USER_REQUEST>\nCommand Working Directory: {cwd}")}),
+            serde_json::json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"已完成测试响应。"}),
+        ];
+        let write_tx = |root: &Path, sid: &str| -> PathBuf {
+            let logs = root.join(sid).join(".system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            let tf = logs.join("transcript_full.jsonl");
+            fs::write(&tf, sample_rows.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+            tf
+        };
+        let make_outside_symlink = |sid: &str| -> PathBuf {
+            let real_dir = outside.join(sid);
+            write_tx(&outside, sid);
+            let link = brain.join(sid);
+            if link.exists() || link.is_symlink() {
+                if link.is_dir() && !link.is_symlink() { fs::remove_dir_all(&link).unwrap(); }
+                else { fs::remove_file(&link).unwrap(); }
+            }
+            std::os::unix::fs::symlink(&real_dir, &link).unwrap();
+            link.join(".system_generated/logs/transcript_full.jsonl")
+        };
+        let id_of = |sid: &str| crate::config::sha256_hex(format!("antigravity/{sid}").as_bytes());
+
+        // 1. enqueue rejects symlink transcript escaping brain root without creating .json/.source
+        let sid_enq = "aaaa1101-2222-4333-8444-555555555501";
+        let link_tf = make_outside_symlink(sid_enq);
+        let id_enq = id_of(sid_enq);
+        assert_eq!(
+            live::enqueue(&vault, "antigravity", sid_enq, &link_tf.to_string_lossy(), &cwd, "prompt", "越界软链测试").unwrap(),
+            None,
+            "enqueue must reject out-of-root symlink transcript"
+        );
+        assert!(!live_dir.join(format!("{id_enq}.json")).exists());
+        assert!(!live_dir.join(format!("{id_enq}.source")).exists());
+
+        // 2. Existing .json job whose transcript becomes an out-of-root symlink is dropped without retry
+        let sid_stuck = "aaaa1102-2222-4333-8444-555555555502";
+        let real_tf2 = write_tx(&brain, sid_stuck);
+        let id_stuck = live::enqueue(&vault, "antigravity", sid_stuck, &real_tf2.to_string_lossy(), &cwd, "prompt", "越界软链测试").unwrap().unwrap();
+        live::enqueue(&vault, "antigravity", sid_stuck, &real_tf2.to_string_lossy(), &cwd, "stop", "").unwrap();
+        make_outside_symlink(sid_stuck);
+        live::drain(&vault, Some(&id_stuck)).unwrap();
+        assert!(!live_dir.join(format!("{id_stuck}.json")).exists(), "unsafe .json job must be dropped");
+        assert!(live::status(&vault)["queue"].get("retry").is_none(), "no retry entries should remain");
+        assert!(!fs::read_dir(&excerpts_dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("aaaa1102")));
+
+        // 3. Existing .reflect job whose transcript becomes an out-of-root symlink is also dropped
+        let sid_ref = "aaaa1103-2222-4333-8444-555555555503";
+        let real_tf3 = write_tx(&brain, sid_ref);
+        let id_ref = live::enqueue(&vault, "antigravity", sid_ref, &real_tf3.to_string_lossy(), &cwd, "stop", "").unwrap().unwrap();
+        let ref_path = live_dir.join(format!("{id_ref}.reflect"));
+        fs::rename(live_dir.join(format!("{id_ref}.json")), &ref_path).unwrap();
+        make_outside_symlink(sid_ref);
+        live::drain(&vault, Some(&id_ref)).unwrap();
+        assert!(!ref_path.exists(), "unsafe .reflect job must be dropped");
+
+        // 4. Positive control: normal non-symlink transcript still enqueues and indexes normally
+        let sid_ok = "aaaa1104-2222-4333-8444-555555555504";
+        let tf_ok = write_tx(&brain, sid_ok);
+        let id_ok = live::enqueue(&vault, "antigravity", sid_ok, &tf_ok.to_string_lossy(), &cwd, "prompt", "越界软链测试").unwrap().unwrap();
+        live::enqueue(&vault, "antigravity", sid_ok, &tf_ok.to_string_lossy(), &cwd, "stop", "").unwrap();
+        live::drain(&vault, Some(&id_ok)).unwrap();
+        assert!(!live_dir.join(format!("{id_ok}.json")).exists());
+        let rec_ok: Value = serde_json::from_str(&fs::read_to_string(live_dir.join(format!("{id_ok}.receipt"))).unwrap()).unwrap();
+        assert_eq!(rec_ok["status"], "indexed");
+        assert!(fs::read_dir(&excerpts_dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("aaaa1104")));
+
+        // 5. Safety guard: job with active indexing ticket must NOT be silently dropped
+        let sid_idx = "aaaa1105-2222-4333-8444-555555555505";
+        let real_tf5 = write_tx(&brain, sid_idx);
+        let id_idx = live::enqueue(&vault, "antigravity", sid_idx, &real_tf5.to_string_lossy(), &cwd, "stop", "").unwrap().unwrap();
+        let idx_path = live_dir.join(format!("{id_idx}.json"));
+        let mut idx_val: Value = serde_json::from_str(&fs::read_to_string(&idx_path).unwrap()).unwrap();
+        idx_val["indexing"] = serde_json::json!({"files": {}, "state": {}, "ready": false, "settled": false, "review": false});
+        fs::write(&idx_path, serde_json::to_vec(&idx_val).unwrap()).unwrap();
+        make_outside_symlink(sid_idx);
+        assert!(live::drain(&vault, Some(&id_idx)).is_err(), "job with indexing ticket must fail instead of silent drop");
+        assert!(idx_path.exists(), "job with indexing ticket must be preserved");
+
+        // 6. Same-brain cross-session symlink (sidA -> sidB) is rejected on enqueue and dropped on drain
+        let sid_cross = "aaaa1106-2222-4333-8444-555555555506";
+        let cross_dir = brain.join(sid_cross);
+        std::os::unix::fs::symlink(brain.join(sid_ok), &cross_dir).unwrap();
+        let cross_tf = cross_dir.join(".system_generated/logs/transcript_full.jsonl");
+        let id_cross = id_of(sid_cross);
+        assert_eq!(
+            live::enqueue(&vault, "antigravity", sid_cross, &cross_tf.to_string_lossy(), &cwd, "prompt", "跨会话软链").unwrap(),
+            None,
+            "enqueue must reject same-brain cross-session symlink"
+        );
+        let real_cross_json = live_dir.join(format!("{id_cross}.json"));
+        let mut stuck_cross = idx_val.clone();
+        stuck_cross["sid"] = serde_json::json!(sid_cross);
+        stuck_cross["file"] = serde_json::json!(cross_tf);
+        stuck_cross.as_object_mut().unwrap().remove("indexing");
+        fs::write(&real_cross_json, serde_json::to_vec(&stuck_cross).unwrap()).unwrap();
+        live::drain(&vault, Some(&id_cross)).unwrap();
+        assert!(!real_cross_json.exists(), "same-brain cross-session symlink job must be dropped");
+        assert!(!fs::read_dir(&excerpts_dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("aaaa1106")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_agy_rejects_symlink_transcript_and_sibling_full_swap() {
+        let base = env::temp_dir().join(format!("lmemory-read-agy-sym-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)));
+        let _ = fs::remove_dir_all(&base);
+        let (brain, outside) = (base.join("brain"), base.join("outside"));
+        fs::create_dir_all(&brain).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let brain = fs::canonicalize(&brain).unwrap();
+        let outside = fs::canonicalize(&outside).unwrap();
+        let cwd = env::current_dir().unwrap().to_string_lossy().into_owned();
+        let mk_rows = |reply: &str| {
+            [
+                serde_json::json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-29T09:00:00Z","content":format!("<USER_REQUEST>\n软链读取测试\n</USER_REQUEST>\nCommand Working Directory: {cwd}")}),
+                serde_json::json!({"type":"PLANNER_RESPONSE","status":"DONE","content":reply}),
+            ]
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join("\n") + "\n"
+        };
+        let secret = outside.join("secret.jsonl");
+        fs::write(&secret, mk_rows("SECRET_OUTSIDE_TOKEN")).unwrap();
+
+        // 1. Real transcript.jsonl + symlinked sibling transcript_full.jsonl pointing outside
+        let logs1 = brain.join("bbbb1101-2222-4333-8444-555555555501/.system_generated/logs");
+        fs::create_dir_all(&logs1).unwrap();
+        let t1 = logs1.join("transcript.jsonl");
+        fs::write(&t1, mk_rows("SHORT_SAFE_REPLY")).unwrap();
+        std::os::unix::fs::symlink(&secret, logs1.join("transcript_full.jsonl")).unwrap();
+        assert!(read_agy(&t1, false, ActionFormat::Current).is_none(), "must reject symlinked transcript_full.jsonl swap");
+
+        // 2. Direct symlink transcript_full.jsonl
+        let logs2 = brain.join("bbbb1102-2222-4333-8444-555555555502/.system_generated/logs");
+        fs::create_dir_all(&logs2).unwrap();
+        let tf2 = logs2.join("transcript_full.jsonl");
+        std::os::unix::fs::symlink(&secret, &tf2).unwrap();
+        assert!(read_agy(&tf2, false, ActionFormat::Current).is_none(), "must reject direct symlink transcript_full.jsonl");
+
+        // 3. Symlinked session directory <sid>
+        let out_s3 = outside.join("bbbb1103-2222-4333-8444-555555555503");
+        let out_logs3 = out_s3.join(".system_generated/logs");
+        fs::create_dir_all(&out_logs3).unwrap();
+        fs::write(out_logs3.join("transcript_full.jsonl"), mk_rows("SECRET_DIR_TOKEN")).unwrap();
+        let link_s3 = brain.join("bbbb1103-2222-4333-8444-555555555503");
+        std::os::unix::fs::symlink(&out_s3, &link_s3).unwrap();
+        assert!(read_agy(&link_s3.join(".system_generated/logs/transcript_full.jsonl"), false, ActionFormat::Current).is_none(), "must reject symlinked session dir");
+
+        // 4. Positive control: regular transcript.jsonl + regular transcript_full.jsonl upgrades cleanly
+        let logs4 = brain.join("bbbb1104-2222-4333-8444-555555555504/.system_generated/logs");
+        fs::create_dir_all(&logs4).unwrap();
+        let t4 = logs4.join("transcript.jsonl");
+        fs::write(&t4, mk_rows("SHORT_V4")).unwrap();
+        fs::write(logs4.join("transcript_full.jsonl"), mk_rows("FULL_OK_REPLY")).unwrap();
+        let s4 = read_agy(&t4, false, ActionFormat::Current).expect("regular full upgrade must succeed");
+        assert!(s4.turns.iter().any(|t| t.answer.contains("FULL_OK_REPLY")));
+
+        // 5. Positive control: regular transcript.jsonl only (no transcript_full.jsonl), using uncanonicalized base path
+        let raw_logs5 = base.join("brain/bbbb1105-2222-4333-8444-555555555505/.system_generated/logs");
+        fs::create_dir_all(&raw_logs5).unwrap();
+        let t5 = raw_logs5.join("transcript.jsonl");
+        fs::write(&t5, mk_rows("SHORT_ONLY_OK")).unwrap();
+        let s5 = read_agy(&t5, false, ActionFormat::Current).expect("regular transcript.jsonl only must succeed");
+        assert!(s5.turns.iter().any(|t| t.answer.contains("SHORT_ONLY_OK")));
+
+        // 6. FIFO transcript must fail immediately via O_NONBLOCK without hanging
+        let logs6 = brain.join("bbbb1106-2222-4333-8444-555555555506/.system_generated/logs");
+        fs::create_dir_all(&logs6).unwrap();
+        let fifo6 = logs6.join("transcript_full.jsonl");
+        let fifo_c = std::ffi::CString::new(fifo6.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(read_agy(&fifo6, false, ActionFormat::Current).is_none(), "FIFO transcript must return None without blocking");
+
+        // 7. Symlinked logs and .system_generated directories are rejected
+        let out_logs7 = outside.join("logs7");
+        fs::create_dir_all(&out_logs7).unwrap();
+        fs::write(out_logs7.join("transcript_full.jsonl"), mk_rows("SECRET_LOGS")).unwrap();
+        let sg7 = brain.join("bbbb1107-2222-4333-8444-555555555507/.system_generated");
+        fs::create_dir_all(&sg7).unwrap();
+        std::os::unix::fs::symlink(&out_logs7, sg7.join("logs")).unwrap();
+        assert!(read_agy(&sg7.join("logs/transcript_full.jsonl"), false, ActionFormat::Current).is_none(), "symlinked logs dir must be rejected");
+
+        let out_sg8 = outside.join("sg8");
+        fs::create_dir_all(out_sg8.join("logs")).unwrap();
+        fs::write(out_sg8.join("logs/transcript_full.jsonl"), mk_rows("SECRET_SG")).unwrap();
+        let s8 = brain.join("bbbb1108-2222-4333-8444-555555555508");
+        fs::create_dir_all(&s8).unwrap();
+        std::os::unix::fs::symlink(&out_sg8, s8.join(".system_generated")).unwrap();
+        assert!(read_agy(&s8.join(".system_generated/logs/transcript_full.jsonl"), false, ActionFormat::Current).is_none(), "symlinked .system_generated dir must be rejected");
 
         let _ = fs::remove_dir_all(&base);
     }
