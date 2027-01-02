@@ -198,7 +198,7 @@ def project_args(params):
         value = value.strip()
         if (key == "cwd" or "/" in value or value in (".", "..")) and not value.startswith(("~", "/")):
             args[key] = os.path.abspath(value)
-    if params.get("name") == "lmemory_ask" and not (args.get("project") or args.get("cwd")):
+    if params.get("name") == "lmemory_ask" and args.get("route") != "raw" and not (args.get("project") or args.get("cwd")):
         cwd = Path.cwd()
         root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), None)
         # ~/projects is this Mac's multi-project parent, not a checkout to infer.
@@ -226,6 +226,8 @@ def client():
                 if any(os.getenv(key, "").strip().lower() in ("1", "true", "yes", "on")
                        for key in ("LMEMORY_NO_CAPTURE", "LMEMORY_NO_QUERY_LOG", "ZEROGROK_CHILD_RUN")):
                     params.setdefault("_meta", {})["lmemory/noLog"] = True
+                if os.getenv("LMEMORY_RAW_HISTORY", "").strip().lower() in ("0", "off", "false", "no"):
+                    params.setdefault("_meta", {})["lmemory/rawHistory"] = False
                 # This private incremental encoding assumes a dedicated worker.
                 if isinstance(params.get("_meta"), dict):
                     params["_meta"].pop("lmemory/delta", None)

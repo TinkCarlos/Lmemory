@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 __version__ = "2.6.0"
-ROUTES = ("search", "evidence", "preference", "correction", "memory", "project", "suggest")
+ROUTES = ("search", "evidence", "preference", "correction", "memory", "project", "suggest", "raw")
 
 
 def router_dir() -> Path:

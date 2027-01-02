@@ -7,7 +7,7 @@ description: Route knowledge-dependent tasks to the smallest current evidence se
 
 Use the installed native `lmemory` command. Run `lmemory status` and `lmemory ask "<question>" --route search --project <root>`. To use an explicit vault, set `OBSIDIAN_VAULT`.
 
-1. **Status & route**: run `status` first (relay any `host_action:` line; never print secrets), then pick one route (`status|preference|correction|memory|project|search`).
+1. **Status & route**: run `status` first (relay any `host_action:` line; never print secrets), then pick one route (`status|preference|correction|memory|project|search|raw`). When memory misses or looks inaccurate/incomplete, call `route="raw"` / `--route raw` to search raw local agent transcripts (never overriding active rules).
 2. **Query shape**: `correction`/project rules = concrete subject + constraint keywords (no filler); `search` = one short sentence (subject + action + evidence); exact IDs verbatim. Query project rules and cross-project precedents separately.
 3. **Evaluate receipt**:
    - `canonical_match: true` → cite `canonical_source`. `host_prompt:` → ask user and stop.

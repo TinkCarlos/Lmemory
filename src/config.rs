@@ -17,6 +17,7 @@ pub const ROUTES: &[&str] = &[
     "memory",
     "project",
     "suggest",
+    "raw",
 ];
 
 pub fn home_dir() -> PathBuf {
@@ -507,6 +508,30 @@ pub fn strict_mode(vault: &Path) -> bool {
     )
 }
 
+pub fn raw_history_enabled(vault: &Path) -> bool {
+    if RAW_HISTORY_DISABLED.get() {
+        return false;
+    }
+    if let Ok(v) = env::var("LMEMORY_RAW_HISTORY") {
+        let low = v.trim().to_lowercase();
+        if matches!(low.as_str(), "0" | "off" | "false" | "no") {
+            return false;
+        }
+        if matches!(low.as_str(), "1" | "on" | "true" | "yes") {
+            return true;
+        }
+    }
+    match vault_settings(vault)
+        .get("raw_history")
+        .map(|s| s.to_lowercase())
+        .as_deref()
+    {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => true,
+    }
+}
+
 pub fn env_flag_on(name: &str, default_on: bool) -> bool {
     match env::var(name) {
         Ok(v) => {
@@ -525,10 +550,20 @@ pub fn env_flag_on(name: &str, default_on: bool) -> bool {
 
 thread_local! {
     static NO_REQUEST_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RAW_HISTORY_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn without_query_log<T>(f: impl FnOnce() -> T) -> T {
     NO_REQUEST_LOG.with(|flag| {
+        let previous = flag.replace(true);
+        let result = f();
+        flag.set(previous);
+        result
+    })
+}
+
+pub(crate) fn without_raw_history<T>(f: impl FnOnce() -> T) -> T {
+    RAW_HISTORY_DISABLED.with(|flag| {
         let previous = flag.replace(true);
         let result = f();
         flag.set(previous);
@@ -1026,6 +1061,38 @@ mod tests {
             assert!(matches!(cas_write_file(&sym, Some(&sha_t), b"overwrite\n"), Err(CasWriteError::Io(_))));
             assert!(fs::symlink_metadata(&sym).unwrap().file_type().is_symlink());
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn raw_history_enabled_respects_settings_env_and_one_way_disable() {
+        let _env_guard = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env_guard = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-raw-history-cfg-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(13)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        env_guard.remove("LMEMORY_RAW_HISTORY");
+
+        assert!(ROUTES.contains(&"raw"));
+        assert_eq!(ROUTES.len(), 8);
+        assert!(raw_history_enabled(&base));
+
+        fs::write(base.join("lmemory-settings.psv"), "raw_history|off\n").unwrap();
+        assert!(!raw_history_enabled(&base));
+
+        env_guard.set("LMEMORY_RAW_HISTORY", "1");
+        assert!(raw_history_enabled(&base));
+        assert!(!without_raw_history(|| raw_history_enabled(&base)));
+        assert!(raw_history_enabled(&base));
+
+        env_guard.set("LMEMORY_RAW_HISTORY", "off");
+        fs::write(base.join("lmemory-settings.psv"), "raw_history|on\n").unwrap();
+        assert!(!raw_history_enabled(&base));
 
         let _ = fs::remove_dir_all(&base);
     }

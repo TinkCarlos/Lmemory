@@ -2,6 +2,8 @@
 
 ## 版本记录
 
+- `20270102-raw-transcript-search` · 2027-01-02 · 新增 · 已实现、隔离实测并按 S0554 上线本机（二进制 `72c0fb4915e5`） · 完成 `REG-63`–`REG-67` 验收（`REG-63`–`REG-66` 全通过；`REG-67` 完成 `2.97 GiB` 冷建/热查与 `942` 题对照，`G1.3` 全零违例，热查 P50 `59.02ms`/P95 `158.45ms` 获用户确认接受，路径 A 未归档真库盲样 `n=2` 待独立未导入快照补足 `n=40`） · 来源：[需求文档](../.talking-us/20270102-1731-Lmemory-全Agent原对话检索-详细需求文档.md) / [开发设计](../.talking-us/20270102-1731-Lmemory-全Agent原对话检索-开发设计文档.md) · 代码快照：`main` `57b7407`（v2.6.0）。
+
 - `20261229-v2-native` · 2026-12-29 13:00 +08:00 · 延续 REG-46 至 REG-48。以下为本地候选新增验收范围，逐项实测结果以交付报告为准。
   - **REG-52** 对照已批准的真实记录、旧页和索引。分别验证部分覆盖、跨日、无新增、迟到终态、旧中断问答与人工补录。仅有工具动作或过程说明的轮次不计入覆盖分母。
   - **REG-53** 分别核对禁采、明确清除、项目排除、同项目跨库切换、源文件改写、授权变化与中断恢复。恢复只完成未确认步骤。测试时保留无关文件摘要和数据库复查结果。
@@ -228,3 +230,17 @@ Token 按 o200k_base，计请求、响应、问题、固定核实、实际展开
 **授权与条件。** 仅用授权的本地真实样本，分离 HOME、状态、缓存和库快照，评测关闭采集与查询日志。写路径在另行允许的隔离环境验证，不关闭真实库保护。造数、Mock、故障注入、真实外发与付费调用均待单独许可。表中脚本为相关位置，实施时按用例过滤，不宣称已存在所有断言。复杂验收先按 test-case 核实入口、编用例、逐条实跑并校验。未执行、缺样本、未知、失败分别记账。
 
 **既有证据边界。** REG-35 的 942 问和 85 个中文会话只作回归。按源会话整体隔离，不能用题号、来源页、标准答案或未来追问构造检索提示。完整证据不能通过放大拒答来换取。协议、客户端展开、模型实际阅读、主路径和完整往返分别出数。
+
+---
+
+## REG-63 至 REG-67 全 Agent 原对话兜底与显式追查回归清单
+
+**20270102-raw-transcript-search · 2027-01-02 · 已实现并完成隔离+在线验收（本机二进制 `72c0fb4915e5`）**。对应 `REQ-24`–`REQ-28`（详见 [需求文档](../.talking-us/20270102-1731-Lmemory-全Agent原对话检索-详细需求文档.md) 与 [开发设计](../.talking-us/20270102-1731-Lmemory-全Agent原对话检索-开发设计文档.md)），原 `REG-01`–`REG-62` 不变。
+
+| 回归与需求 | 入口与样本 | 关键正向、反向与失败断言 | 状态 |
+|---|---|---|---|
+| `REG-63` / `REQ-24`、`AC-24` | 隔离库 + CLI `ask`/`route` + stdio `lmemory_ask`（`compact` & `full_schema`） | 路径 A 无命中升级 `memory: related`；路径 B `route=raw` 绕过旧高分摘要直查原对话；别名锁/有效 `guardrail`（含 `present_rule_supplement()`）不触发路径 A；虚构词诚实 `none`；预算满必显 `history: partial`；64 组合紧凑 Schema 全 `<= 1500B` | 已通过（`route::tests` 8/8、`mcp::tests::reg6` 6/6、64 组合紧凑 Schema 全 `<=1494B`，在线共享 MCP `route=raw` 端到端通过） |
+| `REG-64` / `REQ-25`、`AC-25` | 7 端真实格式样本（含 `.jsonl.zst`、OpenCode WAL、Gemini JSON/JSONL、Pi v3 tree + `10 MiB` base64 行、半行 Codex、软链 Claude） | 7 端全命中；>90 天已归档旧会话遗漏细节可补查；`thinking`/冗长工具输出/`subagents` 零命中；增量同步、容错跳过、软链拒读与删库自动重建通过；`FOREIGN KEY = 0`；记忆库 Markdown 与 `recall-<hash>.sqlite` 零改动 | 已通过（`transcripts::tests` 5/5、`import::tests` 覆盖 7 端格式/`10 MiB` 大行桥接/半行容错/软链拒读/自会话跳过/删库重建，`FOREIGN KEY=0`，记忆库零修改） |
+| `REG-65` / `REQ-26`、`AC-26` | 项目 A/B/无项目跨端样本 + 含 `/Users/...` 与代码块的回答 | 带 `project=A` 先仅返 A；A 无命中自动扩全项目并标注 `scope_widened: all_agents` 与 Agent/项目；默认完整保留路径与代码块，`LMEMORY_REDACT=1` 恢复脱敏；永不标 `direct`、不改规则 | 已通过（同项目优先与自动扩全项目 `scope_widened: all_agents`、默认保留路径与代码块、`LMEMORY_REDACT=1` 脱敏、永不标 `direct`） |
+| `REG-66` / `REQ-27`、`AC-27` | 干净无 `consent` 环境 + `#不记`/`--exclude-root`/`session_opt_out`/`/tmp` + HTTP/`doctor`/共享桥 `_meta["lmemory/noLog"]`/`LMEMORY_STRICT=1`/`LMEMORY_RAW_HISTORY=0` | 默认开启可命中，关闭开关后零原对话返回；无 `consent` 时 `--exclude-root` 持久化且不误伤单次 `--distill`；4 类排除路径 A/B 命中均 `= 0`（含入库后追加即时清零）；HTTP/`doctor`/noLog/strict 零泄露零建库 | 已通过（`import::tests::reg6` 3/3、`import::privacy::tests` 2/2；无 `consent` 仅 `--exclude-root` 提前返回 `exclusions_only` 零写库；HTTP/`doctor`/`noLog`/`strict`/`raw_history=0` 五入口零泄露零建库；`exclude_sig` 跨项目即时清零 0 残留） |
+| `REG-67` / `REQ-28`、`AC-28` | 隔离代表性/3.0 GiB 副本 + 既有 942 题（`noLog` 与常规命中） | 实测记录 `G1.1` 召回率、`G1.2` 常规/热查/冷启动 P50/P95（冻结阈值）及 `G1.3` 全零违例；无真实样本项继续标 `待测` | 已实测并获准上线（`7,766` 文件/`2,974.96 MiB` 隔离快照：冷启有界 Path A `732.78ms`/Path B `561.16ms` 均含 `history: partial`；全量冷建 `41.05s`、峰值 RSS `186.7 MiB`、DB `231 MiB`、`errors=0`；热查 v2 合并 P50 `59.02ms`/P95 `158.45ms`、防抖后重扫 P50 `279.49ms`/P95 `585.36ms`，高于原 `<20ms` 设计估标并经用户确认接受；755 精确集与 940/942 `noLog` 均 `diffs=0`，`cand-raw` 高置信 858 题零回退、负例 50 题 `direct=0`；`G1.1` `route=raw` 40/40 命中/38 精确、虚构负例双路由 30/30 `none`；路径 A 未归档真库样本仅抽得 `n=2` [1/1 antigravity]，`n=40` 待独立未导入快照补测） |

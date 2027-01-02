@@ -668,7 +668,11 @@ fn history_settings(scope:&Scope,opts:&std::collections::BTreeMap<&str,&str>)->R
         scope.save("history.json",&current)?;
         if history(scope.vault,scope.root).as_ref()!=Some(&current){return Err("history setting readback failed".into());}
     }
-    Ok(json!({"read":current.read,"send":current.send,"backfill":current.backfill,"reminders":current.reminders,"revision":current.revision}))
+    let mut out = json!({"read":current.read,"send":current.send,"backfill":current.backfill,"reminders":current.reminders,"revision":current.revision});
+    if opts.contains_key("--read") || opts.contains_key("--send") {
+        out["note"] = json!("read-only raw history is now enabled globally by default via LMEMORY_RAW_HISTORY");
+    }
+    Ok(out)
 }
 
 fn command(vault: &Path, args: &[String]) -> Result<Value> {

@@ -102,14 +102,84 @@ fn action(t: &mut RawTurn, name: &str, args: &Value) {
     push_turn_action(&mut t.actions, summarize_tool_action(name, &payload, ActionFormat::Current), ActionFormat::Current);
 }
 
-pub(super) fn read_opencode(path: &Path, only: Option<&str>) -> Result<Vec<RawSession>, String> {
+pub(crate) fn read_opencode(path: &Path, only: Option<&str>) -> Result<Vec<RawSession>, String> {
     read_opencode_rows(path,only,false)
 }
-pub(super) fn read_opencode_rows(path:&Path,only:Option<&str>,final_only:bool)->Result<Vec<RawSession>,String>{
+fn check_opencode_regular(path: &Path) -> Result<(), String> {
     if !fs::symlink_metadata(path).map_err(|e| e.to_string())?.is_file() {
         return Err("expected a regular database file".into());
     }
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    match fs::symlink_metadata(&wal) {
+        Ok(meta) if !meta.is_file() => Err("expected a regular WAL file".into()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenCodeChanged {
+    pub(crate) session_id: String,
+    pub(crate) updated_ms: i64,
+}
+pub(crate) fn list_opencode_changed_sessions(
+    path: &Path,
+    watermark_ms: i64,
+) -> Result<(Vec<OpenCodeChanged>, i64, HashSet<String>), String> {
+    check_opencode_regular(path)?;
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+    db.busy_timeout(std::time::Duration::from_millis(5_000)).map_err(|e| e.to_string())?;
+    db.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY; BEGIN")
+        .map_err(|e| e.to_string())?;
+    let v2: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_v2')", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    let table = if v2 { "session_v2" } else { "session" };
+    let has_updated = {
+        let mut stmt = db.prepare(&format!("PRAGMA table_info({table})")).map_err(|e| e.to_string())?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?;
+        let mut found = false;
+        for c in cols {
+            if c.map_err(|e| e.to_string())? == "time_updated" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    let sql = if has_updated {
+        format!("SELECT id, COALESCE(time_updated, 0) AS u FROM {table} WHERE parent_id IS NULL ORDER BY u DESC")
+    } else {
+        let msg_table = if v2 { "session_message" } else { "message" };
+        format!(
+            "SELECT s.id, COALESCE((SELECT MAX(m.time_created) FROM {msg_table} m WHERE m.session_id = s.id), 0) AS u FROM {table} s WHERE s.parent_id IS NULL ORDER BY u DESC"
+        )
+    };
+    let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut changed = Vec::new();
+    let mut max_updated = 0i64;
+    let mut all_ids = HashSet::new();
+    for row in rows {
+        let (session_id, updated_ms) = row.map_err(|e| e.to_string())?;
+        if updated_ms > max_updated {
+            max_updated = updated_ms;
+        }
+        if watermark_ms <= 0 || updated_ms >= watermark_ms {
+            changed.push(OpenCodeChanged { session_id: session_id.clone(), updated_ms });
+        }
+        all_ids.insert(session_id);
+    }
+    Ok((changed, max_updated, all_ids))
+}
+pub(super) fn read_opencode_rows(path:&Path,only:Option<&str>,final_only:bool)->Result<Vec<RawSession>,String>{
+    check_opencode_regular(path)?;
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+    db.busy_timeout(std::time::Duration::from_millis(5_000)).map_err(|e| e.to_string())?;
     db.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY; BEGIN")
         .map_err(|e| e.to_string())?;
     let v2: bool = db
@@ -379,13 +449,38 @@ impl GeminiLog {
 }
 
 fn read_gemini(path: &Path) -> Result<Vec<RawSession>, String> {
+    read_gemini_opts(path, false)
+}
+
+pub(crate) fn read_gemini_tolerant(path: &Path) -> Result<Vec<RawSession>, String> {
+    read_gemini_opts(path, true)
+}
+
+fn read_gemini_opts(path: &Path, tolerant: bool) -> Result<Vec<RawSession>, String> {
     let mut log = GeminiLog::default();
-    let reader = BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
+    let file = open_regular_nofollow(path).ok_or_else(|| "cannot open regular history file".to_string())?;
+    let mut reader = BufReader::new(file);
     if path.extension().is_some_and(|e| e == "jsonl") {
-        for line in reader.lines() {
-            let line = line.map_err(|e| e.to_string())?;
+        let mut buf = Vec::new();
+        loop {
+            let line = match read_line_bounded(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES) {
+                Ok(BoundedLine::Eof) => break,
+                Ok(BoundedLine::TooLong) => continue,
+                Ok(BoundedLine::Line(line)) => line,
+                Err(e) if tolerant && e.kind() == std::io::ErrorKind::InvalidData => continue,
+                Err(_) if tolerant => break,
+                Err(e) => return Err(e.to_string()),
+            };
             if !line.trim().is_empty() {
-                log.record(serde_json::from_str(&line).map_err(|e| e.to_string())?)?;
+                match serde_json::from_str(&line) {
+                    Ok(row) => {
+                        if let Err(e) = log.record(row) {
+                            if !tolerant { return Err(e); }
+                        }
+                    }
+                    Err(e) if !tolerant => return Err(e.to_string()),
+                    Err(_) => continue,
+                }
             }
         }
     } else {
@@ -435,7 +530,7 @@ fn read_gemini(path: &Path) -> Result<Vec<RawSession>, String> {
     }
 }
 
-pub(super) fn opencode_path() -> PathBuf {
+pub(crate) fn opencode_path() -> PathBuf {
     env::var("LMEMORY_OPENCODE_DB").map(|s| expand_tilde(&s)).unwrap_or_else(|_| {
         env::var("XDG_DATA_HOME")
             .ok()

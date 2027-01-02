@@ -209,6 +209,7 @@ fn prepare_call(r: &mut Value) -> io::Result<()> {
         }
     }
     if ask
+        && args.get("route").and_then(Value::as_str) != Some("raw")
         && !["project", "cwd"].iter().any(|k| {
             args.get(*k)
                 .and_then(Value::as_str)
@@ -240,6 +241,15 @@ fn prepare_call(r: &mut Value) -> io::Result<()> {
     .any(|k| env_flag_on(k, false))
     {
         meta.insert("lmemory/noLog".into(), json!(true));
+    }
+    if matches!(
+        env::var("LMEMORY_RAW_HISTORY")
+            .ok()
+            .map(|s| s.trim().to_lowercase())
+            .as_deref(),
+        Some("0" | "off" | "false" | "no")
+    ) {
+        meta.insert("lmemory/rawHistory".into(), json!(false));
     }
     Ok(())
 }
@@ -646,5 +656,81 @@ pub(crate) fn cli(v: Option<&Path>, args: &[String]) -> i32 {
             eprintln!("lmemory shared: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CwdGuard(PathBuf);
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = env::set_current_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn prepare_call_skips_cwd_injection_for_raw_and_tightens_raw_history_one_way() {
+        let _lock = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let orig_cwd = env::current_dir().unwrap();
+        let _cwd = CwdGuard(orig_cwd);
+
+        let base = env::temp_dir().join(format!(
+            "lmemory-bridge-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let repo = base.join("repo");
+        let non_git = base.join("plain");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&non_git).unwrap();
+        _env.set("HOME", &home);
+        _env.remove("LMEMORY_RAW_HISTORY");
+
+        // Git dir assertions
+        env::set_current_dir(&repo).unwrap();
+        let canon_repo = env::current_dir().unwrap();
+
+        let mut search_req = json!({"params": {"name": "lmemory_ask", "arguments": {"route": "search", "query": "q"}}});
+        prepare_call(&mut search_req).unwrap();
+        assert_eq!(search_req["params"]["arguments"]["project"], json!(canon_repo));
+
+        let mut raw_missing = json!({"params": {"name": "lmemory_ask", "arguments": {"route": "raw", "query": "q"}}});
+        prepare_call(&mut raw_missing).unwrap();
+        assert!(raw_missing["params"]["arguments"].get("project").is_none());
+
+        let mut raw_explicit = json!({"params": {"name": "lmemory_ask", "arguments": {"route": "raw", "query": "q", "project": "/work/explicit"}}});
+        prepare_call(&mut raw_explicit).unwrap();
+        assert_eq!(raw_explicit["params"]["arguments"]["project"], json!("/work/explicit"));
+
+        _env.set("LMEMORY_RAW_HISTORY", "0");
+        let mut raw_off = json!({"params": {"name": "lmemory_ask", "arguments": {"route": "raw", "query": "q"}}});
+        prepare_call(&mut raw_off).unwrap();
+        assert_eq!(raw_off["params"]["_meta"]["lmemory/rawHistory"], json!(false));
+
+        _env.set("LMEMORY_RAW_HISTORY", "1");
+        let mut raw_on = json!({"params": {"name": "lmemory_ask", "arguments": {"route": "raw", "query": "q"}}});
+        prepare_call(&mut raw_on).unwrap();
+        assert!(raw_on["params"]["_meta"].get("lmemory/rawHistory").is_none());
+
+        // Non-Git dir assertions (only when no ancestor happens to contain .git)
+        env::set_current_dir(&non_git).unwrap();
+        let plain_cwd = env::current_dir().unwrap();
+        if plain_cwd.ancestors().all(|p| !p.join(".git").exists()) {
+            let mut plain_search = json!({"params": {"name": "lmemory_ask", "arguments": {"route": "search", "query": "q"}}});
+            prepare_call(&mut plain_search).unwrap();
+            assert!(plain_search["params"]["arguments"].get("project").is_none());
+
+            let mut plain_raw = json!({"params": {"name": "lmemory_ask", "arguments": {"route": "raw", "query": "q"}}});
+            prepare_call(&mut plain_raw).unwrap();
+            assert!(plain_raw["params"]["arguments"].get("project").is_none());
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

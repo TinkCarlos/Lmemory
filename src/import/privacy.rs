@@ -127,7 +127,9 @@ fn correction_candidate_blocked(v: &Path, rule_meta: &BTreeMap<String, String>, 
         return true;
     }
     if let Some(ref s) = import_st {
-        if !s.consent || (!rule_root.is_empty() && matches_exclusion(rule_root, &s.exclude_roots)) {
+        if (!s.is_exclusion_only() && !s.consent)
+            || (!rule_root.is_empty() && matches_exclusion(rule_root, &s.exclude_roots))
+        {
             return true;
         }
     }
@@ -152,7 +154,9 @@ fn correction_candidate_blocked(v: &Path, rule_meta: &BTreeMap<String, String>, 
         if !same_proj { continue; }
         let agent = canonical_agent(agent_raw);
         if let Some(ref s) = import_st {
-            if !s.includes(agent) || matches_exclusion(cand_root, &s.exclude_roots) {
+            if (!s.is_exclusion_only() && !s.includes(agent))
+                || matches_exclusion(cand_root, &s.exclude_roots)
+            {
                 return true;
             }
         }
@@ -266,10 +270,14 @@ pub(crate) fn hidden(v: &Path, meta: &BTreeMap<String, String>) -> bool {
     match state_dir().join("import.json").try_exists() {
         Ok(false) => false,
         Ok(true) => read_import_state().map_or(true, |s| {
-            s.applies_to(v)
-                && (!s.consent
-                    || !s.includes(agent)
-                    || matches_exclusion(get("project_root"), &s.exclude_roots))
+            if s.is_exclusion_only() {
+                matches_exclusion(get("project_root"), &s.exclude_roots)
+            } else {
+                s.applies_to(v)
+                    && (!s.consent
+                        || !s.includes(agent)
+                        || matches_exclusion(get("project_root"), &s.exclude_roots))
+            }
         }),
         Err(_) => true,
     }
@@ -935,6 +943,70 @@ mod tests {
         ).unwrap();
         let g_alias = "---\ntitle: 别名规则\ntype: guardrail\nstatus: active\nsource: lmemory-guardrails-extract\nproject_root: /work/c\n---\n\n- 出处：[[05 时间日志/会话摘录/2026-12-18d｜别名退订]]\n";
         assert_eq!(hidden_page_reason(&vault, &split_frontmatter(g_alias).0, g_alias), Some("opted_out_or_secret"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exclusion_only_import_state_only_blocks_excluded_roots() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!(
+            "lmemory-priv-excl-only-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(17)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("vault");
+        let state = base.join("state");
+        fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        _env.set("LMEMORY_STATE_DIR", &state);
+        _env.set("LMEMORY_NO_CAPTURE", "1");
+
+        let ex_b = "---\ntitle: B摘录\ntype: session-excerpt\nstatus: imported\ndate: 2026-12-17\nagent: codex\nsession: s-b\nproject_root: /work/b\n---\n";
+        let ex_excl = "---\ntitle: 排除摘录\ntype: session-excerpt\nstatus: imported\ndate: 2026-12-17\nagent: codex\nsession: s-ex\nproject_root: /work/excluded\n---\n";
+        let (ex_b_meta, _) = split_frontmatter(ex_b);
+        let (ex_excl_meta, _) = split_frontmatter(ex_excl);
+
+        fs::write(
+            vault.join("05 时间日志/会话摘录/2026-12-17｜B候选.md"),
+            "---\ntitle: B候选\ntype: correction-candidates\nstatus: provisional\ndate: 2026-12-17\nsource: lmemory-hook\n---\n\n- lmemory-candidate {\"agent\":\"codex\",\"session\":\"s-b\",\"project_root\":\"/work/b\"}\n",
+        ).unwrap();
+        fs::write(
+            vault.join("05 时间日志/会话摘录/2026-12-17｜排除候选.md"),
+            "---\ntitle: 排除候选\ntype: correction-candidates\nstatus: provisional\ndate: 2026-12-17\nsource: lmemory-hook\n---\n\n- lmemory-candidate {\"agent\":\"codex\",\"session\":\"s-ex\",\"project_root\":\"/work/excluded\"}\n",
+        ).unwrap();
+        let g_b = "---\ntitle: B规则\ntype: guardrail\nstatus: active\nsource: lmemory-guardrails-extract\nproject_root: /work/b\n---\n\n- 出处：[[05 时间日志/会话摘录/2026-12-17｜B候选]]\n";
+        let g_excl = "---\ntitle: 排除规则\ntype: guardrail\nstatus: active\nsource: lmemory-guardrails-extract\nproject_root: /work/excluded\n---\n\n- 出处：[[05 时间日志/会话摘录/2026-12-17｜排除候选]]\n";
+        let g_glob_excl = "---\ntitle: 全局排除规则\ntype: guardrail\nstatus: active\nscope: global\nsource: lmemory-guardrails-extract\n---\n\n- 出处：[[05 时间日志/会话摘录/2026-12-17｜排除候选]]\n";
+
+        // 1) Exclusion-only state: allows /work/b, blocks /work/excluded.
+        fs::write(
+            state.join("import.json"),
+            serde_json::json!({"consent": false, "exclude_roots": ["/work/excluded"]}).to_string(),
+        ).unwrap();
+        assert!(!hidden(&vault, &ex_b_meta));
+        assert!(hidden(&vault, &ex_excl_meta));
+        assert_eq!(hidden_page_reason(&vault, &split_frontmatter(g_b).0, g_b), None);
+        assert_eq!(hidden_page_reason(&vault, &split_frontmatter(g_excl).0, g_excl), Some("opted_out_or_secret"));
+        assert_eq!(hidden_page_reason(&vault, &split_frontmatter(g_glob_excl).0, g_glob_excl), Some("opted_out_or_secret"));
+
+        // 2) consent: false with agents still blocks everything.
+        fs::write(
+            state.join("import.json"),
+            serde_json::json!({"consent": false, "agents": ["codex"]}).to_string(),
+        ).unwrap();
+        assert!(hidden(&vault, &ex_b_meta));
+        assert_eq!(hidden_page_reason(&vault, &split_frontmatter(g_b).0, g_b), Some("opted_out_or_secret"));
+
+        // 3) Real revoke (with `at`) still blocks everything.
+        fs::write(
+            state.join("import.json"),
+            serde_json::json!({"consent": false, "at": "2026-12-31T07:55:10+00:00"}).to_string(),
+        ).unwrap();
+        assert!(hidden(&vault, &ex_b_meta));
+        assert_eq!(hidden_page_reason(&vault, &split_frontmatter(g_b).0, g_b), Some("opted_out_or_secret"));
 
         let _ = fs::remove_dir_all(&base);
     }

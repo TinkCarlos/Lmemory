@@ -2,6 +2,8 @@
 
 ## 版本记录
 
+- `20270102-raw-transcript-search` · 2027-01-02 · 新增 · 已实现并按 S0554 本机上线验收（二进制 `72c0fb4915e5`） · 影响 `ROUTES`、`ask`/`route`/`lmemory_ask`、新增 `lmemory transcripts`、共享桥项目注入与 `LMEMORY_RAW_HISTORY` 开关 · 来源：`.talking-us/20270102-1731-Lmemory-全Agent原对话检索-详细需求文档.md` 与 `开发设计文档.md`（`REQ-24..28` / `AC-24..28`） · 代码快照：`main` `57b7407`（v2.6.0） · 已完成 `REG-63`–`REG-67` 隔离与在线验收（替代 `REQ-18` 旧 2 端只读扫描路径，保留 `REQ-19` `backfill`/`reminders` 独立）。
+
 - `20261229-v2-native` · 2026-12-29 13:00 +08:00 · 2.5.5 本地候选。原生入口和权限开关见 [会话采集](AUTO_CAPTURE.md) 与 [团队部署](TEAM.md)。以下命令使用候选程序，实际安装前先核对程序摘要。
   - `lmemory [--vault ABS] install --apps LIST [--lang zh|en] [--dry-run]` 安装原生程序、模板和显选客户端。LIST 用逗号分隔，支持 codex、antigravity、gemini、claude、claude-desktop、cursor、pi、opencode。OpenCode 只安装宿主转发器，新增渠道还需已有授权与单独的 `capture enable-opencode-local`。安装不自动同意历史导入或后台提炼。
   - `repair [--apps LIST] [--shared] [--timer] [--dry-run]` 按当前版本检查配置。共享限 macOS 默认本地范围。仅迁移可核实的已有定时任务。未显选客户端只迁移已有共享入口和已有钩子。`rollback` 恢复上批，`uninstall` 逆序恢复各批，保留记忆库。共享端使用 `shared client|serve|check|drain`，排队超时 `-32001` 与排空拒绝 `-32002` 表示尚未提交。断线后结果未知的写请求须先查回执。
@@ -238,3 +240,18 @@ REG-35 沿用同一实验开关与私有 stdio 参数。客户端在用户输入
 参数与当前库、项目、候选类型、版本不一致时统一返回不可用，不泄露其他项目对象。首次停用写 D07 排除记录并读回，重复请求返回已停用。回退只允许本项目已验证的版本，当前指针并发变化则返回冲突，原版本不动。审计写入失败或回执丢失按 D07、N07 对账。同次暂不提醒由宿主处理，无可信写入口时仅本次生效。
 
 新增控制失败时工具退出非零并给原因，不得在团队 HTTP、只读客户端、网页查看器或知识库内容中发起。无 WebSocket、公开回调或新增团队权限。原有 `tools/list + instructions` 两种编码均须保持不超过 1500 字节。
+
+---
+
+## 全 Agent 原对话兜底与显式追查契约（`20270102-raw-transcript-search`）
+
+**2027-01-02 · 已实现并本机上线验收**（二进制 SHA-256 `72c0fb4915e5`）。对应 `REQ-24`–`REQ-28`（详见 [需求文档](../.talking-us/20270102-1731-Lmemory-全Agent原对话检索-详细需求文档.md) 与 [开发设计](../.talking-us/20270102-1731-Lmemory-全Agent原对话检索-开发设计文档.md)）。
+
+- **路由扩展**：`ROUTES` 新增 `"raw"`（`src/config.rs:12`），同步 `sdk/lmemory/__init__.py`、`sdk/js/index.d.ts` 与 `full_schema` 枚举（HTTP 团队服务不暴露 `"raw"`）。
+- **双触发入口**：
+  - 路径 A（自动兜底）：仅本机 CLI/stdio 的 `search`/`evidence` 在无 `memory: direct`、无有效 `guardrail`/`correction`（含 `present_rule_supplement()` 降标场景）、无冲突、非 `strict` 且返回 `memory: none`/`low`/`partial`/缺完整标识符时触发；记忆库 `none` 但原对话命中时首行转为 `memory: related`，未扫完必附 `history: partial`。
+  - 路径 B（显式追查）：`lmemory ask <q> --route raw [--project P|--cwd DIR|--all-projects]`、`lmemory route [--compact] raw <q>`、stdio MCP `lmemory_ask(query, route="raw", project?)` 直查 7 端全历史原对话（不被高分摘要或别名锁截断）。
+- **本机运维命令**：`lmemory transcripts <sync|status|rebuild> [--background] [--json]`（仅读写库外缓存索引，纯只读原对话）。
+- **开关与禁读**：`LMEMORY_RAW_HISTORY` > `<vault>/lmemory-settings.psv` 的 `raw_history` > 默认开启（`true`）；HTTP、`doctor`、`strict=1` 与 `config::no_query_log()`（含共享桥 `_meta["lmemory/noLog"]`）一票否决禁读且零建库。HTTP 调用 `route=raw` 返回 `isError=true`。无 `--consent` 仅执行 `lmemory import --exclude-root <PATH>`（可带 `--vault`/`--json`/`--dry-run`）时仅持久化 `exclude_roots` 并立即返回 `reason: "exclusions_only", pages: 0`，不扫描或修改记忆库。
+- **共享桥特例**：`src/mcp/bridge.rs` 与 `extras/shared-mcp/shared.py` 仅在 `route != "raw"` 时向缺省 `project` 注入当前 Git `cwd`；`route == "raw"` 省略 `project`（或传 `"all"`/`"*"`）直跨全项目；客户端显式关闭 `LMEMORY_RAW_HISTORY` 时单向透传 `_meta["lmemory/rawHistory"]=false`。只读本地 stdio 允许执行只读原对话查询（不含 `REQ-19` `archive_hit` 补提炼）。
+- **紧凑 MCP Schema 预算（复用 `route`，零新增属性）**：`reflect=true, zh` 改为 `"先查 route=search(raw=chats) project=/abs/path"`（`1494B <= 1500B`），`reflect=true, en` 改为 `"route=search(raw=chats) project=/abs/path"`（`1481B`），`reflect=false, zh` 改为 `"先查 route=search(raw=chats) project绝对路径 query原话"`（`1449B`），`reflect=false, en` 改为 `"route=search(raw=chats) project=full path query=user words"`（`1429B`）。

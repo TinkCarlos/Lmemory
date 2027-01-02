@@ -2,6 +2,8 @@
 
 ## 版本记录
 
+- `20270102-raw-transcript-search` · 2027-01-02 · 新增 · 已实现并实测上线（二进制 `72c0fb4915e5`） · `recall-rust-v6` 零表改动/零迁移；新增库外独立缓存 `${LMEMORY_CACHE_DIR:-~/.cache/lmemory}/transcripts-v1.sqlite`（4 表含 FTS5，严格零外键）并修复无 `consent` 时 `import.json` 落盘 `exclude_roots` · 来源：`REQ-25` / `REQ-27` 与 [开发设计](../.talking-us/20270102-1731-Lmemory-全Agent原对话检索-开发设计文档.md) · 代码快照：`main` `57b7407`（v2.6.0） · 实测 `7,766` 文件 / `2,974.96 MiB` 全量冷建 `41.05s`、峰值 RSS `186.7 MiB`、落盘 `231 MiB`（`8,372` sources / `6,460` turns，`FOREIGN KEY = 0`）。
+
 - `20261229-v2-native` · 2026-12-29 13:00 +08:00 · 本地候选使用 rusqlite 0.44 和内置 SQLite 3.55.0。保留 FTS5、BM25、现有精确问句索引和表结构，不做业务库迁移，不增加外键。
   - 记忆库对应的 `live/` 目录复用单会话收件文件。`.source` 保存登记与来源身份，`.json` 保存最新事件代号、等待原因和索引确认所需的文件标识、内容摘要与条数。清单按已持久化页面核对索引，人工补录计入可查条数，模型覆盖分母只计合格机采轮次。索引和原件复核后写 `.receipt`，后续结果写 `.reflected`。原件缺失或版本变化时不沿用完成判定。
   - `turn_evidence` 增加可选 `interrupted`。旧摘要没有一致的连续前缀证明时保留原文和回执并标记 `coverage_pending`。已确认摘要关联 `digest_revision`。补提炼合并同一日的最远有效目标，保存轮次、摘要和授权版本，沿用原会话日回执。
@@ -191,3 +193,19 @@ WHERE f.fact_kind='guardrail' AND f.scope='project'
 **身份与重试。** 任务 ID 取有可信来源的任务标识。无该标识时使用项目、宿主、原始会话和开始轮次的本地稳定键。跨宿主只有同一原任务或明确的续接关系才合并，不能单凭关键词。来源撤销需通过反向引用同步失效，旧快照失效检查优先于读取。因重新索引变化的行号不得复用旧引用。
 
 写入沿用 `auto-skill-sync/导入/夜间作业锁 → vault_lock → 内层日志锁`。同级作业锁不嵌套。模型请求、回放、生成快照在锁外，锁内重查许可和来源版本、去重、短写与原子替换。提议事件只在后台写。新增控制操作以期望 revision 比较后写入，先持久化脱敏意图，再写控制状态，最后补终态。意图失败不切换。终态失败重查 last_op，在未对账前阻止后续切换，禁止盲重试。坏尾行隔离并报告，不推进对应游标。迁移是首次按需生成独立目录，旧二进制忽略，回滚保留用户停用记录。
+
+---
+
+## 库外原对话索引存储：`transcripts-v1.sqlite`（`20270102-raw-transcript-search`）
+
+**2027-01-02 · 已实现并实测验收**。现有 `recall-rust-v6` 17 张表**零改动、零迁移**；原对话索引独立存放于 `${LMEMORY_CACHE_DIR:-~/.cache/lmemory}/transcripts-v1.sqlite`（WAL、`busy_timeout=15000`，严格零 `FOREIGN KEY`，可随时删除重建）：
+
+| 表名 | 键与索引 | 用途与一致性规则 |
+|---|---|---|
+| `meta` | `k PK` | 存 `schema='transcripts-v1'`、`opencode_max_updated`（毫秒水位）、`exclude_sig`、`last_scan_at`（3s 防抖）、`sync_incomplete` |
+| `sources` | `source_id PK`、`source_key UNIQUE`；索引 `(project_root, agent)` / `(agent, session_id)` / `(path)` / `(blocked)` | 7 端源文件或 OpenCode 会话（`opencode:<session_id>`）；`blocked=1` 表示命中 `#不记`/退采/`exclude_roots`/评测目录并已清空正文 |
+| `raw_turns` | `turn_id PK`、`UNIQUE(source_id, turn_idx)`；索引 `(source_id)` / `(project_root, day DESC)` / `(ask_norm)` | 剥离包装后的提问、助手回答（无思维链）与关键工具动作摘要（无冗长输出） |
+| `raw_turns_fts` | FTS5 虚表（`unicode61`，`rowid = raw_turns.turn_id`） | 索引 `ask_toks, ans_toks, actions_toks, subwords`，复用 `src/tokenize.rs` |
+
+- **增量与并发**：OpenCode 比对 `.db` 与 `.db-wal` 联合 `(mtime_ns, size)` 后仅拉取 `time_updated >= watermark` 变更会话（v1 `session` 先查 `PRAGMA table_info(session)` 确认存在 `time_updated`，否则回退 `MAX(m.time_created)` 或全量扫描）；批量同步每 `16–32` 文件短事务提交，流式单行上限 `4 MiB`；独立文件锁 `${LMEMORY_STATE_DIR}/locks/transcripts-sync.lock` 严禁与 `vault_lock`/`import.lock`/`capture-policy` 嵌套持有。
+- **隐私即时清零**：每次查询前比对 `exclude_sig`（`exclude_roots` + 退采集合摘要），变化即单事务删除匹配 `raw_turns_fts` 与 `raw_turns` 并置 `sources.blocked=1`；`exclude_roots` 非空时 `cwd.is_empty()` 保守排除；`read_import_state()` 返回 `Err` 时原对话检索 fail-closed。已修复 `src/import.rs` 与 `src/import/privacy.rs`（`ImportState::is_exclusion_only()` 与无 `consent` 仅传 `--exclude-root` 的 `exclusions_only` 提前返回，零未授权扫描/写库），区分排除专用记录（`!consent && at.is_empty()`）与真实撤回（`!consent && !at.is_empty()`），使无 `consent` 时 `--exclude-root` 亦可持久化且不隐藏旧摘录、不拦纠正候选、不误伤单次 `--distill` 与 `--if-not-revoked`。

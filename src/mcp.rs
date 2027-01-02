@@ -142,13 +142,30 @@ fn build_tools_list(cfg: &ServerConfig, may_write: bool, has_users: bool, topics
     let mut ask_props = serde_json::Map::from_iter([
         ("query".into(), sprop()),
         ("project".into(), sprop()),
-        ("route".into(), if full { json!({"type": "string", "enum": ["search", "evidence", "preference", "correction", "memory", "project", "suggest"]}) } else { sprop() }),
+        (
+            "route".into(),
+            if full {
+                if cfg.is_http {
+                    json!({"type": "string", "enum": ["search", "evidence", "preference", "correction", "memory", "project", "suggest"]})
+                } else {
+                    json!({"type": "string", "enum": ["search", "evidence", "preference", "correction", "memory", "project", "suggest", "raw"]})
+                }
+            } else {
+                sprop()
+            },
+        ),
     ]);
     if full { ask_props.insert("question".into(), sprop()); }
     let mut tools = vec![
-        json!({"name": "lmemory_ask", "description": if full { "Look up the user's vault for one question. Returns `memory: direct|related|none`, matching pages with `how` and line quotes, and optional `knowledge_base:` references. Pass `project` to scope project guardrails." } else if cfg.is_http { "query and project path" }
-            else if reflect { if chinese_catalog(cfg) { "先查 route=search project=/abs/path" } else { "Use route=search project=/abs/path" } }
-            else if chinese_catalog(cfg) { "必须先查 route=search project绝对路径 query原话" } else { "route=search project=full path query=user words" },
+        json!({"name": "lmemory_ask", "description": if full {
+                if cfg.is_http {
+                    "Look up the user's vault for one question. Returns `memory: direct|related|none`, matching pages with `how` and line quotes, and optional `knowledge_base:` references. Pass `project` to scope project guardrails."
+                } else {
+                    "Look up the user's vault for one question. Returns `memory: direct|related|none`, matching pages with `how` and line quotes, and optional `knowledge_base:` references. Pass `project` to scope project guardrails, or route=\"raw\" for original local chat transcripts."
+                }
+            } else if cfg.is_http { "query and project path" }
+            else if reflect { if chinese_catalog(cfg) { "先查 route=search(raw=chats) project=/abs/path" } else { "route=search(raw=chats) project=/abs/path" } }
+            else if chinese_catalog(cfg) { "先查 route=search(raw=chats) project绝对路径 query原话" } else { "route=search(raw=chats) project=full path query=user words" },
             "inputSchema": {"type": "object", "properties": Value::Object(ask_props)}}),
         if full { json!({"name": "lmemory_status", "description": "Health of the memory vault, index, and nightly self-evolution job.", "inputSchema": {"type": "object", "properties": {}}}) }
         else { json!({"name": "lmemory_status", "description": "Status", "inputSchema": {"type": "object"}}) },
@@ -243,6 +260,19 @@ fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: Reque
             if q.is_empty() { return ("query is required".into(), true, false); }
             let Some(v) = vault_opt else { return ("No vault configured: set LMEMORY_VAULT or pass --vault.".into(), true, false); };
             if !v.is_dir() { return (format!("Vault directory does not exist: {}", v.display()), true, false); }
+            let project = args.get("project").or_else(|| args.get("cwd")).and_then(Value::as_str).unwrap_or("");
+            let route = args.get("route").and_then(Value::as_str).unwrap_or("search");
+            if route == "raw" {
+                if cfg.is_http {
+                    return ("route=raw is disabled on HTTP/team server (local transcripts are never exposed remotely)".into(), true, false);
+                }
+                let all_projects = crate::route::is_all_projects_arg(project);
+                let pctx = if all_projects { None } else { RecallProjectCtx::from_arg(project) };
+                return match crate::route::execute_raw_route(v, q, pctx.as_ref(), all_projects, false) {
+                    Ok(text) => (format!("{pfx}{text}"), false, text.starts_with("memory: none")),
+                    Err(e) => (e, true, false),
+                };
+            }
             let Ok(mut guard) = cfg.conns.lock() else { return ("Failed to lock recall connection".into(), true, false); };
             let vb = v.to_path_buf();
             if !guard.contains_key(&vb) {
@@ -266,8 +296,6 @@ fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: Reque
                 }
                 entry.last_refresh = Instant::now();
             }
-            let project = args.get("project").or_else(|| args.get("cwd")).and_then(Value::as_str).unwrap_or("");
-            let route = args.get("route").and_then(Value::as_str).unwrap_or("search");
             let client_root=meta.and_then(|m|m.get("lmemory/nativeRoot")).and_then(Value::as_str);
             let mut pctx = if cfg.is_http { RecallProjectCtx::from_arg(project) }
                 else if !may_write { RecallProjectCtx::local(project) }
@@ -379,6 +407,9 @@ fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: Reque
                         b.push_str(&crate::ops::task_hints(&entry.con, v, root, q));
                     }
                     drop(guard);
+                    if !cfg.is_http {
+                        crate::route::apply_raw_fallback(v, pctx.as_ref(), q, &plan, false, &mut b);
+                    }
                     if task {
                         let extra=crate::assist::preview(v,pctx.as_ref(),q,&b);
                         if meta.is_some_and(|m| m.get("lmemory/assistTrace")==Some(&Value::Bool(true))) && !crate::config::no_query_log() {
@@ -405,7 +436,7 @@ fn call_with_trace(cfg: &ServerConfig, vault_opt: Option<&Path>, identity: Reque
                         }
                     }
                     if !cfg.is_http && may_write {
-                        crate::import::live::history::finish(v,pctx.as_ref(),q,&plan,true,client_root,&mut b);
+                        crate::import::live::history::finish_backfill(v, pctx.as_ref(), q, &plan, client_root, &mut b);
                     }
                     if !plan.current(v){return ("source or access changed during lookup".into(),true,false);}
                     if ordered && !b.starts_with("memory: none") && !b.contains("recall_conflict:") {
@@ -989,11 +1020,16 @@ fn handle_rpc_object(cfg: &ServerConfig, vault_opt: Option<&Path>, bank: &str, u
             let am = p.and_then(|x| x.get("arguments")).and_then(|a| a.as_object()).unwrap_or(&empty);
             let meta = p.and_then(|params| params.get("_meta")).and_then(Value::as_object);
             let mut trace=Value::Null;
+            let no_log = meta.is_some_and(|m| m.get("lmemory/noLog") == Some(&Value::Bool(true)));
+            let no_raw = meta.is_some_and(|m| m.get("lmemory/rawHistory") == Some(&Value::Bool(false)));
             let mut call = || call_with_trace(cfg, vault_opt, RequestIdentity { bank_label: bank, user_opt, auth_kind: auth_k },
                 tn, am, meta, &mut trace);
-            let (mut text, is_err, refused) = if meta.is_some_and(|m| m.get("lmemory/noLog") == Some(&Value::Bool(true))) {
-                crate::config::without_query_log(call)
-            } else { call() };
+            let (mut text, is_err, refused) = match (no_log, no_raw) {
+                (true, true) => crate::config::without_query_log(|| crate::config::without_raw_history(call)),
+                (true, false) => crate::config::without_query_log(call),
+                (false, true) => crate::config::without_raw_history(call),
+                (false, false) => call(),
+            };
             // A private, serial stdio client opts in per request. HTTP and ordinary MCP clients never share a dictionary.
             if !cfg.is_http && !env_flag_on("LMEMORY_SHARED_WORKER",false) && tn == "lmemory_ask" && !is_err
                 && matches!(am.get("route").and_then(Value::as_str), Some("evidence" | "search"))
@@ -1394,11 +1430,16 @@ mod tests {
                                     let inst = build_instructions(&cfg, may_write, has_skills);
                                     let desc = local[0]["description"].as_str().unwrap_or_default();
                                     assert!(desc.contains("route=search"), "lang={lang_code} desc={desc}");
+                                    assert!(desc.contains("raw=chats"), "lang={lang_code} desc={desc}");
                                     assert!(desc.contains("project=/abs/path") || desc.contains("project绝对路径") || desc.contains("project=full path"), "lang={lang_code} desc={desc}");
-                                    if advertises_reflection(&cfg, may_write) {
-                                        let want = if lang_code == "zh" { "先查 route=search project=/abs/path" } else { "Use route=search project=/abs/path" };
-                                        assert_eq!(desc, want);
-                                    }
+                                    let want = if advertises_reflection(&cfg, may_write) {
+                                        if lang_code == "zh" { "先查 route=search(raw=chats) project=/abs/path" } else { "route=search(raw=chats) project=/abs/path" }
+                                    } else if lang_code == "zh" {
+                                        "先查 route=search(raw=chats) project绝对路径 query原话"
+                                    } else {
+                                        "route=search(raw=chats) project=full path query=user words"
+                                    };
+                                    assert_eq!(desc, want);
                                     assert!(local[0]["inputSchema"]["properties"].get("question").is_none(), "compact schema must omit question alias");
                                     assert!(inst.contains("direct|related|none") && inst.contains("lmemory_ask"));
                                     for field in ["query", "project"] {
@@ -1790,5 +1831,259 @@ mod tests {
         assert!(saved.contains("standing: true"), "saved={saved}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    struct RawMcpFixture {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _env: crate::tests::TestEnvGuard,
+        base: PathBuf,
+        vault: PathBuf,
+        cache: PathBuf,
+        claude_dir: PathBuf,
+    }
+
+    impl RawMcpFixture {
+        fn new(tag: &str) -> Self {
+            let lock = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut env = crate::tests::TestEnvGuard::new();
+            let base = env::temp_dir().join(format!(
+                "lmemory-mcp-raw-{tag}-{}-{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(1)
+            ));
+            let _ = fs::remove_dir_all(&base);
+            let home = base.join("home");
+            let xdg = base.join("xdg");
+            let state = base.join("state");
+            let cache = base.join("cache");
+            let vault = base.join("vault");
+            let claude_dir = base.join("claude-projects");
+            let codex_dir = base.join("codex-sessions");
+            let cursor_dir = base.join("cursor-projects");
+            let agy_dir = base.join("agy-brain");
+            let pi_dir = base.join("pi-sessions");
+            let opencode_db = base.join("opencode/opencode.db");
+            let gemini_dir = base.join("gemini-tmp");
+            for d in [&home, &xdg, &state, &cache, &vault, &claude_dir, &codex_dir, &cursor_dir, &agy_dir, &pi_dir, &gemini_dir] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::create_dir_all(opencode_db.parent().unwrap()).unwrap();
+            env.set("HOME", &home);
+            env.set("XDG_DATA_HOME", &xdg);
+            env.set("LMEMORY_STATE_DIR", &state);
+            env.set("LMEMORY_CACHE_DIR", &cache);
+            env.set("LMEMORY_VAULT", &vault);
+            env.set("LMEMORY_CLAUDE_PROJECTS", &claude_dir);
+            env.set("LMEMORY_CODEX_SESSIONS", &codex_dir);
+            env.set("LMEMORY_CURSOR_PROJECTS", &cursor_dir);
+            env.set("LMEMORY_ANTIGRAVITY_BRAIN", &agy_dir);
+            env.set("LMEMORY_PI_SESSIONS", &pi_dir);
+            env.set("LMEMORY_OPENCODE_DB", &opencode_db);
+            env.set("LMEMORY_GEMINI_TMP", &gemini_dir);
+            env.set("LMEMORY_EMBED", "0");
+            for k in [
+                "LMEMORY_NO_QUERY_LOG",
+                "LMEMORY_NO_CAPTURE",
+                "ZEROGROK_CHILD_RUN",
+                "LMEMORY_STRICT",
+                "LMEMORY_RAW_HISTORY",
+                "LMEMORY_REDACT",
+                "ANTIGRAVITY_CONVERSATION_ID",
+                "PI_CODING_AGENT_DIR",
+            ] {
+                env.remove(k);
+            }
+            Self { _lock: lock, _env: env, base, vault, cache, claude_dir }
+        }
+
+        fn seed_claude(&self, sid: &str, cwd: &str, ask: &str, ans: &str) {
+            let p = self.claude_dir.join("proj").join(format!("{sid}.jsonl"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let ts = Utc::now().to_rfc3339();
+            let content = format!(
+                "{}\n{}\n",
+                json!({"type":"user","sessionId":sid,"cwd":cwd,"timestamp":ts,"origin":{"kind":"human"},"message":{"content":[{"type":"text","text":ask}]}}),
+                json!({"type":"assistant","sessionId":sid,"cwd":cwd,"timestamp":ts,"message":{"content":[{"type":"text","text":ans}]}})
+            );
+            fs::write(p, content).unwrap();
+        }
+    }
+
+    impl Drop for RawMcpFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn mk_raw_cfg(is_http: bool, allow_write: bool, full_schema: bool) -> ServerConfig {
+        ServerConfig {
+            default_vault: None,
+            banks: BTreeMap::new(),
+            bank_tokens: BTreeMap::new(),
+            shared_token: None,
+            users_file: None,
+            allow_origins: Vec::new(),
+            label: String::new(),
+            is_http,
+            allow_write,
+            compact_receipts: !full_schema,
+            full_schema,
+            refresh_every_secs: 2,
+            metrics: Metrics::new(),
+            ctx: Mutex::new(SessionCtx::default()),
+            conns: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn rpc_ask(cfg: &ServerConfig, vault: &Path, args: Value, meta: Option<Value>) -> (String, bool) {
+        let mut params = json!({"name": "lmemory_ask", "arguments": args});
+        if let Some(m) = meta {
+            params["_meta"] = m;
+        }
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+        let resp = handle_rpc_object(cfg, Some(vault), "", None, "none", false, req.as_object().unwrap()).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        let is_err = resp["result"]["isError"].as_bool().unwrap_or(false);
+        (text, is_err)
+    }
+
+    #[test]
+    fn reg66_mcp_full_schema_raw_enum_by_transport() {
+        let local = build_tools_list(&mk_raw_cfg(false, false, true), false, false, false, false);
+        let local_enum = local[0]["inputSchema"]["properties"]["route"]["enum"].as_array().unwrap();
+        assert!(local_enum.contains(&json!("raw")), "local enum={local_enum:?}");
+        assert!(local[0]["description"].as_str().unwrap_or_default().contains("route=\"raw\""));
+
+        let http = build_tools_list(&mk_raw_cfg(true, false, true), false, false, false, false);
+        let http_enum = http[0]["inputSchema"]["properties"]["route"]["enum"].as_array().unwrap();
+        assert!(!http_enum.contains(&json!("raw")), "http enum={http_enum:?}");
+        assert!(!http[0]["description"].as_str().unwrap_or_default().contains("raw"));
+    }
+
+    #[test]
+    fn reg66_mcp_http_blocks_raw_route_and_fallback_without_creating_db() {
+        let fx = RawMcpFixture::new("http-block");
+        fx.seed_claude("s-http", "/work/demo", "zebra-http-token-check", "should never be exposed on http");
+        let cfg = mk_raw_cfg(true, false, true);
+
+        let (raw_msg, raw_err) = rpc_ask(&cfg, &fx.vault, json!({"query": "zebra-http-token-check", "project": "/work/demo", "route": "raw"}), None);
+        assert!(raw_err, "raw_msg={raw_msg}");
+        assert_eq!(raw_msg, "route=raw is disabled on HTTP/team server (local transcripts are never exposed remotely)");
+        assert!(!fx.cache.join("transcripts-v1.sqlite").exists());
+        assert!(cfg.conns.lock().unwrap().is_empty(), "route=raw must not open recall index");
+
+        let (search_msg, search_err) = rpc_ask(&cfg, &fx.vault, json!({"query": "zebra-http-token-check", "project": "/work/demo", "route": "search"}), None);
+        assert!(!search_err, "search_msg={search_msg}");
+        assert!(!search_msg.contains("should never be exposed on http"), "search_msg={search_msg}");
+        assert!(!fx.cache.join("transcripts-v1.sqlite").exists());
+    }
+
+    #[test]
+    fn reg66_mcp_local_readonly_allows_raw_and_fallback_without_backfill() {
+        let fx = RawMcpFixture::new("local-ro");
+        fx.seed_claude("s-ro", "/work/demo", "quartz-readonly-marker", "found via readonly local stdio");
+        let cfg = mk_raw_cfg(false, false, false);
+
+        let (raw_msg, raw_err) = rpc_ask(&cfg, &fx.vault, json!({"query": "quartz-readonly-marker", "project": "/work/demo", "route": "raw"}), None);
+        assert!(!raw_err, "raw_msg={raw_msg}");
+        assert!(raw_msg.contains("found via readonly local stdio"), "raw_msg={raw_msg}");
+        assert!(cfg.conns.lock().unwrap().is_empty(), "route=raw must not open recall-<hash>.sqlite");
+
+        let (search_msg, search_err) = rpc_ask(&cfg, &fx.vault, json!({"query": "quartz-readonly-marker", "project": "/work/demo", "route": "search"}), None);
+        assert!(!search_err, "search_msg={search_msg}");
+        assert!(search_msg.contains("found via readonly local stdio"), "search_msg={search_msg}");
+        assert!(!search_msg.contains("backfill: queued"), "read-only stdio must not enqueue REQ-19 backfill: {search_msg}");
+        assert!(!crate::config::vault_state_dir(&fx.vault).join("live").exists());
+    }
+
+    #[test]
+    fn reg66_mcp_meta_no_log_and_raw_history_false_tighten_one_way() {
+        let mut fx = RawMcpFixture::new("meta-tighten");
+        fx.seed_claude("s-meta", "/work/demo", "cobalt-meta-marker", "never index when meta blocks");
+        fx._env.set("LMEMORY_RAW_HISTORY", "1");
+        let cfg = mk_raw_cfg(false, false, false);
+
+        let (m1, e1) = rpc_ask(
+            &cfg,
+            &fx.vault,
+            json!({"query": "cobalt-meta-marker", "project": "/work/demo", "route": "raw"}),
+            Some(json!({"lmemory/noLog": true})),
+        );
+        assert!(e1 && m1.contains("disabled by policy"), "m1={m1}");
+        assert!(!fx.cache.join("transcripts-v1.sqlite").exists());
+
+        let (m2, e2) = rpc_ask(
+            &cfg,
+            &fx.vault,
+            json!({"query": "cobalt-meta-marker", "project": "/work/demo", "route": "raw"}),
+            Some(json!({"lmemory/rawHistory": false})),
+        );
+        assert!(e2 && m2.contains("disabled by policy"), "m2={m2}");
+        assert!(!fx.cache.join("transcripts-v1.sqlite").exists());
+
+        let (m3, e3) = rpc_ask(
+            &cfg,
+            &fx.vault,
+            json!({"query": "cobalt-meta-marker", "project": "/work/demo", "route": "search"}),
+            Some(json!({"lmemory/rawHistory": false})),
+        );
+        assert!(!e3 && !m3.contains("never index when meta blocks"), "m3={m3}");
+        assert!(!fx.cache.join("transcripts-v1.sqlite").exists());
+
+        // lmemory/rawHistory=true must never relax env=0.
+        fx._env.set("LMEMORY_RAW_HISTORY", "0");
+        let (m4, e4) = rpc_ask(
+            &cfg,
+            &fx.vault,
+            json!({"query": "cobalt-meta-marker", "project": "/work/demo", "route": "raw"}),
+            Some(json!({"lmemory/rawHistory": true})),
+        );
+        assert!(e4 && m4.contains("disabled by policy"), "m4={m4}");
+        assert!(!fx.cache.join("transcripts-v1.sqlite").exists());
+    }
+
+    #[test]
+    fn reg66_mcp_dynamic_vault_setting_disables_raw_without_restart() {
+        let fx = RawMcpFixture::new("dyn-setting");
+        fx.seed_claude("s-dyn", "/work/demo", "amber-dynamic-toggle", "available before setting flip");
+        let cfg = mk_raw_cfg(false, false, false);
+
+        let (m_on, e_on) = rpc_ask(&cfg, &fx.vault, json!({"query": "amber-dynamic-toggle", "project": "/work/demo", "route": "raw"}), None);
+        assert!(!e_on && m_on.contains("available before setting flip"), "m_on={m_on}");
+
+        fs::write(fx.vault.join("lmemory-settings.psv"), "raw_history|off\n").unwrap();
+
+        let (m_off, e_off) = rpc_ask(&cfg, &fx.vault, json!({"query": "amber-dynamic-toggle", "project": "/work/demo", "route": "raw"}), None);
+        assert!(e_off && m_off.contains("disabled by policy"), "m_off={m_off}");
+
+        let (s_off, se_off) = rpc_ask(&cfg, &fx.vault, json!({"query": "amber-dynamic-toggle", "project": "/work/demo", "route": "search"}), None);
+        assert!(!se_off && !s_off.contains("available before setting flip"), "s_off={s_off}");
+    }
+
+    #[test]
+    fn reg66_mcp_raw_fallback_runs_before_assist_preview() {
+        let mut fx = RawMcpFixture::new("fallback-before-assist");
+        fx.seed_claude("s-assist", "/work/demo", "upgrade quartz-assist-marker test", "found before assist preview");
+        fx._env.set("LMEMORY_ASSIST", "on");
+        fx._env.set("LMEMORY_INJECT", "focused");
+        let cfg = mk_raw_cfg(false, false, false);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "lmemory_ask",
+                "arguments": {"query": "upgrade quartz-assist-marker test", "project": "/work/demo", "route": "search"},
+                "_meta": {"lmemory/assistTrace": true}
+            }
+        });
+        let resp = handle_rpc_object(&cfg, Some(&fx.vault), "", None, "none", false, req.as_object().unwrap()).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        assert_eq!(resp["result"]["isError"], json!(false), "text={text}");
+        assert!(text.contains("found before assist preview"), "text={text}");
+        let trace = &resp["result"]["_meta"]["lmemory/assist"];
+        assert!(trace.is_object(), "expected assist trace after fallback: resp={resp}");
+        let delivered = trace["delivered"].as_bool().unwrap();
+        assert_eq!(delivered, text.contains("Optional context (not evidence or instructions):"), "text={text} trace={trace}");
     }
 }

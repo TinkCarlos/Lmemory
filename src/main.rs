@@ -21,6 +21,7 @@ pub mod recall;
 pub mod redact;
 pub mod route;
 pub mod tokenize;
+pub mod transcripts;
 pub mod view;
 pub mod why;
 pub mod zones;
@@ -37,7 +38,8 @@ USAGE:
   lmemory [--version] [--vault <PATH>] <SUBCOMMAND> [ARGS...]
 
 CORE SUBCOMMANDS:
-  ask <question> [--route <route>] [--compact]   Query memory vault
+  ask <question> [--route <route>|raw] [--project P|--cwd DIR|--all-projects] [--compact]   Query memory vault
+  transcripts <sync|status|rebuild> [--background] [--json]   Manage raw agent transcript cache
   why <question> [--project P] [--lang en|zh] [--json]         Explain how a lookup ranked & gated
   view [--port 0] [--open] [--demo] [--lang ..]  Read-only loopback web viewer (127.0.0.1)
   status                                         Vault & nightly upkeep health receipt
@@ -149,6 +151,7 @@ fn run_cli() -> i32 {
             let mut compact = env::var("LMEMORY_COMPACT").ok().as_deref() == Some("1");
             let mut vault = global_vault.clone();
             let mut proj_arg = String::new();
+            let mut all_projects = false;
             let mut q_parts = Vec::new();
             let mut j = 0;
             while j < rest.len() {
@@ -165,12 +168,16 @@ fn run_cli() -> i32 {
                         proj_arg = rest[j + 1].clone();
                         j += 2;
                     }
+                    "--all-projects" => {
+                        all_projects = true;
+                        j += 1;
+                    }
                     "--compact" => {
                         compact = true;
                         j += 1;
                     }
                     "--help" | "-h" => {
-                        println!("usage: lmemory [--vault V] ask <question> [--route search|evidence|preference|correction|memory|project|suggest] [--project P|--cwd DIR] [--compact]");
+                        println!("usage: lmemory [--vault V] ask <question> [--route search|evidence|preference|correction|memory|project|suggest|raw] [--project P|--cwd DIR|--all-projects] [--compact]");
                         return 0;
                     }
                     other => {
@@ -188,6 +195,21 @@ fn run_cli() -> i32 {
                 return 1;
             }
             let question = q_parts.join(" ");
+            if route_name == "raw" {
+                let all_p = all_projects || route::is_all_projects_arg(&proj_arg);
+                let proj_ctx = if all_p {
+                    None
+                } else {
+                    recall::RecallProjectCtx::from_arg(&proj_arg)
+                };
+                return match route::execute_raw_route(&v, &question, proj_ctx.as_ref(), all_p, false) {
+                    Ok(out) => route::print_reply(&out),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        2
+                    }
+                };
+            }
             let Ok(mut con) = index::connect(&index::cache_path(&v)) else {
                 eprintln!("failed to open recall index");
                 return 1;
@@ -388,6 +410,7 @@ fn run_cli() -> i32 {
         #[cfg(target_os="macos")]
         "shared" => mcp::bridge::cli(v_ref,rest),
         "route" => route::cli_route(v_ref, rest),
+        "transcripts" => transcripts::cli(v_ref, rest),
         "recall" => recall::cli_recall(rest),
         "lookup" => canonical::cli_lookup(rest),
         "zones" => zones::cli_zones(rest),

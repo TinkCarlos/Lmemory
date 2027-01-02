@@ -23,7 +23,7 @@ pub(crate) mod privacy;
 mod queue;
 mod review;
 mod rules;
-mod sources;
+pub(crate) mod sources;
 
 pub const FOLDER_DEFAULT: &str = "05 时间日志/会话摘录";
 pub const MARK_SOURCE: &str = "lmemory-import";
@@ -80,6 +80,15 @@ pub struct ImportState {
     #[serde(flatten)] pub extra: BTreeMap<String, Value>,
 }
 impl ImportState {
+    pub(crate) fn is_exclusion_only(&self) -> bool {
+        !self.consent
+            && self.at.is_empty()
+            && !self.exclude_roots.is_empty()
+            && self.agents.is_empty()
+            && self.history_scope.is_empty()
+            && !self.distill
+            && self.queue_id.is_empty()
+    }
     pub(crate) fn allows_model(&self) -> bool {
         self.consent && self.distill
     }
@@ -177,7 +186,7 @@ pub fn save_import_state(st: &ImportState) -> Result<(), String> {
     let _policy=privacy::policy_lock()?;
     write_verified(&state_dir().join("import.json"), &serde_json::to_vec_pretty(st).map_err(|e| e.to_string())?)
 }
-fn matches_exclusion(cwd: &str, roots: &[String]) -> bool {
+pub(crate) fn matches_exclusion(cwd: &str, roots: &[String]) -> bool {
     if cwd.trim().is_empty() || roots.is_empty() { return false; }
     let project = project_root(cwd);
     let source = fs::canonicalize(expand_tilde(cwd)).unwrap_or_else(|_| expand_tilde(cwd));
@@ -198,18 +207,18 @@ impl RawTurn {
     fn eligible(&self)->bool { self.complete && !self.answer.trim().is_empty() }
 }
 #[derive(Debug, Clone)]
-struct RawSession { agent: String, project_hint: String, session_id: String, cwd: String, custom_title: String, turns: Vec<RawTurn>, marker: CaptureMark }
+pub(crate) struct RawSession { pub(crate) agent: String, pub(crate) project_hint: String, pub(crate) session_id: String, pub(crate) cwd: String, pub(crate) custom_title: String, pub(crate) turns: Vec<RawTurn>, pub(crate) marker: CaptureMark }
 
 /// Stop processing automated envelopes without conferring authority to delete.
 #[derive(Debug,Default,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
-enum CaptureMark {
+pub(crate) enum CaptureMark {
     #[default]
     None,
     Skip,
     User,
 }
 impl CaptureMark {
-    fn blocked(self)->bool{self!=Self::None}
+    pub(crate) fn blocked(self)->bool{self!=Self::None}
     fn parse(&mut self,parts:&[impl AsRef<str>])->(Vec<String>,bool){
         let mut restricted=false;
         let (asks,boundary)=import_questions(parts,&mut restricted);
@@ -247,7 +256,75 @@ impl DistillGuardrail {
     }
 }
 
-fn is_excluded_eval_session(s: &RawSession) -> bool { is_eval_or_temp_cwd(&s.cwd) || s.turns.first().is_some_and(|t| is_eval_prompt_text(&t.ask)) }
+pub(crate) fn is_excluded_eval_session(s: &RawSession) -> bool { is_eval_or_temp_cwd(&s.cwd) || s.turns.first().is_some_and(|t| is_eval_prompt_text(&t.ask)) }
+
+pub(crate) const MAX_TRANSCRIPT_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+pub(crate) fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let mut discarding = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                buf.clear();
+                return Err(e);
+            }
+        };
+        if avail.is_empty() {
+            if discarding {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(avail.len(), |i| i + 1);
+        if discarding {
+            reader.consume(take);
+            if nl.is_some() {
+                return Ok(BoundedLine::TooLong);
+            }
+            continue;
+        }
+        let body = nl.map_or(avail, |i| &avail[..i]);
+        if buf.len().saturating_add(body.len()) > max_bytes {
+            buf.clear();
+            buf.shrink_to(0);
+            reader.consume(take);
+            if nl.is_some() {
+                return Ok(BoundedLine::TooLong);
+            }
+            discarding = true;
+            continue;
+        }
+        buf.extend_from_slice(body);
+        reader.consume(take);
+        if nl.is_some() {
+            break;
+        }
+    }
+    while buf.last().is_some_and(|&b| b == b'\r' || b == b'\n') {
+        buf.pop();
+    }
+    std::str::from_utf8(buf)
+        .map(|s| BoundedLine::Line(s.to_owned()))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 fn parse_ts_local(ts: &str, fb: NaiveDate) -> (NaiveDate, String) {
     if ts.trim().is_empty() { return (fb, "--:--".into()); }
@@ -600,25 +677,37 @@ fn read_codex_turns(path: &Path, completed_only: bool) -> Option<(RawSession,boo
     read_codex_input(path,completed_only,&mut false,ActionFormat::Current)
 }
 
-fn read_codex_input(path: &Path, completed_only: bool, failed:&mut bool, format:ActionFormat) -> Option<(RawSession,bool,Vec<RawTurn>)> {
+fn open_codex_stream(path: &Path) -> Option<BufReader<std::io::Take<Box<dyn std::io::Read>>>> {
     if path.components().any(|c| c.as_os_str() == "subagents") { return None; }
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let is_zst = fname.ends_with(".jsonl.zst");
-    *failed = true;
-    let file = fs::File::open(path).ok()?;
+    let file = open_regular_nofollow(path)?;
     let stream: Box<dyn std::io::Read> = if is_zst {
         let mut decoder = zstd::stream::read::Decoder::new(file).ok()?;
         decoder.window_log_max(27).ok()?;
         Box::new(decoder)
     } else { Box::new(file) };
     let cap = if is_zst { 1024 * 1024 * 1024 + 1 } else { u64::MAX };
-    let mut reader = BufReader::new(std::io::Read::take(stream, cap));
-    let result=codex_reader(path,&mut reader,completed_only,failed,format,None);
+    Some(BufReader::new(std::io::Read::take(stream, cap)))
+}
+
+fn read_codex_input(path: &Path, completed_only: bool, failed:&mut bool, format:ActionFormat) -> Option<(RawSession,bool,Vec<RawTurn>)> {
+    *failed = true;
+    let mut reader = open_codex_stream(path)?;
+    let result=codex_reader_opts(path,&mut reader,completed_only,failed,format,None,false);
     if reader.get_ref().limit()==0 {*failed=true;return None;}
     result
 }
 
-fn codex_reader(path:&Path,reader:impl BufRead,completed_only:bool,failed:&mut bool,format:ActionFormat,deadline:Option<std::time::Instant>)->Option<(RawSession,bool,Vec<RawTurn>)>{
+fn read_codex_tolerant(path: &Path) -> Option<RawSession> {
+    let mut reader = open_codex_stream(path)?;
+    let mut failed = false;
+    let result = codex_reader_opts(path, &mut reader, false, &mut failed, ActionFormat::Current, None, true);
+    if reader.get_ref().limit() == 0 { return None; }
+    result.map(|x| x.0)
+}
+
+fn codex_reader_opts(path:&Path,mut reader:impl BufRead,completed_only:bool,failed:&mut bool,format:ActionFormat,deadline:Option<std::time::Instant>,tolerant:bool)->Option<(RawSession,bool,Vec<RawTurn>)>{
     let fname=path.file_name()?.to_str()?;
     let mut sid = fname.strip_suffix(".jsonl.zst").or_else(|| fname.strip_suffix(".jsonl")).unwrap_or(fname).to_string();
     let fb_day=file_fallback_day(path);
@@ -632,11 +721,22 @@ fn codex_reader(path:&Path,reader:impl BufRead,completed_only:bool,failed:&mut b
     let mut current_id=None::<String>;
     let mut outstanding=HashMap::<String,Vec<usize>>::new();
     let mut settled = false;
-    for (index,line) in reader.lines().enumerate() {
+    let mut buf = Vec::new();
+    let mut index = 0usize;
+    loop {
         if deadline.is_some_and(|end|std::time::Instant::now()>=end){return None;}
-        let Ok(line) = line else { *failed=true; drop_s = true; break; };
+        let line = match read_line_bounded(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLong) => { index += 1; continue; }
+            Ok(BoundedLine::Line(line)) => line,
+            Err(e) if tolerant && e.kind() == std::io::ErrorKind::InvalidData => { index += 1; continue; }
+            Err(_) => { *failed = true; drop_s = !tolerant; break; }
+        };
+        let line_no = index + 1;
+        index += 1;
         if line.trim().is_empty() { continue; }
         let Ok(d) = serde_json::from_str::<Value>(&line) else {
+            if tolerant { continue; }
             // A torn write may hide a cancellation or an opt-out. Retry the complete source.
             *failed=true;
             return None;
@@ -714,7 +814,7 @@ fn codex_reader(path:&Path,reader:impl BufRead,completed_only:bool,failed:&mut b
                     if let Some(slot)=t.actions.iter_mut().find(|a| **a==action) {slot.push_str(&format!(" [exit={code}]"));}
                     if format.receipt(){continue;}
                     if t.outcomes.len()==MAX_ACTIONS_PER_TURN {t.outcomes.remove(0);}
-                    t.outcomes.push(ActionResult{line:index+1,operation:crate::config::sha256_hex(action.as_bytes()),exit:code});
+                    t.outcomes.push(ActionResult{line:line_no,operation:crate::config::sha256_hex(action.as_bytes()),exit:code});
                 }
             }
             continue;
@@ -840,7 +940,11 @@ pub fn agy_recorded_workspace(transcript: &Path, sid: &str) -> Option<String> {
 fn read_antigravity_transcript(path: &Path) -> Option<RawSession> {
     read_agy(path,false,ActionFormat::Current)
 }
-fn open_regular_nofollow(path: &Path) -> Option<fs::File> {
+pub(crate) fn open_regular_nofollow(path: &Path) -> Option<fs::File> {
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        return None;
+    }
     let mut open = fs::OpenOptions::new();
     open.read(true);
     #[cfg(unix)]
@@ -852,6 +956,12 @@ fn open_regular_nofollow(path: &Path) -> Option<fs::File> {
     file.metadata().ok()?.is_file().then_some(file)
 }
 fn read_agy(path:&Path,final_only:bool,format:ActionFormat)->Option<RawSession>{
+    read_agy_opts(path, final_only, format, false)
+}
+fn read_agy_tolerant(path:&Path)->Option<RawSession>{
+    read_agy_opts(path, false, ActionFormat::Current, true)
+}
+fn read_agy_opts(path:&Path,final_only:bool,format:ActionFormat,tolerant:bool)->Option<RawSession>{
     let ap = if path.file_name().and_then(|s| s.to_str()) == Some("transcript.jsonl") {
         let full = path.with_file_name("transcript_full.jsonl");
         match fs::symlink_metadata(&full) {
@@ -867,10 +977,10 @@ fn read_agy(path:&Path,final_only:bool,format:ActionFormat)->Option<RawSession>{
     }
     let file = open_regular_nofollow(&ap)?;
     let ws = agy_recorded_workspace(&ap, sid).unwrap_or_default();
-    agy_reader(&ap, BufReader::new(file), ws, final_only, format, None)
+    agy_reader_opts(&ap, BufReader::new(file), ws, final_only, format, None, tolerant)
 }
 
-fn agy_reader(ap:&Path,reader:impl BufRead,ws:String,final_only:bool,format:ActionFormat,deadline:Option<std::time::Instant>)->Option<RawSession>{
+fn agy_reader_opts(ap:&Path,mut reader:impl BufRead,ws:String,final_only:bool,format:ActionFormat,deadline:Option<std::time::Instant>,tolerant:bool)->Option<RawSession>{
     let sid=ap.ancestors().nth(3)?.file_name()?.to_str()?.to_string();
     if sid.is_empty(){return None;}
     let mut last_reply: Option<String> = None;
@@ -882,15 +992,30 @@ fn agy_reader(ap:&Path,reader:impl BufRead,ws:String,final_only:bool,format:Acti
             t.prior_answers.push(std::mem::take(&mut t.answer));
         }
     };
-    for (idx, line) in reader.lines().enumerate() {
+    let mut buf = Vec::new();
+    let mut idx = 0usize;
+    loop {
         if deadline.is_some_and(|end|std::time::Instant::now()>=end){return None;}
-        let line=line.ok()?;
+        let line = match read_line_bounded(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLong) => { idx += 1; continue; }
+            Ok(BoundedLine::Line(line)) => line,
+            Err(e) if tolerant && e.kind() == std::io::ErrorKind::InvalidData => { idx += 1; continue; }
+            Err(_) if tolerant => break,
+            Err(_) => return None,
+        };
+        let line_idx = idx;
+        idx += 1;
         if line.trim().is_empty() { continue; }
-        let d=serde_json::from_str::<Value>(&line).ok()?;
+        let d = match serde_json::from_str::<Value>(&line) {
+            Ok(v) => v,
+            Err(_) if tolerant => continue,
+            Err(_) => return None,
+        };
         match d["type"].as_str().unwrap_or("") {
             "USER_INPUT" if matches!(d["source"].as_str(), None | Some("USER_EXPLICIT")) => {
                 let rc = d["content"].as_str().unwrap_or("");
-                if idx <= 3 && (["You are Independent Requirements Reviewer", "Survey the first half of", "Survey the second half of", "Strict read-only `/code-review`", "STRICTLY READ-ONLY:", "[ZeroGrok Child Execution]"].iter().any(|p| rc.contains(p))
+                if line_idx <= 3 && (["You are Independent Requirements Reviewer", "Survey the first half of", "Survey the second half of", "Strict read-only `/code-review`", "STRICTLY READ-ONLY:", "[ZeroGrok Child Execution]"].iter().any(|p| rc.contains(p))
                     || (!rc.contains("<USER_REQUEST>") && (rc.starts_with("Write three pure Rust modules") || rc.starts_with("Write five pure Rust modules") || rc.starts_with("Run Round ")))) {
                     is_sub = true; break;
                 }
@@ -959,7 +1084,17 @@ fn read_claude_transcript(path: &Path, format: ActionFormat) -> Option<RawSessio
     let fb_day = file_fallback_day(path);
     let mut sid = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
     let (mut cwd, mut ctitle, mut nocap, mut turns, mut cur) = (String::new(), String::new(), CaptureMark::None, Vec::new(), None::<RawTurn>);
-    for line in BufReader::new(fs::File::open(path).ok()?).lines().map_while(Result::ok) {
+    let mut reader = BufReader::new(open_regular_nofollow(path)?);
+    let mut buf = Vec::new();
+    loop {
+        let line = match read_line_bounded(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLong) => continue,
+            Ok(BoundedLine::Line(line)) => line,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(_) => break,
+        };
+        if line.trim().is_empty() { continue; }
         let Ok(d) = serde_json::from_str::<Value>(&line) else { continue; };
         if d["isSidechain"].as_bool() == Some(true) || d["isMeta"].as_bool() == Some(true) || d["isCompactSummary"].as_bool() == Some(true) { continue; }
         if d["entrypoint"].as_str().is_some_and(|e| e.starts_with("sdk-")) { return None; }
@@ -1040,7 +1175,17 @@ fn read_cursor_transcript(path: &Path) -> Option<RawSession> {
     let fb_day = file_fallback_day(path);
     let sid = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
     let (mut nocap, mut turns, mut cur, mut cwd) = (CaptureMark::None, Vec::new(), None::<RawTurn>, None::<PathBuf>);
-    for line in BufReader::new(fs::File::open(path).ok()?).lines().map_while(Result::ok) {
+    let mut reader = BufReader::new(open_regular_nofollow(path)?);
+    let mut buf = Vec::new();
+    loop {
+        let line = match read_line_bounded(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLong) => continue,
+            Ok(BoundedLine::Line(line)) => line,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(_) => break,
+        };
+        if line.trim().is_empty() { continue; }
         let Ok(d) = serde_json::from_str::<Value>(&line) else { continue; };
         let role = d["role"].as_str().unwrap_or("");
         if cwd.is_none() { cwd = d.get("cwd").or_else(|| d.pointer("/message/cwd")).and_then(|v| v.as_str()).filter(|s| Path::new(s).is_absolute()).map(PathBuf::from); }
@@ -1084,10 +1229,14 @@ fn is_valid_uuid(s: &str) -> bool {
 fn read_pi_transcript(path: &Path, format: ActionFormat) -> Option<RawSession> {
     if is_pi_symlink(path) || path.parent().is_some_and(is_pi_symlink) { return None; }
     let fb_day = file_fallback_day(path);
-    let mut lines = BufReader::new(fs::File::open(path).ok()?).lines();
+    let mut reader = BufReader::new(open_regular_nofollow(path)?);
+    let mut buf = Vec::new();
     let header: Value = loop {
-        let ln = lines.next()?.ok()?;
-        if !ln.trim().is_empty() { break serde_json::from_str(&ln).ok()?; }
+        match read_line_bounded(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES) {
+            Ok(BoundedLine::Line(ln)) if !ln.trim().is_empty() => break serde_json::from_str(&ln).ok()?,
+            Ok(BoundedLine::Line(_)) => continue,
+            _ => return None,
+        }
     };
     if header["type"].as_str() != Some("session") { return None; }
     let (sid, cwd) = (header["id"].as_str().unwrap_or("").trim().to_string(), header["cwd"].as_str().unwrap_or("").to_string());
@@ -1095,21 +1244,44 @@ fn read_pi_transcript(path: &Path, format: ActionFormat) -> Option<RawSession> {
     let forked_at = if header["parentSession"].as_str().is_some_and(|s| !s.trim().is_empty()) {
         Some(DateTime::parse_from_rfc3339(header["timestamp"].as_str().unwrap_or("")).ok()?.with_timezone(&Utc))
     } else { None };
-    let (mut by_id, mut leaf, mut nocap) = (HashMap::new(), None, CaptureMark::None);
-    for ln in lines.map_while(Result::ok).filter(|l| !l.trim().is_empty()) {
-        let Ok(row) = serde_json::from_str::<Value>(&ln) else { continue; };
+    let (mut by_id, mut pos_by_id, mut ordered_ids, mut leaf, mut nocap, mut skipped_oversized) = (HashMap::new(), HashMap::new(), Vec::new(), None, CaptureMark::None, false);
+    loop {
+        let ln = match read_line_bounded(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLong) => { skipped_oversized = true; continue; }
+            Ok(BoundedLine::Line(ln)) => ln,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => { skipped_oversized = true; continue; }
+            Err(_) => break,
+        };
+        if ln.trim().is_empty() { continue; }
+        let Ok(row) = serde_json::from_str::<Value>(&ln) else { skipped_oversized = true; continue; };
         if row["message"]["role"]=="user" && ln.contains('#'){
             if let Some(c)=row["message"].get("content"){nocap.parse(&extract_content_texts(c,&["text"]));}
             if nocap==CaptureMark::User {break;}
         }
         if let (Some(k), true) = (row["id"].as_str().filter(|s| !s.is_empty()), row.as_object().is_some_and(|o| o.contains_key("parentId"))) {
-            leaf = Some(k.to_string()); by_id.insert(k.to_string(), row);
+            let key = k.to_string();
+            leaf = Some(key.clone());
+            if !by_id.contains_key(&key) {
+                pos_by_id.insert(key.clone(), ordered_ids.len());
+                ordered_ids.push(key.clone());
+            }
+            by_id.insert(key, row);
         }
     }
     if nocap.blocked() { return Some(RawSession { agent: "pi".into(), project_hint: String::new(), session_id: sid, cwd, custom_title: String::new(), turns: Vec::new(), marker:nocap }); }
-    let (mut branch, mut cur_id) = (Vec::new(), leaf);
+    let (mut branch, mut cur_id, mut prev_pos) = (Vec::new(), leaf, ordered_ids.len());
     while let Some(id_k) = cur_id {
-        let row = by_id.remove(&id_k)?;
+        let Some(row) = by_id.remove(&id_k) else {
+            if !skipped_oversized { return None; }
+            cur_id = ordered_ids[..prev_pos]
+                .iter()
+                .rev()
+                .find(|cand| by_id.contains_key(cand.as_str()))
+                .cloned();
+            continue;
+        };
+        if let Some(&pos) = pos_by_id.get(&id_k) { prev_pos = pos; }
         cur_id = row["parentId"].as_str().filter(|s| !s.is_empty()).map(String::from);
         branch.push(row);
     }
@@ -1486,6 +1658,31 @@ fn excerpt_chars(t: &RawTurn) -> usize {
     t.ask.chars().count() + t.answer.chars().count() + t.actions.iter().map(|a|a.chars().count()+16).sum::<usize>() + 40
 }
 
+fn resolve_session_project_turns(sess: &RawSession, turns: &[RawTurn]) -> (String, String) {
+    let (mut proj, mut proot) = if sess.cwd.is_empty() { (String::new(), String::new()) } else { crate::ops::resolve_proj_pair(Some(&sess.cwd), None) };
+    let had_container_cwd = !sess.cwd.is_empty() && proj.is_empty();
+    if !had_container_cwd && proj.is_empty() && !sess.project_hint.trim().is_empty() && !crate::config::is_container_dir_name(&sess.project_hint) {
+        proj = sess.project_hint.clone();
+    }
+    if proj.is_empty() {
+        let mut slices: Vec<(&str, usize)> = Vec::new();
+        for t in turns {
+            for a in &t.actions { slices.push((a.as_str(), 3)); }
+            if !t.ask.is_empty() { slices.push((t.ask.as_str(), 2)); }
+            if !t.answer.is_empty() { slices.push((t.answer.as_str(), 1)); }
+        }
+        if let Some((ip, ir)) = crate::config::infer_project_from_paths(&sess.cwd, &slices) {
+            proj = ip;
+            proot = ir;
+        }
+    }
+    (proj, proot)
+}
+
+pub(crate) fn resolve_session_project(sess: &RawSession) -> (String, String) {
+    resolve_session_project_turns(sess, &sess.turns)
+}
+
 fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSession, day: NaiveDate, dturns: &[RawTurn], existing: &ExistingPages, mode: DistillMode, cli_opt: Option<&str>, model_opt: Option<&str>, dry_run: bool, budget: &mut ImportProgress) -> Result<(usize, bool, bool, usize, usize), String> {
     budget.received_revision = None;
     budget.request_id = None;
@@ -1506,23 +1703,7 @@ fn write_session_day_pages(vault: &Path, folder: &Path, en: bool, sess: &RawSess
     let title_slug = safe_title_slug(&redact(title), 40);
     let mut private_excerpt = crate::redact::is_outbound_secret_page(title, &BTreeMap::new());
     let mut by_t: HashMap<&str, Vec<&RawTurn>> = HashMap::new();
-    let (mut proj, mut proot) = if sess.cwd.is_empty() { (String::new(), String::new()) } else { crate::ops::resolve_proj_pair(Some(&sess.cwd), None) };
-    let had_container_cwd = !sess.cwd.is_empty() && proj.is_empty();
-    if !had_container_cwd && proj.is_empty() && !sess.project_hint.trim().is_empty() && !crate::config::is_container_dir_name(&sess.project_hint) {
-        proj = sess.project_hint.clone();
-    }
-    if proj.is_empty() {
-        let mut slices: Vec<(&str, usize)> = Vec::new();
-        for t in dturns {
-            for a in &t.actions { slices.push((a.as_str(), 3)); }
-            if !t.ask.is_empty() { slices.push((t.ask.as_str(), 2)); }
-            if !t.answer.is_empty() { slices.push((t.answer.as_str(), 1)); }
-        }
-        if let Some((ip, ir)) = crate::config::infer_project_from_paths(&sess.cwd, &slices) {
-            proj = ip;
-            proot = ir;
-        }
-    }
+    let (proj, proot) = resolve_session_project_turns(sess, dturns);
     if matches_exclusion(&proot, &budget.exclusions) { return Ok((0, false, false, 0, 0)); }
     if !prior.is_empty() { for t in dturns { by_t.entry(&t.hm).or_default().push(t); } }
     for p in &prior {
@@ -2270,7 +2451,21 @@ fn read_source(agent: &str, path: &Path, format: ActionFormat) -> Result<Vec<Raw
     Ok(source.into_iter().collect())
 }
 
-fn discover_all_transcript_files() -> Vec<(&'static str, PathBuf)> {
+pub(crate) fn read_transcript_for_index(agent: &str, path: &Path) -> Result<Vec<RawSession>, String> {
+    let source = match agent {
+        "codex" => read_codex_tolerant(path),
+        "antigravity" => read_agy_tolerant(path),
+        "claude-code" => read_claude_transcript(path, ActionFormat::Current),
+        "cursor" => read_cursor_transcript(path),
+        "pi" => read_pi_transcript(path, ActionFormat::Current),
+        "gemini-cli" => return sources::read_gemini_tolerant(path),
+        "opencode" => return sources::read_opencode(path, None),
+        _ => return Err("unsupported history agent".into()),
+    };
+    Ok(source.into_iter().collect())
+}
+
+pub(crate) fn discover_all_transcript_files() -> Vec<(&'static str, PathBuf)> {
     let (h, mut out) = (home_dir(), Vec::new());
     let env_dir = |k: &str, def: PathBuf| env::var(k).ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)).unwrap_or(def);
     let claude_r = env_dir("LMEMORY_CLAUDE_PROJECTS", h.join(".claude/projects"));
@@ -2294,7 +2489,12 @@ fn discover_all_transcript_files() -> Vec<(&'static str, PathBuf)> {
         for entry in fs::read_dir(&ar).ok().into_iter().flatten().flatten() {
             if !self_conv.is_empty() && entry.file_name().to_string_lossy() == self_conv { continue; }
             let logs = entry.path().join(".system_generated/logs");
-            if let Some(p) = [logs.join("transcript_full.jsonl"), logs.join("transcript.jsonl")].into_iter().find(|p| p.is_file()) { out.push(("antigravity", p)); }
+            if let Some(p) = [logs.join("transcript_full.jsonl"), logs.join("transcript.jsonl")]
+                .into_iter()
+                .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) && p.ancestors().take(4).all(|a| fs::symlink_metadata(a).is_ok_and(|m| !m.file_type().is_symlink())))
+            {
+                out.push(("antigravity", p));
+            }
         }
     }
     let pi_r = env::var("LMEMORY_PI_SESSIONS").ok().filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)).unwrap_or_else(|| env_dir("PI_CODING_AGENT_DIR", h.join(".pi/agent")).join("sessions"));
@@ -2341,6 +2541,27 @@ fn skip_session(v:&Path,sess:&RawSession,original:CaptureMark,budget:&mut Import
         budget.removed_kept_out+=privacy::resume(v,&path)?;
     }
     Ok(true)
+}
+
+fn exclusion_only_args(args: &[String]) -> bool {
+    let mut i = 0;
+    let mut saw_excl = false;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--exclude-root" if i + 1 < args.len() => {
+                saw_excl = true;
+                i += 2;
+            }
+            "--vault" if i + 1 < args.len() => {
+                i += 2;
+            }
+            "--json" | "--dry-run" => {
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    saw_excl
 }
 
 pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary: &mut Value) -> i32 {
@@ -2457,7 +2678,7 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
         *summary = serde_json::json!({"import": if dry { "dry-run" } else { "revoked" }});
         return 0;
     }
-    if if_not_revoked && !st.consent {
+    if if_not_revoked && !st.consent && !st.is_exclusion_only() {
         match state_dir().join("import.json").try_exists() {
             Ok(true) => {
                 *summary = serde_json::json!({"import":"off","reason":"revoked"});
@@ -2482,13 +2703,28 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
     if st.consent && !cons && ag_flt.iter().any(|a|!st.includes(a)) && (dist || !exp_f.is_empty() || night || intra) {
         eprintln!("source is outside the saved channel selection"); return 2;
     }
-    if !excl_r.is_empty() && !dry && (st.applies_to(&v)||cons) {
-        if let Err(e)=privacy::mark_projects(&v,&mut st,&excl_r){eprintln!("project removal refused: {e}");return 1;}
-        if st.applies_to(&v) && previous.consent && (!cons || enqueue || if_not_revoked) {
+    if !excl_r.is_empty() && !dry {
+        let may_remove_vault = (previous.consent && st.applies_to(&v)) || cons;
+        if may_remove_vault {
+            if let Err(e)=privacy::mark_projects(&v,&mut st,&excl_r){eprintln!("project removal refused: {e}");return 1;}
+        }
+        if !cons || enqueue || (if_not_revoked && st.consent) {
             if let Err(e)=save_import_state(&st){eprintln!("cannot save exclusions: {e}");return 1;}
             previous=st.clone();
         }
-        if let Err(e)=privacy::register_projects(&v,&st){eprintln!("project removal pending: {e}");return 1;}
+        if may_remove_vault {
+            if let Err(e)=privacy::register_projects(&v,&st){eprintln!("project removal pending: {e}");return 1;}
+        }
+    }
+    if exclusion_only_args(args) && !cons && !st.consent {
+        drop(_lock);
+        *summary = serde_json::json!({
+            "import": if dry { "dry-run" } else { "done" },
+            "reason": "exclusions_only",
+            "exclude_roots": st.exclude_roots.len(),
+            "pages": 0
+        });
+        return 0;
     }
     let keep_existing = if_not_revoked && st.consent;
     if keep_existing && st.extra.get("past_imported") == Some(&Value::Bool(false)) {
@@ -2525,8 +2761,12 @@ pub(crate) fn import_sessions(vault_opt: Option<&Path>, args: &[String], summary
         Ok(errors)=>errors,Err(error)=>{eprintln!("cannot verify pending removals: {error}");return 1;}
     }};
     let mut budget = ImportProgress { removed_kept_out,grant:Some(grant),limit: dmax, review_offset: reprocess.then_some(0), exclusions: st.exclude_roots.clone(), requested_exclusions: excl_r, ..Default::default() };
-    budget.explicit_model=dist && !night && !intra && !st.consent && st.at.is_empty() &&
-        !state_dir().join("import.json").try_exists().unwrap_or(true);
+    let no_prior_policy = match state_dir().join("import.json").try_exists() {
+        Ok(false) => true,
+        Ok(true) => read_import_state().is_ok_and(|p| p.is_exclusion_only()),
+        Err(_) => false,
+    };
+    budget.explicit_model=dist && !night && !intra && !st.consent && st.at.is_empty() && no_prior_policy;
     if !exp_f.is_empty() {
         let mode = if local_o { DistillMode::Off } else { session_reflect_mode(dist || st.allows_model()) };
         if !local_o && cli_o.is_none() && !saved_cli.is_empty() { cli_o = Some(saved_cli.to_string()); }
@@ -4477,5 +4717,173 @@ mod tests {
         assert_eq!(model_selector(Some("pi")), Some("pi".into()));
 
         let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn reg66_exclusion_only_state_not_pseudo_revoked() {
+        use std::sync::atomic::Ordering;
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-reg66-excl-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, state, cache, empty) = (base.join("vault"), base.join("state"), base.join("cache"), base.join("empty"));
+        for d in [&vault, &state, &cache, &empty] { fs::create_dir_all(d).unwrap(); }
+        fs::create_dir_all(vault.join("05 时间日志/会话摘录")).unwrap();
+        fs::create_dir_all(vault.join("90 系统文件/Agent记忆")).unwrap();
+        for (k, val) in [
+            ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
+            ("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned()),
+            ("LMEMORY_CLAUDE_PROJECTS", empty.to_string_lossy().into_owned()),
+            ("LMEMORY_CODEX_SESSIONS", empty.to_string_lossy().into_owned()),
+            ("LMEMORY_CURSOR_PROJECTS", empty.to_string_lossy().into_owned()),
+            ("LMEMORY_ANTIGRAVITY_BRAIN", String::new()),
+            ("LMEMORY_PI_SESSIONS", empty.to_string_lossy().into_owned()),
+            ("LMEMORY_GEMINI_TMP", empty.to_string_lossy().into_owned()),
+            ("LMEMORY_OPENCODE_DB", empty.join("opencode.db").to_string_lossy().into_owned()),
+        ] {
+            _env.set(k, val);
+        }
+
+        let mut reply = Value::Null;
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(import_sessions(Some(&vault), &args(&["--local", "--exclude-root", "/work/secret-client"]), &mut reply), 0, "reply={reply}");
+        let raw_st: Value = serde_json::from_str(&fs::read_to_string(state.join("import.json")).unwrap()).unwrap();
+        assert_eq!(raw_st["consent"], false);
+        assert_eq!(raw_st["at"], "");
+        assert_eq!(raw_st["exclude_roots"], serde_json::json!(["/work/secret-client"]));
+        assert!(raw_st.get("vault_removals_v1").is_none(), "no-consent exclude must not write vault_removals_v1: {raw_st}");
+        let saved = read_import_state().unwrap();
+        assert!(saved.is_exclusion_only());
+
+        reply = Value::Null;
+        assert_eq!(import_sessions(Some(&vault), &args(&["--if-not-revoked", "--local"]), &mut reply), 0, "reply={reply}");
+        assert_ne!(reply["reason"], "revoked", "exclusion-only state must not look revoked: {reply}");
+        assert_ne!(reply["import"], "off", "reply={reply}");
+
+        let (_, local_hm) = parse_ts_local("2026-08-01T10:00:00Z", NaiveDate::from_ymd_opt(2026, 8, 1).unwrap());
+        let stub_json = serde_json::json!({
+            "items": [
+                {"kind":"decision","scope":"project","entity":"release","slot":"checklist","value":"发布前运行定向验证并完成代码审查","old_value":"","ts":local_hm}
+            ]
+        }).to_string();
+        let (api_url, hits, handle) = spawn_stub_openai(vec![(200, stub_json)]);
+        setup_stub_env(&mut _env, &base, &state, &cache, api_url);
+        save_import_state(&saved).unwrap();
+        assert!(read_import_state().unwrap().is_exclusion_only());
+
+        let sess_file = base.join("rollout-2026-08-01T10-00-00-11111111-1111-1111-1111-111111111111.jsonl");
+        let lines = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"11111111-1111-1111-1111-111111111111","cwd":"/Users/dev/repos/ProjectA"}}),
+            serde_json::json!({"type":"response_item","timestamp":"2026-08-01T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"发布前运行定向验证并完成代码审查。"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":"2026-08-01T10:00:10Z","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"好的，已记录。"}]}}),
+        ];
+        fs::write(&sess_file, lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+
+        reply = Value::Null;
+        let rc = import_sessions(Some(&vault), &args(&["--if-not-revoked", "--distill", "--file", sess_file.to_str().unwrap()]), &mut reply);
+        assert_eq!(rc, 0, "single-shot distill should succeed with exclusion-only state: {reply}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "explicit_model must allow one-shot model call");
+        assert_eq!(reply["distilled"], 1, "reply={reply}");
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reg67_exclusion_only_without_consent_never_imports() {
+        let _g = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _env = crate::tests::TestEnvGuard::new();
+        let base = env::temp_dir().join(format!("lmemory-reg67-excl-only-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)));
+        let _ = fs::remove_dir_all(&base);
+        let (vault, state, cache, empty, pi_proj) = (
+            base.join("vault"),
+            base.join("state"),
+            base.join("cache"),
+            base.join("empty"),
+            base.join("pi-sessions/proj-alpha"),
+        );
+        for d in [&vault, &state, &cache, &empty, &pi_proj] { fs::create_dir_all(d).unwrap(); }
+        let today = Local::now().date_naive();
+        let ts = format!("{}T10:00:00Z", today.format("%Y-%m-%d"));
+        let pi_file = pi_proj.join("session-alpha.jsonl");
+        let lines = [
+            serde_json::json!({"type":"session","id":"aaaa1111-2222-3333-4444-555555555555","cwd":"/work/proj-alpha","timestamp":ts}),
+            serde_json::json!({"type":"message","id":"m1","parentId":null,"timestamp":ts,"message":{"role":"user","content":[{"type":"text","text":"请记录这个非排除项目的真实对话"}]}}),
+            serde_json::json!({"type":"message","id":"m2","parentId":"m1","timestamp":ts,"message":{"role":"assistant","content":[{"type":"text","text":"已收到"}]}}),
+        ];
+        fs::write(&pi_file, lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        for (k, val) in [
+            ("LMEMORY_STATE_DIR", state.to_string_lossy().into_owned()),
+            ("LMEMORY_CACHE_DIR", cache.to_string_lossy().into_owned()),
+            ("LMEMORY_CLAUDE_PROJECTS", empty.to_string_lossy().into_owned()),
+            ("LMEMORY_CODEX_SESSIONS", empty.to_string_lossy().into_owned()),
+            ("LMEMORY_CURSOR_PROJECTS", empty.to_string_lossy().into_owned()),
+            ("LMEMORY_ANTIGRAVITY_BRAIN", String::new()),
+            ("LMEMORY_PI_SESSIONS", base.join("pi-sessions").to_string_lossy().into_owned()),
+            ("LMEMORY_GEMINI_TMP", empty.to_string_lossy().into_owned()),
+            ("LMEMORY_OPENCODE_DB", empty.join("opencode.db").to_string_lossy().into_owned()),
+        ] {
+            _env.set(k, val);
+        }
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let mut dry_reply = Value::Null;
+        assert_eq!(import_sessions(Some(&vault), &args(&["--exclude-root", "/work/excluded", "--dry-run"]), &mut dry_reply), 0, "dry_reply={dry_reply}");
+        assert_eq!(dry_reply["import"], "dry-run");
+        assert_eq!(dry_reply["reason"], "exclusions_only");
+        assert!(!state.join("import.json").exists(), "dry-run must not write import.json");
+
+        let mut reply = Value::Null;
+        assert_eq!(import_sessions(Some(&vault), &args(&["--exclude-root", "/work/excluded"]), &mut reply), 0, "reply={reply}");
+        assert_eq!(reply["reason"], "exclusions_only", "reply={reply}");
+        assert_eq!(reply["pages"], 0, "reply={reply}");
+        let raw_st: Value = serde_json::from_str(&fs::read_to_string(state.join("import.json")).unwrap()).unwrap();
+        assert_eq!(raw_st["consent"], false);
+        assert_eq!(raw_st["at"], "");
+        assert_eq!(raw_st["exclude_roots"], serde_json::json!(["/work/excluded"]));
+        let md_count = WalkDir::new(&vault).into_iter().flatten().filter(|e| e.file_type().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("md")).count();
+        assert_eq!(md_count, 0, "exclusion-only without consent must not import any markdown into vault");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reg66_codex_tolerant_and_strict_on_torn_tail() {
+        let base = env::temp_dir().join(format!("lmemory-reg66-codex-torn-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let f = base.join("rollout-2026-08-01T10-00-00-22222222-2222-2222-2222-222222222222.jsonl");
+        let content = format!(
+            "{}\n{}\n{}\n{{\"type\":\"response_item\",\"paylo",
+            serde_json::json!({"type":"session_meta","payload":{"id":"22222222-2222-2222-2222-222222222222","cwd":"/work/demo"}}),
+            serde_json::json!({"type":"response_item","timestamp":"2026-08-01T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"第一步"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":"2026-08-01T10:00:05Z","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"完成"}]}}),
+        );
+        fs::write(&f, content).unwrap();
+        assert!(read_codex_checked(&f, ActionFormat::Current).is_err(), "strict reader must reject torn JSON tail");
+        let sess = read_codex_tolerant(&f).expect("tolerant reader must keep earlier completed turn");
+        assert_eq!(sess.turns.len(), 1);
+        assert_eq!((sess.turns[0].ask.as_str(), sess.turns[0].answer.as_str()), ("第一步", "完成"));
+
+        let mut reader = BufReader::new("ok1\r\n123456789\nok2\n".as_bytes());
+        let mut buf = Vec::new();
+        assert_eq!(read_line_bounded(&mut reader, &mut buf, 5).unwrap(), BoundedLine::Line("ok1".into()));
+        assert_eq!(read_line_bounded(&mut reader, &mut buf, 5).unwrap(), BoundedLine::TooLong);
+        assert_eq!(read_line_bounded(&mut reader, &mut buf, 5).unwrap(), BoundedLine::Line("ok2".into()));
+        assert_eq!(read_line_bounded(&mut reader, &mut buf, 5).unwrap(), BoundedLine::Eof);
+
+        let pi_f = base.join("pi-oversized.jsonl");
+        let pad = "x".repeat(MAX_TRANSCRIPT_LINE_BYTES + 128);
+        let pi_rows = [
+            serde_json::json!({"type":"session","version":3,"id":"019fd764-d007-7f55-ab9f-a7c6a21febb7","timestamp":"2026-08-06T14:05:36.135Z","cwd":"/work/demo"}).to_string(),
+            serde_json::json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-08-06T14:06:00.000Z","message":{"role":"user","content":[{"type":"text","text":"问题一"}]}}).to_string(),
+            serde_json::json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-08-06T14:06:03.000Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"回答一"}]}}).to_string(),
+            serde_json::json!({"type":"message","id":"big","parentId":"a1","timestamp":"2026-08-06T14:06:05.000Z","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":pad}]}}).to_string(),
+            serde_json::json!({"type":"message","id":"u2","parentId":"big","timestamp":"2026-08-06T14:07:00.000Z","message":{"role":"user","content":[{"type":"text","text":"问题二"}]}}).to_string(),
+            serde_json::json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-08-06T14:07:05.000Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"回答二"}]}}).to_string(),
+        ];
+        fs::write(&pi_f, pi_rows.join("\n") + "\n").unwrap();
+        let pi_sess = read_pi_transcript(&pi_f, ActionFormat::Current).expect("pi must bridge across skipped oversized line");
+        assert_eq!(pi_sess.turns.len(), 2);
+        assert_eq!((pi_sess.turns[0].ask.as_str(), pi_sess.turns[0].answer.as_str()), ("问题一", "回答一"));
+        assert_eq!((pi_sess.turns[1].ask.as_str(), pi_sess.turns[1].answer.as_str()), ("问题二", "回答二"));
+        let _ = fs::remove_dir_all(&base);
     }
 }

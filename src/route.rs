@@ -20,6 +20,138 @@ pub(crate) const LONG_PAGE_LINES: usize = 60;
 const RESOURCE_LINE_PAD: usize = 20;
 const MAX_RESOURCE_URI_LEN: usize = 4096;
 const MODEL_KEY_CANON: &str = "90 系统文件/自动化/自进化钥匙.md";
+const EVIDENCE_OPEN_PAGE: &str = "open_page: verify by line; repeat with route=search for context";
+const PARTIAL_HISTORY_LINE: &str = "\nhistory: partial (索引仍在后台增量同步，仅核对部分历史)";
+
+pub(crate) fn is_all_projects_arg(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("all") || t == "*"
+}
+
+pub(crate) fn execute_raw_route(
+    vault: &Path,
+    query: &str,
+    project_ctx: Option<&RecallProjectCtx>,
+    all_projects: bool,
+    is_http: bool,
+) -> Result<String, String> {
+    if query.trim().is_empty() {
+        return Err("query is required".into());
+    }
+    if is_http {
+        return Err(
+            "route=raw is disabled on HTTP/team server (local transcripts are never exposed remotely)"
+                .into(),
+        );
+    }
+    crate::transcripts::query(
+        vault,
+        query,
+        crate::transcripts::QueryOpts {
+            project_ctx: project_ctx.cloned(),
+            all_projects: all_projects || project_ctx.is_none(),
+            budget: Some(std::time::Duration::from_millis(
+                crate::transcripts::RAW_ROUTE_BUDGET_MS,
+            )),
+            limit: 5,
+            spawn_bg: true,
+            is_http,
+        },
+    )
+    .map(|res| crate::transcripts::render_raw_route(&res))
+    .map_err(|d| d.message().to_string())
+}
+
+fn retained_none_lines(output: &str) -> Vec<&str> {
+    let mut kept = Vec::new();
+    let mut in_kb = false;
+    for line in output.lines() {
+        if line.starts_with("knowledge_base:") {
+            in_kb = true;
+            kept.push(line);
+        } else if in_kb && (line.starts_with("- ") || line.starts_with("  ")) {
+            kept.push(line);
+        } else {
+            in_kb = false;
+            if line.starts_with("scope_note:")
+                || line.starts_with("recall_note:")
+                || line.starts_with("project_skill:")
+                || line.starts_with("skill:")
+            {
+                kept.push(line);
+            }
+        }
+    }
+    kept
+}
+
+pub(crate) fn apply_raw_fallback(
+    vault: &Path,
+    project_ctx: Option<&RecallProjectCtx>,
+    query: &str,
+    plan: &crate::import::live::history::Plan,
+    is_http: bool,
+    output: &mut String,
+) {
+    if !plan.raw_fallback || is_http {
+        return;
+    }
+    let Ok(res) = crate::transcripts::query(
+        vault,
+        query,
+        crate::transcripts::QueryOpts {
+            project_ctx: project_ctx.cloned(),
+            all_projects: project_ctx.is_none(),
+            budget: Some(std::time::Duration::from_millis(
+                crate::transcripts::FALLBACK_BUDGET_MS,
+            )),
+            limit: 5,
+            spawn_bg: true,
+            is_http,
+        },
+    ) else {
+        return;
+    };
+    if !res.hits.is_empty() {
+        let block = crate::transcripts::render_fallback_block(&res);
+        if plan.vault_was_none {
+            let mut upgraded = format!(
+                "{}\n{}",
+                crate::transcripts::FALLBACK_MEMORY_HEADER,
+                block
+            );
+            for line in retained_none_lines(output) {
+                upgraded.push('\n');
+                upgraded.push_str(line);
+            }
+            upgraded.push('\n');
+            upgraded.push_str(crate::transcripts::FALLBACK_OPEN_PAGE);
+            *output = upgraded;
+        } else {
+            let addition = format!("\n{block}");
+            if let Some(pos) = output.find("\nopen_page:") {
+                output.insert_str(pos, &addition);
+            } else {
+                output.push_str(&addition);
+                if plan.is_evidence {
+                    output.push('\n');
+                    output.push_str(EVIDENCE_OPEN_PAGE);
+                }
+            }
+        }
+    } else if res.partial {
+        let marker = if plan.vault_was_none && output.contains("\nrecall: none") {
+            "\nrecall: none"
+        } else {
+            "\nopen_page:"
+        };
+        if let Some(pos) = output.find(marker) {
+            output.insert_str(pos, PARTIAL_HISTORY_LINE);
+        } else {
+            output.push_str(PARTIAL_HISTORY_LINE);
+        }
+    }
+}
 
 pub(crate) fn percent_encode_vault_rel(rel: &str) -> String {
     let mut out = String::with_capacity(rel.len() + 16);
@@ -382,7 +514,8 @@ pub(crate) fn execute_route_lexical(vault: &Path, con: &mut Connection, route: &
 pub(crate) fn execute_route_with_project_status(vault: &Path, con: &mut Connection, route: &str, query: &str, compact: bool, refresh_first: bool, project_ctx: Option<&RecallProjectCtx>) -> Result<(String, bool), String> {
     let mut plan=crate::import::live::history::Plan::default();
     let (mut text,stale)=route_and_plan(vault,con,route,query,compact,refresh_first,project_ctx,&mut plan)?;
-    crate::import::live::history::finish(vault,project_ctx,query,&plan,false,None,&mut text);
+    apply_raw_fallback(vault,project_ctx,query,&plan,false,&mut text);
+    crate::import::live::history::finish_backfill(vault,project_ctx,query,&plan,None,&mut text);
     if !plan.current(vault){return Err("source or access changed during lookup".into());}
     Ok((text,stale))
 }
@@ -409,6 +542,10 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
     if route == "status" { return Ok((run_status_route(vault), false)); }
     if route == "topics" { return Ok((crate::ops::standing_topics_text(vault, query.trim()), false)); }
     if !ROUTES.contains(&route) { return Err(format!("route must be one of {}", ROUTES.join(", "))); }
+    if route == "raw" {
+        return execute_raw_route(vault, query, project_ctx, project_ctx.is_none(), false)
+            .map(|t| (t, false));
+    }
 
     let (vlang, alias_rows) = (zones::lang(vault), scoped_aliases(vault, query, project_ctx));
     if route == "suggest" {
@@ -534,8 +671,8 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
     plan.cited.extend(res.hits.iter().filter(|h|matches!(h.doc_type.as_str(),"session-excerpt"|"guardrail")).map(|h|h.rel.clone()));
     plan.cited.extend(res.assoc.iter().map(|a|a.rel.clone()));
     let strict = strict_mode(vault);
-    if route=="search" && use_models && !strict && !stale_detected && !excluded_lead && lock_tie.is_none() && !crate::config::no_query_log() {
-        plan.classify(&res);
+    if matches!(route, "search" | "evidence") && use_models && !strict && !stale_detected && !excluded_lead && lock_tie.is_none() && !crate::config::no_query_log() {
+        plan.classify(&res, evidence, supplemented);
     }
     let is_single_hist_direct = res.history_matches == Some(1) && !res.hits.is_empty();
     let folded_by_strict = strict && res.confidence != "none" && !res.hits.is_empty() && !is_single_hist_direct;
@@ -784,7 +921,7 @@ fn route_inner(vault: &Path, con: &mut Connection, route: &str, query: &str, com
     if !emitted_answer_scope && !timeline_extra_note.is_empty() {
         out.push(format!("answer_scope: {}", timeline_extra_note.trim_matches(|c| matches!(c, '（' | '）' | '(' | ')' | ' '))));
     }
-    out.push(if evidence { "open_page: verify by line; repeat with route=search for context" }
+    out.push(if evidence { EVIDENCE_OPEN_PAGE }
         else if compact { "open_page: verify gaps in top source before claiming absence" } else { "open_page: read any relevant listed page needed to verify a sentence that answers the question" }.into());
     let live: Vec<String> = res.hits.iter().filter(|h| h.tier != "dead").map(|h| h.rel.clone()).collect();
     let top_sc = res.hits.iter().find(|h| h.tier != "dead").map(|h| h.score);
@@ -803,11 +940,19 @@ pub(crate) fn print_reply(text:&str)->i32{
 }
 
 pub fn cli_route(vault_opt: Option<&Path>, args: &[String]) -> i32 {
-    let (mut vault, mut compact, mut proj, mut pos, mut i) = (vault_opt.map(Path::to_path_buf), env::var("LMEMORY_COMPACT").ok().as_deref() == Some("1"), String::new(), Vec::new(), 0);
+    let (mut vault, mut compact, mut proj, mut all_projects, mut pos, mut i) = (
+        vault_opt.map(Path::to_path_buf),
+        env::var("LMEMORY_COMPACT").ok().as_deref() == Some("1"),
+        String::new(),
+        false,
+        Vec::new(),
+        0,
+    );
     while i < args.len() {
         match args[i].as_str() {
             "--compact" => { compact = true; i += 1; }
             "--full" => { compact = false; i += 1; }
+            "--all-projects" => { all_projects = true; i += 1; }
             "--vault" if i + 1 < args.len() => { vault = Some(expand_tilde(&args[i + 1])); i += 2; }
             "--project" | "--cwd" if i + 1 < args.len() => { proj = args[i + 1].clone(); i += 2; }
             o => { pos.push(o.to_string()); i += 1; }
@@ -815,9 +960,17 @@ pub fn cli_route(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     }
     let Some(v) = vault.or_else(|| crate::config::vault_path(None)) else { eprintln!("No vault configured: set LMEMORY_VAULT or pass --vault"); return 2; };
     if !v.is_dir() { eprintln!("Vault directory not found: {}", v.display()); return 1; }
-    let Some(rname) = pos.first().map(String::as_str) else { eprintln!("usage: lmemory route [--compact] <route> [query]"); return 2; };
+    let Some(rname) = pos.first().map(String::as_str) else { eprintln!("usage: lmemory route [--compact] [--all-projects] <route> [query]"); return 2; };
     if rname == "topics" && env::var("LMEMORY_TOPICS").ok().as_deref() != Some("1") { eprintln!("topics route disabled (set LMEMORY_TOPICS=1)"); return 2; }
     let q = if pos.len() > 1 { pos[1..].join(" ") } else { String::new() };
+    if rname == "raw" {
+        let all_p = all_projects || is_all_projects_arg(&proj);
+        let pctx = if all_p { None } else { RecallProjectCtx::from_arg(&proj) };
+        return match execute_raw_route(&v, &q, pctx.as_ref(), all_p, false) {
+            Ok(text) => print_reply(&text),
+            Err(e) => { eprintln!("{e}"); 2 }
+        };
+    }
     let Ok(mut con) = index::connect(&index::cache_path(&v)) else { eprintln!("failed to open index db"); return 1; };
     let pctx = crate::import::live::history::context(&v,rname,&proj,None);
     match execute_route_with_project(&v, &mut con, rname, &q, compact, true, pctx.as_ref()) {
@@ -997,5 +1150,352 @@ mod tests {
         assert!(out.contains("2026-11-19") && out.contains("2026-12-13") && out.contains("最新记录"), "out={out}");
         assert!(out.contains("仅计划/未执行"), "out={out}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    struct RouteFixture {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _env: crate::tests::TestEnvGuard,
+        root: std::path::PathBuf,
+        vault: std::path::PathBuf,
+        claude_dir: std::path::PathBuf,
+    }
+
+    impl RouteFixture {
+        fn new(tag: &str) -> Self {
+            let lock = crate::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut env = crate::tests::TestEnvGuard::new();
+            let root = env::temp_dir().join(format!(
+                "lmemory-route-{tag}-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or(1)
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let home = root.join("home");
+            let xdg_data = root.join("xdg-data");
+            let xdg_cfg = root.join("xdg-config");
+            let state = root.join("state");
+            let cache = root.join("cache");
+            let vault = root.join("vault");
+            let claude_dir = root.join("claude-projects");
+            let codex_dir = root.join("codex-sessions");
+            let cursor_dir = root.join("cursor-projects");
+            let agy_dir = root.join("agy-brain");
+            let pi_dir = root.join("pi-sessions");
+            let opencode_db = root.join("opencode/opencode.db");
+            let gemini_dir = root.join("gemini-tmp");
+            for d in [&home, &xdg_data, &xdg_cfg, &state, &cache, &vault, &claude_dir, &codex_dir, &cursor_dir, &agy_dir, &pi_dir, &gemini_dir] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::create_dir_all(opencode_db.parent().unwrap()).unwrap();
+            env.set("HOME", &home);
+            env.set("XDG_DATA_HOME", &xdg_data);
+            env.set("XDG_CONFIG_HOME", &xdg_cfg);
+            env.set("LMEMORY_STATE_DIR", &state);
+            env.set("LMEMORY_CACHE_DIR", &cache);
+            env.set("LMEMORY_VAULT", &vault);
+            env.set("LMEMORY_EMBED", "0");
+            env.set("LMEMORY_CLAUDE_PROJECTS", &claude_dir);
+            env.set("LMEMORY_CODEX_SESSIONS", &codex_dir);
+            env.set("LMEMORY_CURSOR_PROJECTS", &cursor_dir);
+            env.set("LMEMORY_ANTIGRAVITY_BRAIN", &agy_dir);
+            env.set("LMEMORY_PI_SESSIONS", &pi_dir);
+            env.set("LMEMORY_OPENCODE_DB", &opencode_db);
+            env.set("LMEMORY_GEMINI_TMP", &gemini_dir);
+            for k in [
+                "LMEMORY_VAULT_FILE",
+                "LMEMORY_NO_QUERY_LOG",
+                "LMEMORY_NO_CAPTURE",
+                "ZEROGROK_CHILD_RUN",
+                "LMEMORY_STRICT",
+                "LMEMORY_RAW_HISTORY",
+                "LMEMORY_REDACT",
+                "ANTIGRAVITY_CONVERSATION_ID",
+                "PI_CODING_AGENT_DIR",
+                "LMEMORY_NEAREST",
+            ] {
+                env.remove(k);
+            }
+            Self { _lock: lock, _env: env, root, vault, claude_dir }
+        }
+
+        fn write_claude(&self, name: &str, sid: &str, cwd: &str, ts: &str, ask: &str, ans: &str) {
+            let p = self.claude_dir.join("proj").join(format!("{name}.jsonl"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let content = format!(
+                "{}\n{}\n",
+                json!({"type":"user","sessionId":sid,"cwd":cwd,"timestamp":ts,"origin":{"kind":"human"},"message":{"content":[{"type":"text","text":ask}]}}),
+                json!({"type":"assistant","sessionId":sid,"cwd":cwd,"timestamp":ts,"message":{"content":[{"type":"text","text":ans}]}})
+            );
+            fs::write(p, content).unwrap();
+        }
+    }
+
+    impl Drop for RouteFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn reg63_path_a_fallback_upgrade_append_stop_conditions_and_evidence_tail() {
+        let fx = RouteFixture::new("reg63");
+        let exc = fx.vault.join("05 时间日志/会话摘录");
+        let grd = fx.vault.join("02 经验与方法/防错规则/项目/Alpha");
+        fs::create_dir_all(&exc).unwrap();
+        fs::create_dir_all(&grd).unwrap();
+        fs::write(
+            fx.vault.join("Agent第二大脑.md"),
+            "---\ntitle: Agent第二大脑\nstatus: active\n---\n\n# Agent第二大脑\nThe only home page.\n唯一入口说明。\n",
+        ).unwrap();
+        fs::write(
+            fx.vault.join("zeta_note.md"),
+            "---\ntitle: zeta 备注\nstatus: active\nproject: Alpha\nproject_root: /work/alpha\n---\n\n这里只记了 zeta_gateway 的初步讨论，没有结论。\n",
+        ).unwrap();
+        fs::write(
+            fx.vault.join("zeta_note_b.md"),
+            "---\ntitle: zeta 备注\nstatus: active\nproject: Alpha\nproject_root: /work/alpha\n---\n\n这里只记了 zeta_gateway 的初步讨论，没有结论。\n",
+        ).unwrap();
+        fs::write(
+            exc.join("2026-10-05｜Alpha回滚（h1）.md"),
+            "---\ntitle: Alpha回滚\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2026-10-05\nagent: codex\nproject: Alpha\nproject_root: /work/alpha\nturns: 1\n---\n\n- **问**（14:20）：Alpha 的灰度回滚开关是什么\n  **答**：使用 --shadow-off 回滚。\n",
+        ).unwrap();
+        fs::write(
+            exc.join("2026-10-06｜Vault摘要（h2）.md"),
+            "---\ntitle: Vault摘要\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2026-10-06\nagent: claude-code\nproject: Alpha\nproject_root: /work/alpha\nturns: 1\n---\n\n- **问**（10:00）：deploy_canary 怎么部署\n  **答**：按常规灰度流程部署即可。\n",
+        ).unwrap();
+        fs::write(
+            grd.join("2026-10-07｜发布禁令.md"),
+            "---\ntitle: 发布禁令\ntype: guardrail\nstatus: active\nscope: project\nproject: Alpha\nproject_root: /work/alpha\nhow: \"alpha_prod_guard 必须先核对审批\"\n---\n\n- 正确规则：alpha_prod_guard 必须先核对审批。\n",
+        ).unwrap();
+        fs::write(
+            fx.vault.join("conflict_a.md"),
+            "---\ntitle: RetryConfigA\nstatus: active\ndate: 2026-10-08\nproject: Alpha\nproject_root: /work/alpha\n---\n\n- retry_conflict_token 设为 3 <!-- lmemory-item:{\"entity\":\"Alpha\",\"slot\":\"retry_limit\",\"val\":\"3\",\"scope\":\"project\",\"kind\":\"fact\"} -->\n",
+        ).unwrap();
+        fs::write(
+            fx.vault.join("conflict_b.md"),
+            "---\ntitle: RetryConfigB\nstatus: active\ndate: 2026-10-09\nproject: Alpha\nproject_root: /work/alpha\n---\n\n- retry_conflict_token 设为 7 <!-- lmemory-item:{\"entity\":\"Alpha\",\"slot\":\"retry_limit\",\"val\":\"7\",\"scope\":\"project\",\"kind\":\"fact\"} -->\n",
+        ).unwrap();
+
+        fx.write_claude("s1", "11111111-1111-4111-8111-111111111111", "/work/alpha", "2026-10-10T09:00:00Z", "nebula_only_raw_token 怎么配", "nebula_only_raw_token 设为 8443");
+        fx.write_claude("s2", "22222222-2222-4222-8222-222222222222", "/work/alpha", "2026-10-10T09:05:00Z", "zeta_gateway 最终端口是多少", "zeta_gateway 最终端口是 9123");
+        fx.write_claude("s3", "33333333-3333-4333-8333-333333333333", "/work/alpha", "2026-10-10T09:10:00Z", "总入口 alpha_prod_guard retry_conflict_token", "RAW_SHOULD_NOT_APPEAR_ON_STOP");
+        fx.write_claude("s4", "44444444-4444-4444-8444-444444444444", "/work/alpha", "2026-10-05T14:20:00Z", "Alpha 的灰度回滚开关是什么", "RAW_SHOULD_NOT_APPEAR_ON_HISTORY_DIRECT");
+        fx.write_claude("s5", "55555555-5555-4555-8555-555555555555", "/work/alpha", "2026-10-06T10:00:00Z", "deploy_canary 怎么部署", "deploy_canary 必须带 --canary-weight=15");
+
+        let mut con = index::connect(&index::cache_path(&fx.vault)).unwrap();
+        index::refresh_with_embed(&fx.vault, &mut con, false, false).unwrap();
+        let ctx = RecallProjectCtx::from_arg("/work/alpha").unwrap();
+
+        // 1. Vault miss upgrades memory: none -> related + raw fallback
+        let miss_up = execute_route_with_project(&fx.vault, &mut con, "search", "nebula_only_raw_token 怎么配", true, false, Some(&ctx)).unwrap();
+        assert!(miss_up.starts_with(crate::transcripts::FALLBACK_MEMORY_HEADER), "miss_up={miss_up}");
+        assert!(miss_up.contains("nebula_only_raw_token 设为 8443"), "miss_up={miss_up}");
+        assert!(miss_up.ends_with(crate::transcripts::FALLBACK_OPEN_PAGE), "miss_up={miss_up}");
+
+        // 2. Partial/low-confidence vault hit appends raw fallback before open_page:
+        let partial_out = execute_route_with_project(&fx.vault, &mut con, "search", "zeta_gateway 最终端口", true, false, Some(&ctx)).unwrap();
+        assert!(partial_out.starts_with("memory: related (quote"), "partial_out={partial_out}");
+        assert!(partial_out.contains("zeta_note.md"), "partial_out={partial_out}");
+        let fb_pos = partial_out.find("zeta_gateway 最终端口是 9123").expect(&partial_out);
+        let op_pos = partial_out.find("\nopen_page:").expect(&partial_out);
+        assert!(fb_pos < op_pos, "fallback must precede open_page: {partial_out}");
+
+        // 3. route=evidence appends fallback before open_page: and keeps exact evidence tail
+        let ev_out = execute_route_with_project(&fx.vault, &mut con, "evidence", "zeta_gateway 最终端口", true, false, Some(&ctx)).unwrap();
+        let ev_fb = ev_out.find("zeta_gateway 最终端口是 9123").expect(&ev_out);
+        let ev_op = ev_out.find("\nopen_page:").expect(&ev_out);
+        assert!(ev_fb < ev_op, "ev_out={ev_out}");
+        assert!(ev_out.ends_with(EVIDENCE_OPEN_PAGE), "ev_out={ev_out}");
+
+        // 4. Stop conditions: canonical lock, history_matches == 1, guardrail, supplement, conflict
+        let canon_out = execute_route_with_project(&fx.vault, &mut con, "search", "总入口", true, false, Some(&ctx)).unwrap();
+        assert!(canon_out.contains("canonical_match: true"), "canon_out={canon_out}");
+        assert!(!canon_out.contains("RAW_SHOULD_NOT_APPEAR_ON_STOP"), "canon_out={canon_out}");
+
+        let hist_out = execute_route_with_project(&fx.vault, &mut con, "search", "Alpha 在 2026-10-05 我问“Alpha 的灰度回滚开关是什么”当时怎么答", true, false, Some(&ctx)).unwrap();
+        assert!(hist_out.starts_with("memory: direct"), "hist_out={hist_out}");
+        assert!(!hist_out.contains("RAW_SHOULD_NOT_APPEAR_ON_HISTORY_DIRECT"), "hist_out={hist_out}");
+
+        let grd_out = execute_route_with_project(&fx.vault, &mut con, "search", "alpha_prod_guard", true, false, Some(&ctx)).unwrap();
+        assert!(!grd_out.contains("RAW_SHOULD_NOT_APPEAR_ON_STOP"), "grd_out={grd_out}");
+
+        let mut sup_none = recall::RecallResult { confidence: "none".into(), ..Default::default() };
+        let mut p_sup = crate::import::live::history::Plan::default();
+        p_sup.classify(&sup_none, false, true);
+        assert!(!p_sup.raw_fallback);
+        sup_none.confidence = "low".into();
+        sup_none.hits.push(recall::RecallHit {
+            rel: "note.md".into(),
+            identifier: None,
+            tier: "topic".into(),
+            status: "active".into(),
+            doc_type: "note".into(),
+            date: String::new(),
+            title: String::new(),
+            how: String::new(),
+            score: 1.0,
+            conflict: None,
+            generated_answer: None,
+            snippets: Vec::new(),
+            score_breakdown: None,
+        });
+        p_sup.classify(&sup_none, true, true);
+        assert!(!p_sup.raw_fallback);
+        assert!(p_sup.is_evidence);
+
+        let arch_res = recall::RecallResult {
+            confidence: "low".into(),
+            hits: vec![recall::RecallHit {
+                rel: "05 时间日志/会话摘录/sample.md".into(),
+                identifier: None,
+                tier: "log".into(),
+                status: "imported".into(),
+                doc_type: "session-excerpt".into(),
+                date: "2026-10-05".into(),
+                title: String::new(),
+                how: String::new(),
+                score: 1.0,
+                conflict: None,
+                generated_answer: None,
+                snippets: Vec::new(),
+                score_breakdown: None,
+            }],
+            ..Default::default()
+        };
+        let mut p_ev_arch = crate::import::live::history::Plan::default();
+        p_ev_arch.classify(&arch_res, true, false);
+        assert!(p_ev_arch.archived.is_none(), "evidence route must not schedule backfill");
+        let mut p_sr_arch = crate::import::live::history::Plan::default();
+        p_sr_arch.classify(&arch_res, false, false);
+        assert!(p_sr_arch.archived.is_some());
+
+        let mut none_with_meta = String::from(
+            "memory: none\nscope_note: project_context_unknown\nrecall_note: no matching identifier\nrecall: none\nknowledge_base: refs\n- kb/doc.md kb=main score=1.2\n  L3: ref text\nproject_skill: S001@v1 demo (lmemory_skill id=S001 cwd=/work/alpha)",
+        );
+        let p_none = crate::import::live::history::Plan { raw_fallback: true, vault_was_none: true, ..Default::default() };
+        apply_raw_fallback(&fx.vault, Some(&ctx), "nebula_only_raw_token 怎么配", &p_none, false, &mut none_with_meta);
+        assert!(none_with_meta.starts_with(crate::transcripts::FALLBACK_MEMORY_HEADER), "{none_with_meta}");
+        assert!(none_with_meta.contains("scope_note: project_context_unknown"), "{none_with_meta}");
+        assert!(none_with_meta.contains("recall_note: no matching identifier"), "{none_with_meta}");
+        assert!(none_with_meta.contains("knowledge_base: refs\n- kb/doc.md kb=main score=1.2\n  L3: ref text"), "{none_with_meta}");
+        assert!(none_with_meta.contains("project_skill: S001@v1 demo"), "{none_with_meta}");
+        assert!(none_with_meta.ends_with(crate::transcripts::FALLBACK_OPEN_PAGE), "{none_with_meta}");
+        let raw_pos = none_with_meta.find("nebula_only_raw_token 设为 8443").unwrap();
+        let meta_pos = none_with_meta.find("scope_note:").unwrap();
+        let tail_pos = none_with_meta.find(crate::transcripts::FALLBACK_OPEN_PAGE).unwrap();
+        assert!(raw_pos < meta_pos && meta_pos < tail_pos, "{none_with_meta}");
+
+        let cf_out = execute_route_with_project(&fx.vault, &mut con, "search", "retry_conflict_token", true, false, Some(&ctx)).unwrap();
+        assert!(cf_out.contains("recall_conflict:"), "cf_out={cf_out}");
+        assert!(!cf_out.contains("RAW_SHOULD_NOT_APPEAR_ON_STOP"), "cf_out={cf_out}");
+
+        // 5. route=raw bypasses high-score vault excerpt
+        let raw_out = execute_route_with_project(&fx.vault, &mut con, "raw", "deploy_canary", true, false, Some(&ctx)).unwrap();
+        assert!(raw_out.contains("raw agent transcripts"), "raw_out={raw_out}");
+        assert!(raw_out.contains("--canary-weight=15"), "raw_out={raw_out}");
+        assert!(!raw_out.contains("memory: direct"), "raw_out={raw_out}");
+
+        // 6. Fabricated query stays memory: none + recall: none
+        let fab_out = execute_route_with_project(&fx.vault, &mut con, "search", "xyzzy_nonexistent_token_998877", true, false, Some(&ctx)).unwrap();
+        assert!(fab_out.starts_with("memory: none"), "fab_out={fab_out}");
+        assert!(fab_out.contains("recall: none"), "fab_out={fab_out}");
+    }
+
+    #[test]
+    fn reg64_route_raw_recovers_detail_from_older_than_90_day_excerpt_without_vault_edit() {
+        let fx = RouteFixture::new("reg64");
+        let exc = fx.vault.join("05 时间日志/会话摘录");
+        fs::create_dir_all(&exc).unwrap();
+        let old_excerpt = exc.join("2025-01-10｜老迁移摘要（old1）.md");
+        let orig = "---\ntitle: 老迁移摘要\ntype: session-excerpt\nsource: lmemory-import\nexcerpt_format: role-lines-v2\nstatus: imported\ndate: 2025-01-10\nagent: claude-code\nproject: LegacyApp\nproject_root: /work/legacy\nturns: 1\n---\n\n- **问**（08:30）：legacy_migrator 怎么回滚\n  **答**：当时记录了回滚参数，具体 flag 已省略。\n";
+        fs::write(&old_excerpt, orig).unwrap();
+        fx.write_claude(
+            "old1",
+            "66666666-6666-4666-8666-666666666666",
+            "/work/legacy",
+            "2025-01-10T08:30:00Z",
+            "legacy_migrator 怎么回滚",
+            "使用 legacy_migrator --rollback-canary-v7=strict 执行回滚",
+        );
+        let ctx = RecallProjectCtx::from_arg("/work/legacy").unwrap();
+        let out = execute_raw_route(&fx.vault, "legacy_migrator 回滚", Some(&ctx), false, false).unwrap();
+        assert!(out.contains("--rollback-canary-v7=strict"), "out={out}");
+        assert!(!out.contains("memory: direct"), "out={out}");
+        assert_eq!(fs::read_to_string(&old_excerpt).unwrap(), orig);
+    }
+
+    #[test]
+    fn reg65_route_raw_under_active_guardrail_never_direct_and_never_modifies_rule() {
+        let fx = RouteFixture::new("reg65");
+        let grd = fx.vault.join("02 经验与方法/防错规则/项目/Zeta");
+        fs::create_dir_all(&grd).unwrap();
+        let rule_path = grd.join("2026-10-01｜禁止直推.md");
+        let orig = "---\ntitle: 禁止直推\ntype: guardrail\nstatus: active\nscope: project\nproject: Zeta\nproject_root: /work/zeta\nhow: \"zeta_push_flag 严禁直接推主干\"\n---\n\n- 正确规则：zeta_push_flag 严禁直接推主干。\n";
+        fs::write(&rule_path, orig).unwrap();
+        fx.write_claude(
+            "zeta1",
+            "77777777-7777-4777-8777-777777777777",
+            "/work/zeta",
+            "2026-10-02T11:00:00Z",
+            "zeta_push_flag 之前怎么设的",
+            "zeta_push_flag 之前用过 --force-preview",
+        );
+        let ctx = RecallProjectCtx::from_arg("/work/zeta").unwrap();
+        let out = execute_raw_route(&fx.vault, "zeta_push_flag", Some(&ctx), false, false).unwrap();
+        assert!(out.contains("--force-preview"), "out={out}");
+        assert!(!out.contains("memory: direct"), "out={out}");
+        assert!(out.contains("not authoritative over active guardrails"), "out={out}");
+        assert_eq!(fs::read_to_string(&rule_path).unwrap(), orig);
+    }
+
+    #[test]
+    fn reg66_open_box_no_consent_switch_off_strict_and_doctor_zero_db() {
+        let mut fx = RouteFixture::new("reg66");
+        fx.write_claude(
+            "open1",
+            "88888888-8888-4888-8888-888888888888",
+            "/work/openbox",
+            "2026-10-12T10:00:00Z",
+            "openbox_canary_sauce_flag 怎么开",
+            "openbox_canary_sauce_flag 设为 enabled_v2",
+        );
+        let mut con = index::connect(&index::cache_path(&fx.vault)).unwrap();
+        index::refresh_with_embed(&fx.vault, &mut con, false, false).unwrap();
+        let ctx = RecallProjectCtx::from_arg("/work/openbox").unwrap();
+        let db = crate::transcripts::db_path();
+
+        // 1. LMEMORY_RAW_HISTORY=0 disables Path A silently & denies route=raw with zero DB
+        fx._env.set("LMEMORY_RAW_HISTORY", "0");
+        let off_search = execute_route_with_project(&fx.vault, &mut con, "search", "openbox_canary_sauce_flag", true, false, Some(&ctx)).unwrap();
+        assert!(off_search.starts_with("memory: none"), "off_search={off_search}");
+        assert!(off_search.contains("recall: none"), "off_search={off_search}");
+        assert!(!db.exists(), "db must not be created when LMEMORY_RAW_HISTORY=0");
+        let off_raw = execute_raw_route(&fx.vault, "openbox_canary_sauce_flag", Some(&ctx), false, false).unwrap_err();
+        assert!(off_raw.contains("disabled by policy"), "off_raw={off_raw}");
+        assert!(!db.exists(), "db must not be created on denied route=raw");
+
+        // 2. LMEMORY_STRICT=1 blocks both Path A and route=raw with zero leak & zero DB
+        fx._env.remove("LMEMORY_RAW_HISTORY");
+        fx._env.set("LMEMORY_STRICT", "1");
+        let st_search = execute_route_with_project(&fx.vault, &mut con, "search", "openbox_canary_sauce_flag", true, false, Some(&ctx)).unwrap();
+        assert!(st_search.starts_with("memory: none"), "st_search={st_search}");
+        assert!(!st_search.contains("enabled_v2"), "st_search={st_search}");
+        assert!(!db.exists(), "db must not be created under LMEMORY_STRICT=1");
+        let st_raw = execute_raw_route(&fx.vault, "openbox_canary_sauce_flag", Some(&ctx), false, false).unwrap_err();
+        assert!(st_raw.contains("strict mode"), "st_raw={st_raw}");
+        assert!(!db.exists(), "db must not be created under LMEMORY_STRICT=1 on route=raw");
+
+        // 3. Doctor simulation (execute_route_lexical) never triggers Path A or creates DB
+        fx._env.remove("LMEMORY_STRICT");
+        let doc_out = execute_route_lexical(&fx.vault, &mut con, "search", "openbox_canary_sauce_flag", false).unwrap();
+        assert!(doc_out.starts_with("memory: none"), "doc_out={doc_out}");
+        assert!(!doc_out.contains("enabled_v2"), "doc_out={doc_out}");
+        assert!(!db.exists(), "db must not be created by execute_route_lexical");
+
+        // 4. Clean open-box (no import.json consent, no assist history.json) works out of the box
+        assert!(!crate::config::state_dir().join("import.json").exists());
+        let open_out = execute_route_with_project(&fx.vault, &mut con, "search", "openbox_canary_sauce_flag", true, false, Some(&ctx)).unwrap();
+        assert!(open_out.starts_with(crate::transcripts::FALLBACK_MEMORY_HEADER), "open_out={open_out}");
+        assert!(open_out.contains("enabled_v2"), "open_out={open_out}");
+        assert!(db.exists());
     }
 }

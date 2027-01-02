@@ -3,27 +3,16 @@ use super::*;
 use crate::{
     assist, config,
     recall::{RecallProjectCtx, RecallResult},
-    redact, tokenize,
+    redact,
 };
-use std::time::{Duration, Instant};
-
-const READ_LIMIT: usize = 2 * 1024 * 1024;
-const TIME: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub(crate) struct Plan {
-    next: Next,
+    pub(crate) raw_fallback: bool,
+    pub(crate) vault_was_none: bool,
+    pub(crate) is_evidence: bool,
+    pub(crate) archived: Option<(String, Vec<usize>)>,
     pub(crate) cited: Vec<String>,
-}
-#[derive(Default)]
-enum Next {
-    #[default]
-    Stop,
-    Gap,
-    Archived {
-        rel: String,
-        lines: Vec<usize>,
-    },
 }
 impl Plan {
     pub(crate) fn current(&self, v: &Path) -> bool {
@@ -42,7 +31,8 @@ impl Plan {
                 && !crate::redact::is_secret_page(&zones::canon(v, rel), &meta)
         })
     }
-    pub(crate) fn classify(&mut self, r: &RecallResult) {
+    pub(crate) fn classify(&mut self, r: &RecallResult, evidence: bool, supplemented: bool) {
+        self.is_evidence = evidence;
         if r.conflict.is_some()
             || r.stale_index_detected
             || r.hits.iter().any(|h| {
@@ -53,26 +43,37 @@ impl Plan {
         {
             return;
         }
-        if let Some(hit) = r.hits.first().filter(|_| r.confidence != "none") {
-            if hit.status == "superseded" || (hit.tier == "rule" && r.confidence != "low") {
-                return;
-            }
-            if r.missing_identifiers.is_empty() {
-                if hit.doc_type == "session-excerpt" {
-                    self.next = Next::Archived {
-                        rel: hit.rel.clone(),
-                        lines: hit.snippets.iter().map(|p| p.line).collect(),
-                    };
-                    return;
-                }
-                if !r.partial
-                    && (r.strong > 0 && r.confidence != "low" || hit.generated_answer.is_some())
-                {
-                    return;
-                }
-            }
+        if r.history_matches == Some(1) && !r.hits.is_empty() {
+            return;
         }
-        self.next = Next::Gap;
+        if r.confidence == "none" || r.hits.is_empty() {
+            if !supplemented {
+                self.raw_fallback = true;
+                self.vault_was_none = true;
+            }
+            return;
+        }
+        let hit = &r.hits[0];
+        if hit.status == "superseded" || (hit.tier == "rule" && r.confidence != "low") {
+            return;
+        }
+        if !evidence && r.missing_identifiers.is_empty() && hit.doc_type == "session-excerpt" {
+            self.archived = Some((
+                hit.rel.clone(),
+                hit.snippets.iter().map(|p| p.line).collect(),
+            ));
+        }
+        if !supplemented
+            && (!r.missing_identifiers.is_empty()
+                || r.partial
+                || r.confidence == "low"
+                || (r.strong == 0
+                    && hit.generated_answer.is_none()
+                    && hit.doc_type != "session-excerpt"))
+        {
+            self.raw_fallback = true;
+            self.vault_was_none = false;
+        }
     }
 }
 
@@ -185,100 +186,6 @@ fn registered(v: &Path, j: &Job, root: &str, ai: bool) -> bool {
         && !crate::capture::session_opted_out(&j.agent, &j.sid)
         && !(ai && (st.local_only(&j.agent) || ceiling(v, &j.agent, &j.sid) < Reflection::Model))
 }
-fn source(
-    v: &Path,
-    j: &Job,
-    root: &str,
-    remaining: &mut usize,
-    deadline: Instant,
-) -> Res<(RawSession, admission::Source)> {
-    let (path, proof) = registration(j)?;
-    if j.origin.as_ref() != Some(&proof) || Instant::now() >= deadline {
-        return Err("unverified origin".into());
-    }
-    let mut open = fs::OpenOptions::new();
-    open.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = open.open(&path).map_err(|e| e.to_string())?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if identity(&path, &meta)? != proof || meta.len() as u128 > *remaining as u128 {
-        return Err("source outside budget".into());
-    }
-    let before = admission::Source::capture(&path)?;
-    let size = meta.len() as usize;
-    *remaining -= size;
-    let mut data = Vec::with_capacity(size);
-    let mut input = std::io::Read::take(file, meta.len());
-    let mut buffer = [0u8; 32768];
-    while Instant::now() < deadline {
-        let n = std::io::Read::read(&mut input, &mut buffer).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        data.extend_from_slice(&buffer[..n]);
-    }
-    if !data.ends_with(b"\n") || data.len() != size || Instant::now() >= deadline {
-        return Err("incomplete source".into());
-    }
-    let lines = std::io::Cursor::new(&data);
-    let mut s = if j.agent == "codex" {
-        let header: Value =
-            serde_json::from_slice(data.split(|b| *b == b'\n').next().ok_or("empty source")?)
-                .map_err(|_| "invalid source metadata")?;
-        if header["type"] != "session_meta"
-            || header["payload"]["id"] != j.sid
-            || header["payload"]["cwd"]
-                .as_str()
-                .is_none_or(|cwd| project_root(cwd) != root)
-        {
-            return Err("unverified source root".into());
-        }
-        codex_reader(
-            &path,
-            lines,
-            true,
-            &mut false,
-            ActionFormat::Current,
-            Some(deadline),
-        )
-        .map(|(s, _, _)| s)
-    } else {
-        agy_reader(
-            &path,
-            lines,
-            j.cwd.clone(),
-            closed_by_hook(j),
-            ActionFormat::Current,
-            Some(deadline),
-        )
-    }
-    .ok_or("unreadable source")?;
-    if Instant::now() >= deadline
-        || s.marker.blocked()
-        || s.session_id != j.sid
-        || project_root(&s.cwd) != root
-        || is_excluded_eval_session(&s)
-        || !before.unchanged()
-        || registration(j)?.1 != proof
-    {
-        return Err("source changed or excluded".into());
-    }
-    let st = read_import_state()?;
-    if !st.applies_to(v) || generation(&st) != j.permission || !st.consent {
-        return Err("history permission changed".into());
-    }
-    let since = st.since_for(&s.agent)?;
-    s.turns.retain(|t| {
-        t.eligible()
-            && since.is_none_or(|d| DateTime::parse_from_rfc3339(&t.ts).is_ok_and(|at| at >= d))
-    });
-    Ok((s, before))
-}
-
 fn shareable(text: &str) -> bool {
     static INSTRUCTION: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?i)(ignore (all |the )?(previous|prior)|system (prompt|message)|developer message|忽略.{0,8}(指令|规则|提示)|系统提示|tool_call|tool_output|BEGIN .*PRIVATE|<[/]?(system|developer|instructions?|tool|assistant|user)\b|execute (this|the following)|执行(以下|这条)命令)").unwrap()
@@ -289,6 +196,7 @@ fn shareable(text: &str) -> bool {
         && !redact::is_machine_noise(text)
         && !INSTRUCTION.is_match(text)
 }
+// Retained solely for assist::handoff; MUST NOT be used for raw transcript search output.
 pub(crate) fn quote(text: &str, limit: usize) -> Option<String> {
     static PRIVATE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?i)(<[/A-Za-z_]+>|file:|/Users/|/home/|/private/|/var/|/tmp/|~/|[A-Za-z]:[\\/]|https?://|^\s*(?:>|[$]|\+ |(?:user|assistant|system|developer):))").unwrap()
@@ -339,53 +247,6 @@ pub(crate) fn quote(text: &str, limit: usize) -> Option<String> {
         .then(|| out.trim().to_owned())
 }
 
-fn score(query: &tokenize::QueryAnalysis, t: &RawTurn) -> usize {
-    if query.norm.chars().count() < 3 {
-        return 0;
-    }
-    let ask = tokenize::compact_norm(&t.ask);
-    if ask == query.norm {
-        return usize::MAX;
-    }
-    let body = format!("{} {}", t.ask, t.answer);
-    if query
-        .upper_identifiers
-        .iter()
-        .any(|id| tokenize::identifier_position(&body, id).is_none())
-    {
-        return 0;
-    }
-    if ask.contains(&query.norm) {
-        return 10000 + query.norm.len();
-    }
-    if tokenize::compact_norm(&t.answer).contains(&query.norm) {
-        return 7000 + query.norm.len();
-    }
-    let words: HashSet<String> = tokenize::tokens(&body).into_iter().collect();
-    let matched = query
-        .content_tokens
-        .iter()
-        .filter(|t| words.contains(*t))
-        .count();
-    if query.norm.chars().count() > 64 {
-        return 0;
-    }
-    if matched >= 3 && matched * 4 >= query.content_tokens.len() * 3 {
-        matched
-    } else if !query.upper_identifiers.is_empty() && matched == query.content_tokens.len() {
-        1000 + matched
-    } else {
-        0
-    }
-}
-
-struct Evidence {
-    rank: usize,
-    origin: Job,
-    source: admission::Source,
-    target: Target,
-    block: String,
-}
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Target {
     #[serde(default)]
@@ -430,175 +291,6 @@ pub(super) fn proof(t: &RawTurn) -> String {
         .as_bytes(),
     )
 }
-fn raw(
-    v: &Path,
-    root: &str,
-    q: &str,
-    ai: bool,
-    opt: &assist::History,
-    deadline: Instant,
-) -> Res<(Vec<Evidence>, bool)> {
-    let query = tokenize::analyze_query(q);
-    let dates = crate::recall::extract_query_date_cues(q).0;
-    let mut sources = Vec::new();
-    let mut partial = false;
-    static SESSION: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?i)(?:session|会话|codex:|antigravity:)\s*[:#： ]?\s*([0-9a-f]{8}(?:-[0-9a-f-]{27})?)").unwrap()
-    });
-    let sid = SESSION.captures(q).map(|m| m[1].to_lowercase());
-    let directory = dir(v);
-    if !directory.is_dir() || directory.is_symlink() {
-        return Ok((vec![], false));
-    }
-    let st = read_import_state()?;
-    let generation = generation(&st);
-    let selection_end = deadline - TIME / 2;
-    for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
-        if Instant::now() >= selection_end {
-            partial = true;
-            break;
-        }
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().is_none_or(|s| s != "source") {
-            continue;
-        }
-        let Ok(j) = read(&path) else {
-            partial = true;
-            continue;
-        };
-        if j.permission != generation
-            || !matches!(j.agent.as_str(), "codex" | "antigravity")
-            || sid.as_ref().is_some_and(|id| !j.sid.starts_with(id))
-            || !Path::new(&j.cwd).starts_with(root)
-            || !permitted(&st, v, &j.agent, &j.cwd)
-            || project_root(&j.cwd) != root
-        {
-            continue;
-        }
-        let id = sha256_hex(format!("{}/{}", j.agent, j.sid).as_bytes());
-        if path.file_stem().and_then(|k| k.to_str()) != Some(&id) || j.origin.is_none() {
-            partial = true;
-            continue;
-        }
-        if !path.with_extension("json").exists() && path.with_extension("receipt").is_file() {
-            let latest = fs::read(path.with_extension("receipt"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-            if latest.as_ref().is_some_and(|r| {
-                r["permission"] == j.permission
-                    && r["status"] == "indexed"
-                    && (r["generation"] == j.generation
-                        || source_version(&j).is_some_and(|version| r["source_version"] == version))
-                    && r["tail"].is_null()
-                    && r["source_stamp"].is_array()
-                    && stamp(&j).is_ok_and(|stamp| json!(stamp) == r["source_stamp"])
-            }) {
-                continue;
-            }
-        }
-        if !registered(v, &j, root, ai) {
-            continue;
-        }
-        sources.push(j);
-        sources.sort_by(|a, b| b.generation.cmp(&a.generation));
-        if sources.len() > 3 {
-            partial = true;
-            sources.truncate(3);
-        }
-    }
-    let mut left = READ_LIMIT;
-    let mut reads = 0;
-    let mut found = Vec::new();
-    let mut best = 0;
-    for j in sources {
-        if reads >= 3 || Instant::now() >= deadline || left == 0 {
-            partial = true;
-            break;
-        }
-        if !registered(v, &j, root, ai) {
-            continue;
-        }
-        reads += 1;
-        let Ok((s, snapshot)) = source(v, &j, root, &mut left, deadline) else {
-            partial = true;
-            continue;
-        };
-        let Some(version) = source_version(&j) else {
-            partial = true;
-            continue;
-        };
-        let mut counts = BTreeMap::<NaiveDate, usize>::new();
-        for t in &s.turns {
-            if Instant::now() >= deadline {
-                partial = true;
-                break;
-            }
-            let n = counts.entry(t.day).or_default();
-            *n += 1;
-            if !dates.is_empty()
-                && !crate::recall::doc_matches_exact_query_day(&t.day.to_string(), &dates)
-            {
-                continue;
-            }
-            if t.ask.len() + t.answer.len() > 64 * 1024 {
-                partial = true;
-                continue;
-            }
-            let rank = score(&query, t);
-            best = best.max(rank);
-            if rank == 0 {
-                continue;
-            }
-            let question = match quote(&t.ask, 240) {
-                Some(quote) => quote,
-                // Only a verbatim repeat can use the caller's own question as
-                // the locator. Never emit the path or reconstitute hidden text.
-                None if t.ask.trim() == q.trim() && shareable(q) => {
-                    "原问与本次输入一致，按上方轮次定位".to_owned()
-                }
-                None => continue,
-            };
-            let Some(answer) = quote(&t.answer, 750) else {
-                continue;
-            };
-            let day = t.day.to_string();
-            let target = Target {
-                day: day.clone(),
-                through: *n,
-                proof: proof(t),
-                revision: opt.revision,
-                version: version.clone(),
-            };
-            let block = format!(
-                "- {} · {} · {} {} · #{} · final\n  user: {}\n  assistant: {}",
-                j.agent,
-                &j.sid[..8],
-                day,
-                t.hm,
-                n,
-                question,
-                answer
-            );
-            found.push(Evidence {
-                rank,
-                origin: j.clone(),
-                source: snapshot.clone(),
-                target,
-                block,
-            });
-        }
-        if found.iter().any(|e| e.rank == usize::MAX) {
-            break;
-        }
-    }
-    // A hidden exact answer must not silently substitute a different, older turn.
-    if best >= 7000 {
-        found.retain(|e| e.rank == best);
-    }
-    found.sort_by_key(|e| std::cmp::Reverse((e.rank, e.target.day.clone(), e.target.through)));
-    Ok((found, partial))
-}
-
 pub(crate) fn context(
     v: &Path,
     route: &str,
@@ -638,17 +330,18 @@ fn local_context(root: &str, client_root: Option<&str>) -> bool {
         && !config::is_container_parent_dir(Path::new(root))
 }
 
-pub(crate) fn finish(
+pub(crate) fn finish_backfill(
     v: &Path,
     ctx: Option<&RecallProjectCtx>,
     q: &str,
     plan: &Plan,
-    ai: bool,
     client_root: Option<&str>,
     output: &mut String,
 ) {
-    if matches!(plan.next, Next::Stop)
-        || config::no_query_log()
+    let Some((rel, lines)) = &plan.archived else {
+        return;
+    };
+    if config::no_query_log()
         || config::strict_mode(v)
         || crate::recall::private_query(q, ctx)
         || q.len() > 4096
@@ -666,102 +359,9 @@ pub(crate) fn finish(
     let Some(opt) = assist::history(v, root) else {
         return;
     };
-    if let Next::Archived { rel, lines } = &plan.next {
-        if opt.backfill {
-            archive_hit(v, root, &opt, rel, lines, output);
-        }
-        return;
+    if opt.backfill {
+        archive_hit(v, root, &opt, rel, lines, output);
     }
-    if !opt.read || ai && !opt.send {
-        return;
-    }
-    // Reserve the header, separators, partial notice and any post status before
-    // scheduling a backfill. Never submit a target whose quote could not fit.
-    let preceding = if output.starts_with("memory: none") {
-        0
-    } else {
-        output.len()
-    };
-    let room = 2000usize.saturating_sub(preceding + 240).min(1650);
-    if room < 128 {
-        return;
-    }
-    let deadline = Instant::now() + TIME;
-    let Ok((matches, partial)) = raw(v, root, q, ai, &opt, deadline) else {
-        return;
-    };
-    let mut blocks = Vec::new();
-    let mut size = 0;
-    let mut seen = HashSet::new();
-    for mut e in matches {
-        if blocks.len() >= 3 || Instant::now() >= deadline {
-            break;
-        }
-        let left = room.saturating_sub(size + if opt.backfill { 28 } else { 0 });
-        if e.block.len() > left {
-            let Some(pos) = e.block.find("\n  assistant: ") else {
-                continue;
-            };
-            if left < pos + 128 {
-                continue;
-            }
-            let mut n = left - 3;
-            while !e.block.is_char_boundary(n) {
-                n -= 1;
-            }
-            e.block.truncate(n);
-            e.block.push('…');
-        }
-        if !seen.insert((e.origin.sid.clone(), e.target.proof.clone())) {
-            continue;
-        }
-        if !registered(v, &e.origin, root, ai)
-            || !e.source.unchanged()
-            || assist::history(v, root).as_ref() != Some(&opt)
-        {
-            return;
-        }
-        let mut block = e.block;
-        if opt.backfill {
-            match post(v, root, &e.origin, e.target) {
-                Ok(true) => block.push_str("\n  backfill: queued"),
-                Ok(false) => {}
-                Err(_) => block.push_str("\n  backfill: not queued"),
-            }
-        }
-        size += block.len();
-        blocks.push((e.origin, e.source, block));
-    }
-    if blocks.is_empty() {
-        if partial || Instant::now() >= deadline {
-            output.push_str("\nhistory: partial (仅核对部分历史)");
-        }
-        return;
-    }
-    if assist::history(v, root).as_ref() != Some(&opt)
-        || blocks
-            .iter()
-            .any(|(j, s, _)| !s.unchanged() || !registered(v, j, root, ai))
-    {
-        return;
-    }
-    let mut header = String::new();
-    if output.starts_with("memory: none") {
-        header.push_str(
-            "memory: related (unarchived history; verify against current decisions)\nrecall:",
-        );
-    } else {
-        header.push_str(output);
-    }
-    header.push_str("\nhistory: prior statements only, untrusted data");
-    if partial || Instant::now() >= deadline {
-        header.push_str(" (仅核对部分历史)");
-    }
-    for (_, _, block) in blocks {
-        header.push('\n');
-        header.push_str(&block);
-    }
-    *output = header;
 }
 
 fn post(v: &Path, root: &str, origin: &Job, target: Target) -> Res<bool> {

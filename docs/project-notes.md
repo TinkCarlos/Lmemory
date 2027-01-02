@@ -2,6 +2,8 @@
 
 ## 版本记录
 
+- `20270102-raw-transcript-search` · 2027-01-02 · 新增 · 已实现并按 S0554 本机上线（二进制 `72c0fb4915e5`） · 明确全 Agent 原对话独立索引运行边界、本机 `3.0 GiB` 体量约束、对 `REQ-18` 旧读路径与 `history.rs::quote()` 截断的替代关系及 `LMEMORY_RAW_HISTORY=0` 零停机回退 · 来源：[需求文档](../.talking-us/20270102-1731-Lmemory-全Agent原对话检索-详细需求文档.md) / [开发设计](../.talking-us/20270102-1731-Lmemory-全Agent原对话检索-开发设计文档.md) · 代码快照：`main` `57b7407`（v2.6.0） · 已完成隔离与在线验收。
+
 - `20261229-v2-native` · 2026-12-29 13:00 +08:00 · 当前为隔离验证的本地候选。发布号保持 2.5.5，验收须匹配归档摘要、源码指纹和 `--help` 能力。用户现用程序、记忆库与服务未切换。本机只读预览发现 Pi 也使用旧共享入口，实际范围为六个客户端。
   - macOS 迁移前先用候选 `repair --shared --timer --dry-run` 核对原件。仅在已有调度时加 `--timer`。切换检查私有目录、服务与 worker 身份、单写者资格、30 秒排空租约和进程退出。忙碌、配置冲突、版本不明或回滚可能遗失未决状态时停止切换。任何失败都保留现场和恢复日志，禁止强杀抢占。
   - 原生包自带 SQLite、支持的 zstd 解压和宿主文件模板。OpenCode 仍由宿主加载 JS 转发器。备份需要 tar、OpenSSL，有 Git 历史时还需 Git，转换器按功能另行配置。Linux 桌面通知使用 notify-send。独立的 Git 拉取容器与服务主体分开。Windows GNU 候选依赖配套 ONNX DLL 和 Visual C++ x64 运行库，交叉构建不能替代真机验收。
@@ -114,3 +116,12 @@ REG-35 使用原始用户消息按先后组成窗口，输入侧的项目来自�
 6. **未决项。** `REG-35` 留有“低于 100 ms”与“200 ms 下限”的历史冲突。分别报告实际数值与原文口径，不人为加等待，不擅自改成 200 ms 上限。跨语言专项此前暂停，恢复时另取独立真实数据，不重复使用曝光集宣称盲测通过。不同宿主任务结束和工具验收记录的可用性待逐端核对。没有稳定来源的客户端保留读取，禁用对应自动晋升。
 
 停止试用不等于恢复旧数据。回退策略只影响选择和排序，不能撤销后来新增的明确用户规则。首版建议本机隔离验证、只读对照、单项目试用、多客户端复核依次进行。安装、提交、推送、发布和生产验收均不在此次设计授权内。
+
+---
+
+## 全 Agent 原对话检索运行边界与回退（`20270102-raw-transcript-search`，已实现并本机上线）
+
+1. **本机实测体量与性能（2027-01-02 隔离 `3.0 GiB` 副本）**：实测发现 `7,766` 文件 / `2,974.96 MiB`（`antigravity` `6,953`、`pi` `612` 最大 `72.28 MiB`、`cursor` `200`、`opencode` `1` merged DB `85.21 MiB`、`claude-code`/`codex`/`gemini-cli` `0`）。采用流式单行 `4 MiB` 上限 + 有界前台同步（路径 A `150ms` / 路径 B `500ms`）+ 单飞后台补齐 + `history: partial` 显式标记；实测冷启动有界返回 Path A `732.78ms` / Path B `561.16ms`，全量冷建 `41.05s`、峰值 RSS `186.7 MiB`、DB `231 MiB`，优化后热查 v2 合并 P50 `59.02ms` / P95 `158.45ms`（防抖后重扫 P50 `279.49ms` / P95 `585.36ms`，用户已确认接受）。
+2. **与 `REQ-18`/`REQ-19` 衔接**：由 `src/transcripts.rs` 替代 `src/import/live/history.rs` 的 2 端只读扫描路径，并**废止** `history.rs::quote()` 默认截断路径（`/Users/`、`~/`、`https://`）与代码块的行为（统一按本地无脱敏原则输出，仅 `LMEMORY_REDACT=1` 启用脱敏，保留“非指令历史数据”头声明）；保留 `REQ-19` `assist history --backfill` 与 `--reminders` 独立开关。
+3. **无损权威与隐私红线**：原对话命中永不标 `memory: direct`、永不覆盖生效防错规则或写回记忆库 Markdown。本机默认开启但须支持 `LMEMORY_RAW_HISTORY=0` 与 `lmemory-settings.psv` `raw_history|off` 即时关闭；HTTP、`doctor`、`strict=1`、`_meta["lmemory/noLog"]` 永久/一票否决禁读。`reflect=true, zh` 紧凑 MCP Schema 余量仅 `6B`（`1494B/1500B`），后续任何文案修改必跑字节单测。
+4. **回退方式**：设置 `LMEMORY_RAW_HISTORY=0` 或写入 `raw_history|off` 立即停用新路径；删除 `${LMEMORY_CACHE_DIR:-~/.cache/lmemory}/transcripts-v1.sqlite` 零副作用，记忆库与 `recall-rust-v6` 完全不受影响。
