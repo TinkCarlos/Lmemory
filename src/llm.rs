@@ -849,7 +849,7 @@ fn launch_checked(cmd:&mut Command,permit:Option<&Permit<'_>>)->Result<(Child,At
     }
 }
 
-fn pi_agent_dir() -> PathBuf {
+pub(crate) fn pi_agent_dir() -> PathBuf {
     env::var("PI_CODING_AGENT_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())

@@ -1861,7 +1861,148 @@ fn daily_seal_step(vault: &Path, day: NaiveDate, import: &str, has_lane: bool, c
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoopbackProxy {
+    Addr(std::net::SocketAddr),
+    Localhost(u16),
+}
+
+impl LoopbackProxy {
+    fn display_str(&self) -> String {
+        match self {
+            Self::Addr(a) => a.to_string(),
+            Self::Localhost(p) => format!("localhost:{p}"),
+        }
+    }
+
+    fn is_ready(&self, timeout: std::time::Duration) -> bool {
+        match self {
+            Self::Addr(a) => std::net::TcpStream::connect_timeout(a, timeout).is_ok(),
+            Self::Localhost(p) => [
+                std::net::SocketAddr::from(([127, 0, 0, 1], *p)),
+                std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], *p)),
+            ]
+            .iter()
+            .any(|a| std::net::TcpStream::connect_timeout(a, timeout).is_ok()),
+        }
+    }
+}
+
+fn parse_loopback_proxy(raw: &str) -> Option<LoopbackProxy> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = s.split_once("://") {
+        let low = scheme.to_ascii_lowercase();
+        if !matches!(low.as_str(), "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a") {
+            return None;
+        }
+        s = rest;
+    }
+    if let Some(i) = s.find(['/', '?', '#']) {
+        s = &s[..i];
+    }
+    if let Some((_, after)) = s.rsplit_once('@') {
+        s = after;
+    }
+    let (host, port_str) = if let Some(rest) = s.strip_prefix('[') {
+        let (h, p) = rest.split_once("]:")?;
+        (h, p)
+    } else {
+        s.rsplit_once(':')?
+    };
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(LoopbackProxy::Localhost(port));
+    }
+    let ip: std::net::IpAddr = host.parse().ok()?;
+    ip.is_loopback().then_some(LoopbackProxy::Addr(std::net::SocketAddr::new(ip, port)))
+}
+
+fn configured_loopback_proxies_from(env_vals: &[String], pi_settings_path: Option<&Path>) -> Vec<LoopbackProxy> {
+    let mut out = Vec::new();
+    let mut push_raw = |raw: &str| {
+        if let Some(p) = parse_loopback_proxy(raw) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    };
+    for v in env_vals {
+        push_raw(v);
+    }
+    if let Some(path) = pi_settings_path {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
+                for key in ["httpsProxy", "httpProxy", "proxy"] {
+                    if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                        push_raw(s);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn wait_for_loopback_proxies(proxies: &[LoopbackProxy], max_wait: std::time::Duration, poll: std::time::Duration) -> bool {
+    if proxies.is_empty() {
+        return true;
+    }
+    let probe_timeout = std::time::Duration::from_millis(500).min(max_wait.max(std::time::Duration::from_millis(50)));
+    let pending: Vec<String> = proxies.iter().filter(|p| !p.is_ready(probe_timeout)).map(LoopbackProxy::display_str).collect();
+    if pending.is_empty() {
+        return true;
+    }
+    if max_wait.is_zero() {
+        return false;
+    }
+    let start = std::time::Instant::now();
+    eprintln!("Lmemory: waiting for local proxy {} (up to {}s)...", pending.join(", "), max_wait.as_secs());
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= max_wait {
+            let still: Vec<String> = proxies.iter().filter(|p| !p.is_ready(probe_timeout)).map(LoopbackProxy::display_str).collect();
+            eprintln!("Lmemory: local proxy {} still unreachable after {}s; proceeding", still.join(", "), max_wait.as_secs());
+            return false;
+        }
+        let step = poll.min(max_wait - elapsed);
+        if !step.is_zero() {
+            std::thread::sleep(step);
+        }
+        if proxies.iter().all(|p| p.is_ready(probe_timeout)) {
+            eprintln!("Lmemory: local proxy ready after {}s", start.elapsed().as_secs());
+            return true;
+        }
+    }
+}
+
+fn wait_for_configured_loopback_proxies(lane_desc: &str) {
+    let env_vals: Vec<String> = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .filter_map(|k| env::var(k).ok())
+        .collect();
+    let pi_settings = (lane_desc == "cli pi").then(|| llm::pi_agent_dir().join("settings.json"));
+    let proxies = configured_loopback_proxies_from(&env_vals, pi_settings.as_deref());
+    let _ = wait_for_loopback_proxies(&proxies, std::time::Duration::from_secs(120), std::time::Duration::from_secs(2));
+}
+
 pub fn cli_daily_evolution(vault_opt: Option<&Path>, args: &[String]) -> i32 {
+    if args.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) {
+        println!(
+            "lmemory daily-evolution [--vault PATH] [--dry-run] [--if-due] [--cli auto|CLI|api:NAME] [--model NAME] [--task-log PATH]
+  --dry-run               Preview daily seal and nightly plan without writing or calling a model
+  --if-due                Run only when today's scheduled window is due and unattempted
+  --cli CLI               Override model CLI/provider selector
+  --model NAME            Override model name
+  --task-log PATH         Append output to an absolute non-symlink log file"
+        );
+        return 0;
+    }
     if let Some(i)=args.iter().position(|a|a=="--task-log"){
         if i+2!=args.len() || args.iter().any(|a|a=="--dry-run") {eprintln!("invalid scheduled logging options");return 2;}
         let log=Path::new(&args[i+1]);
@@ -1877,9 +2018,20 @@ pub fn cli_daily_evolution(vault_opt: Option<&Path>, args: &[String]) -> i32 {
         };
         return run().unwrap_or_else(|e|{eprintln!("task log: {e}");1});
     }
-    let (mut vault, mut dry, mut cli_o, mut mod_o, mut i) = (vault_opt.map(Path::to_path_buf), false, None, None, 0);
+    let (mut vault, mut dry, mut if_due, mut cli_o, mut mod_o, mut i) =
+        (vault_opt.map(Path::to_path_buf), false, false, None, None, 0);
     while i < args.len() {
-        match args[i].as_str() { "--vault" if i + 1 < args.len() => { vault = Some(expand_tilde(&args[i + 1])); i += 2; } "--cli" if i + 1 < args.len() => { cli_o = Some(args[i + 1].clone()); i += 2; } "--model" if i + 1 < args.len() => { mod_o = Some(args[i + 1].clone()); i += 2; } "--dry-run" => { dry = true; i += 1; } _ => i += 1 }
+        match args[i].as_str() {
+            "--vault" if i + 1 < args.len() => { vault = Some(expand_tilde(&args[i + 1])); i += 2; }
+            "--cli" if i + 1 < args.len() => { cli_o = Some(args[i + 1].clone()); i += 2; }
+            "--model" if i + 1 < args.len() => { mod_o = Some(args[i + 1].clone()); i += 2; }
+            "--dry-run" => { dry = true; i += 1; }
+            "--if-due" => { if_due = true; i += 1; }
+            other => {
+                eprintln!("invalid or incomplete daily-evolution option: {other}");
+                return 2;
+            }
+        }
     }
     let Some(v) = vault.or_else(|| vault_path(None)) else { eprintln!("Lmemory: LMEMORY_VAULT (or OBSIDIAN_VAULT) is not set. Timer on; distill skipped."); return 0; };
     if !v.is_dir() { eprintln!("Lmemory: vault directory does not exist: {}", v.display()); return 1; }
@@ -1905,7 +2057,7 @@ pub fn cli_daily_evolution(vault_opt: Option<&Path>, args: &[String]) -> i32 {
     let steps: Vec<String> = NIGHTLY_STEPS.iter().map(|s| s.to_string()).collect();
     // A login can follow either a missed trigger or a completed run. Check
     // the due slot under the job lock before touching credentials or models.
-    if args.iter().any(|s| s == "--if-due") {
+    if if_due {
         let health = match fs::read_to_string(zones::path(&v, HEALTH_REL)) {
             Ok(raw) => split_frontmatter(&raw).0,
             Err(e) => { eprintln!("cannot verify daily schedule: {e}"); return 1; }
@@ -1938,6 +2090,9 @@ pub fn cli_daily_evolution(vault_opt: Option<&Path>, args: &[String]) -> i32 {
             return 0;
         }
         return run_nightly(&v, &steps, true, &lane_desc, cli_o.as_deref(), mod_o.as_deref(), None);
+    }
+    if if_due && has_lane {
+        wait_for_configured_loopback_proxies(&lane_desc);
     }
     let hp = zones::path(&v, HEALTH_REL);
     let st_v = if has_lane { "present" } else { "missing" }.to_string();
@@ -2301,5 +2456,79 @@ mod tests {
         let pick4 = json!([{"q": "什么时候自动执行日志封账？", "line": 4}]);
         let ok4 = checked_page_cards(Some(&pick4), "r.md", "s1", &mixed_body, &mixed_body).unwrap();
         assert_eq!(ok4[0]["a"], "每天 00:05 自动执行日志封账与状态校验。");
+    }
+
+    #[test]
+    fn daily_evolution_help_and_invalid_options_fail_fast() {
+        assert_eq!(cli_daily_evolution(None, &["--help".into()]), 0);
+        assert_eq!(cli_daily_evolution(None, &["-h".into()]), 0);
+        assert_eq!(cli_daily_evolution(None, &["--task-log".into(), "/nonexistent/log".into(), "--help".into()]), 0);
+        assert_eq!(cli_daily_evolution(None, &["--bogus".into()]), 2);
+        assert_eq!(cli_daily_evolution(None, &["--vault".into()]), 2);
+        assert_eq!(cli_daily_evolution(None, &["--cli".into()]), 2);
+    }
+
+    #[test]
+    fn loopback_proxy_parsing_collection_and_wait() {
+        assert_eq!(
+            parse_loopback_proxy("http://127.0.0.1:7897"),
+            Some(LoopbackProxy::Addr("127.0.0.1:7897".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_loopback_proxy("socks5h://u:p@127.0.0.1:7897/"),
+            Some(LoopbackProxy::Addr("127.0.0.1:7897".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_loopback_proxy("http://[::1]:7897"),
+            Some(LoopbackProxy::Addr("[::1]:7897".parse().unwrap()))
+        );
+        assert_eq!(parse_loopback_proxy("http://localhost:7897"), Some(LoopbackProxy::Localhost(7897)));
+        assert_eq!(
+            parse_loopback_proxy("127.0.0.1:7897"),
+            Some(LoopbackProxy::Addr("127.0.0.1:7897".parse().unwrap()))
+        );
+        for bad in [
+            "http://proxy.example.com:8080",
+            "http://192.168.1.2:7897",
+            "http://127.0.0.1",
+            "http://127.0.0.1:0",
+            "ftp://127.0.0.1:7897",
+            "",
+        ] {
+            assert_eq!(parse_loopback_proxy(bad), None, "bad={bad:?}");
+        }
+
+        let dir = env::temp_dir().join(format!("lmemory-proxy-test-{}", Utc::now().timestamp_nanos_opt().unwrap_or(1)));
+        fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        fs::write(&settings, r#"{"httpProxy":"http://127.0.0.1:7897","httpsProxy":"http://[::1]:7898","proxy":"http://proxy.example.com:9000"}"#).unwrap();
+        let env_vals = vec!["http://127.0.0.1:7897".to_string(), "http://192.168.1.1:8080".to_string()];
+        let collected = configured_loopback_proxies_from(&env_vals, Some(&settings));
+        assert_eq!(
+            collected,
+            vec![
+                LoopbackProxy::Addr("127.0.0.1:7897".parse().unwrap()),
+                LoopbackProxy::Addr("[::1]:7898".parse().unwrap()),
+            ]
+        );
+        let env_only = configured_loopback_proxies_from(&env_vals, None);
+        assert_eq!(env_only, vec![LoopbackProxy::Addr("127.0.0.1:7897".parse().unwrap())]);
+        let _ = fs::remove_dir_all(&dir);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_addr = listener.local_addr().unwrap();
+        assert!(wait_for_loopback_proxies(
+            &[LoopbackProxy::Addr(open_addr)],
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(20),
+        ));
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        assert!(!wait_for_loopback_proxies(
+            &[LoopbackProxy::Addr(closed_addr)],
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(20),
+        ));
     }
 }
