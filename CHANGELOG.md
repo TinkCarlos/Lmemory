@@ -4,6 +4,14 @@
 
 Nothing yet.
 
+## 2.6.0 — 2027-01-02
+
+- Improve local retrieval and add native installer, shared-bridge, and lifecycle commands (`lmemory install`, `repair`, `rollback`, `uninstall`, `shared`), admission receipts, privacy filtering, and `pi` fallback handling; pause API requests when `LMEMORY_API_MAX` is unset or invalid, and switch the container image to run the native binary directly.
+- Add standing guardrails with a 5+3 session-start quota, compact project skill injection, tighter recall filtering, and active global/project skill suggestions with long-prompt support in `lmemory_reflect`.
+- Allow vetted correction candidates through privacy checks, surface hidden active guardrails in `lmemory doctor`, and separate prior-permission live receipts into `prior_received` and `prior_unknown` queue buckets.
+- Harden Antigravity transcript import against unsafe records, symlinks, and FIFOs.
+- Handle `--help`/`-h` and reject invalid options in `lmemory daily-evolution`, and wait for configured loopback proxies before `--if-due` runs so boot-time scheduled jobs do not trip proxy races.
+
 ## 2.5.5 — 2026-12-28
 
 - Shared MCP clients can reconnect and discover tools while another request is running. Restarts wait for active work to finish.
